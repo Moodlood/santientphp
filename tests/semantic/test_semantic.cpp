@@ -2416,3 +2416,145 @@ TEST_CASE("P0 Systems FFI: accepts ptr<T> parameter and return type in extern C 
     CHECK(!emitter.hasErrors());
 }
 
+TEST_CASE("Phase 3 Semantic: string slices, StringBuf, FmtBuf, format(), Drop interface, and C interop") {
+    sph::SourceManager sm;
+    std::string code =
+        "<?php\n"
+        "class LogResource implements Drop {\n"
+        "    id: i32,\n"
+        "    fn drop(): void {\n"
+        "        println(this.id);\n"
+        "    }\n"
+        "}\n"
+        "fn consume_buf(sb: StringBuf): i64 {\n"
+        "    return sb.len();\n"
+        "}\n"
+        "fn main(): i32 {\n"
+        "    let s: string = \"hello world\";\n"
+        "    let sub: string = s[0..5];\n"
+        "    let ch: u8 = s[0];\n"
+        "    let n: i64 = s.len();\n"
+        "    let p: *u8 = s as *u8;\n"
+        "    let p2: *u8 = str_as_ptr(sub);\n"
+        "    let b: &[u8] = str_as_bytes(sub);\n"
+        "    let r1: string = str_from_cstr(p2);\n"
+        "    let r2: string = str_from_bytes(b);\n"
+        "    let r3: string = str_from_raw(p, 5);\n"
+        "\n"
+        "    let sb: StringBuf = StringBuf::new();\n"
+        "    sb.push_str(r1);\n"
+        "    sb.push_i32(42);\n"
+        "    let cloned: StringBuf = sb.clone();\n"
+        "    let fmt_sb: StringBuf = format(\"n={} sub={}\", n, sub);\n"
+        "    let _len1: i64 = consume_buf(sb);\n"
+        "    let _len2: i64 = cloned.len();\n"
+        "    let _len3: i64 = fmt_sb.len();\n"
+        "\n"
+        "    let fb: FmtBuf = fmt_buf();\n"
+        "    fb.push_str(r2);\n"
+        "    fb.push_bool(true);\n"
+        "    let fb_s: string = fb.as_str();\n"
+        "\n"
+        "    let res = LogResource { id: 7 };\n"
+        "    return (ch as i32) + (r3.len() as i32) + (fb_s.len() as i32) + res.id;\n"
+        "}\n";
+
+    uint32_t fileId = sm.addSource("test_phase3_sem_ok.sph", code);
+    sph::DiagnosticEmitter emitter(sm);
+    sph::Parser parser(fileId, sm, &emitter);
+    auto program = parser.parseProgram();
+    CHECK(!emitter.hasErrors());
+    CHECK(program != nullptr);
+
+    sph::SemanticAnalyzer analyzer(emitter);
+    bool ok = analyzer.analyze(*program);
+    CHECK(ok);
+    CHECK(!emitter.hasErrors());
+}
+
+TEST_CASE("Phase 3 Semantic: rejects use-after-move on StringBuf, destroy(), and Drop types") {
+    auto expectSemanticError = [](const std::string& code, const std::string& name) {
+        sph::SourceManager sm;
+        uint32_t fileId = sm.addSource(name, code);
+        sph::DiagnosticEmitter emitter(sm);
+        sph::Parser parser(fileId, sm, &emitter);
+        auto program = parser.parseProgram();
+        CHECK(program != nullptr);
+        if (!program) return;
+        sph::SemanticAnalyzer analyzer(emitter);
+        bool ok = analyzer.analyze(*program);
+        CHECK(!ok);
+        CHECK(emitter.hasErrors());
+    };
+
+    expectSemanticError(
+        "<?php\n"
+        "fn take(s: StringBuf): i64 { return s.len(); }\n"
+        "fn main(): i64 {\n"
+        "    let sb = StringBuf::from(\"abc\");\n"
+        "    let n = take(sb);\n"
+        "    return n + sb.len();\n"
+        "}\n",
+        "use_after_move_call.sph");
+
+    expectSemanticError(
+        "<?php\n"
+        "fn main(): i64 {\n"
+        "    let sb = StringBuf::from(\"abc\");\n"
+        "    let sb2 = sb;\n"
+        "    return sb.len() + sb2.len();\n"
+        "}\n",
+        "use_after_move_var.sph");
+
+    expectSemanticError(
+        "<?php\n"
+        "fn main(): i64 {\n"
+        "    let sb = StringBuf::from(\"abc\");\n"
+        "    sb.destroy();\n"
+        "    return sb.len();\n"
+        "}\n",
+        "use_after_destroy.sph");
+
+    expectSemanticError(
+        "<?php\n"
+        "class Handle implements Drop {\n"
+        "    fd: i32,\n"
+        "    fn drop(): void {}\n"
+        "}\n"
+        "struct Holder { h: Handle }\n"
+        "fn main(): i32 {\n"
+        "    let h = Handle { fd: 3 };\n"
+        "    let holder = Holder { h: h };\n"
+        "    return h.fd + holder.h.fd;\n"
+        "}\n",
+        "use_after_move_drop_struct.sph");
+}
+
+TEST_CASE("Phase 4 Semantic: rejects #[test] with parameters or extern \"C\"") {
+    auto expectErr = [](const std::string& code, const std::string& name) {
+        sph::SourceManager sm;
+        uint32_t fileId = sm.addSource(name, code);
+        sph::DiagnosticEmitter emitter(sm);
+        sph::Parser parser(fileId, sm, &emitter);
+        auto program = parser.parseProgram();
+        CHECK(program != nullptr);
+        if (!program) return;
+        sph::SemanticAnalyzer analyzer(emitter);
+        bool ok = analyzer.analyze(*program);
+        CHECK(!ok);
+        CHECK(emitter.hasErrors());
+    };
+
+    expectErr(
+        "<?php\n"
+        "#[test]\n"
+        "fn bad_test_param(x: i32): void {}\n",
+        "bad_test_param.sph");
+
+    expectErr(
+        "<?php\n"
+        "#[test]\n"
+        "extern \"C\" fn bad_test_extern(): void;\n",
+        "bad_test_extern.sph");
+}
+

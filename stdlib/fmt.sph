@@ -1,0 +1,68 @@
+<?php
+
+// SantientPHP Standard Library: Zero-Heap Stack Buffer Formatting & Allocator Stats
+
+extern "C" fn sph_fmt_append_bytes(buf: *u8, cap: i64, len: i64, src: *u8, src_len: i64): i64;
+extern "C" fn sph_fmt_append_cstr(buf: *u8, cap: i64, len: i64, cstr: *u8): i64;
+extern "C" fn sph_fmt_append_byte(buf: *u8, cap: i64, len: i64, b: u8): i64;
+extern "C" fn sph_fmt_append_i32(buf: *u8, cap: i64, len: i64, v: i32): i64;
+extern "C" fn sph_fmt_append_i64(buf: *u8, cap: i64, len: i64, v: i64): i64;
+extern "C" fn sph_fmt_append_f64(buf: *u8, cap: i64, len: i64, v: f64): i64;
+extern "C" fn sph_fmt_append_bool(buf: *u8, cap: i64, len: i64, v: i32): i64;
+
+extern "C" fn sph_alloc_count(): i64;
+extern "C" fn sph_free_count(): i64;
+extern "C" fn sph_current_bytes(): i64;
+
+fn fmt_make(): FmtBuf {
+    return FmtBuf::new();
+}
+
+fn fmt_raw_str(buf: *u8, cap: i64, len: i64, s: string): i64 {
+    return sph_fmt_append_bytes(buf, cap, len, str_as_ptr(s), s.len());
+}
+
+fn fmt_raw_bytes(buf: *u8, cap: i64, len: i64, src: &[u8]): i64 {
+    let s: string = str_from_bytes(src);
+    return sph_fmt_append_bytes(buf, cap, len, str_as_ptr(s), s.len());
+}
+
+fn fmt_raw_cstr(buf: *u8, cap: i64, len: i64, cstr: *u8): i64 {
+    return sph_fmt_append_cstr(buf, cap, len, cstr);
+}
+
+fn fmt_raw_byte(buf: *u8, cap: i64, len: i64, b: u8): i64 {
+    return sph_fmt_append_byte(buf, cap, len, b);
+}
+
+fn fmt_raw_i32(buf: *u8, cap: i64, len: i64, v: i32): i64 {
+    return sph_fmt_append_i32(buf, cap, len, v);
+}
+
+fn fmt_raw_i64(buf: *u8, cap: i64, len: i64, v: i64): i64 {
+    return sph_fmt_append_i64(buf, cap, len, v);
+}
+
+fn fmt_raw_f64(buf: *u8, cap: i64, len: i64, v: f64): i64 {
+    return sph_fmt_append_f64(buf, cap, len, v);
+}
+
+fn fmt_raw_bool(buf: *u8, cap: i64, len: i64, v: bool): i64 {
+    if (v) {
+        return sph_fmt_append_bool(buf, cap, len, 1);
+    }
+    return sph_fmt_append_bool(buf, cap, len, 0);
+}
+
+fn mem_alloc_count(): i64 {
+    return sph_alloc_count();
+}
+
+fn mem_free_count(): i64 {
+    return sph_free_count();
+}
+
+fn mem_current_bytes(): i64 {
+    return sph_current_bytes();
+}
+

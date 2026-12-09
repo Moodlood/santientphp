@@ -3,6 +3,7 @@
 #include "CommonSubexpressionEliminationPass.hpp"
 #include "ConstantFoldingPass.hpp"
 #include "ControlFlowOptimizationPass.hpp"
+#include "CriticalEdgeSplittingPass.hpp"
 #include "DeadCodeEliminationPass.hpp"
 #include "DeadStoreEliminationPass.hpp"
 #include "EscapeAnalysisPass.hpp"
@@ -35,6 +36,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
     }
 
     if (level == OptimizationLevel::O1) {
+        pm.addFunctionPass(std::make_unique<CriticalEdgeSplittingPass>());
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
@@ -48,6 +50,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
     }
 
     if (level == OptimizationLevel::O2 || level == OptimizationLevel::Os) {
+        pm.addFunctionPass(std::make_unique<CriticalEdgeSplittingPass>());
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
@@ -65,6 +68,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
 
     if (level == OptimizationLevel::Oz) {
         // Size-constrained: no inlining, maximum dead store and dead code removal
+        pm.addFunctionPass(std::make_unique<CriticalEdgeSplittingPass>());
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
@@ -79,6 +83,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
 
     if (level == OptimizationLevel::O3) {
         pm.addModulePass(std::make_unique<FunctionInliningPass>(16));
+        pm.addFunctionPass(std::make_unique<CriticalEdgeSplittingPass>());
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());

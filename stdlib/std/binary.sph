@@ -1,0 +1,272 @@
+<?php
+
+// SantientPHP Standard Library: Endian-Aware Binary Reader & Writer
+
+extern "C" fn sph_alloc(bytes: i64): *u8;
+extern "C" fn sph_free(ptr: *u8): void;
+
+enum CodecError {
+    UnexpectedEof,
+    InvalidFormat,
+    InvalidHeader,
+    Unsupported,
+    Overflow,
+    CorruptedStream
+}
+
+class BytesReader {
+    ptr: *u8,
+    len: i64,
+    pos: i64,
+
+    fn remaining(): i64 {
+        if (this.pos >= this.len) { return 0; }
+        return this.len - this.pos;
+    }
+
+    fn position(): i64 {
+        return this.pos;
+    }
+
+    fn seek(new_pos: i64): Result<bool, CodecError> {
+        if (new_pos < 0 || new_pos > this.len) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        this.pos = new_pos;
+        return Ok(true);
+    }
+
+    fn skip(count: i64): Result<bool, CodecError> {
+        if (count < 0 || this.pos + count > this.len) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        this.pos = this.pos + count;
+        return Ok(true);
+    }
+
+    fn read_u8(): Result<u8, CodecError> {
+        if (this.pos >= this.len) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        unsafe {
+            let b: u8 = *(this.ptr + this.pos);
+            this.pos = this.pos + 1;
+            return Ok(b);
+        }
+    }
+
+    fn read_u16_le(): Result<u16, CodecError> {
+        if (this.pos + 2 > this.len) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        unsafe {
+            let b0: i32 = (*(this.ptr + this.pos)) as i32;
+            let b1: i32 = (*(this.ptr + (this.pos + 1))) as i32;
+            this.pos = this.pos + 2;
+            return Ok((b0 | (b1 << 8)) as u16);
+        }
+    }
+
+    fn read_u16_be(): Result<u16, CodecError> {
+        if (this.pos + 2 > this.len) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        unsafe {
+            let b0: i32 = (*(this.ptr + this.pos)) as i32;
+            let b1: i32 = (*(this.ptr + (this.pos + 1))) as i32;
+            this.pos = this.pos + 2;
+            return Ok(((b0 << 8) | b1) as u16);
+        }
+    }
+
+    fn read_u32_le(): Result<u32, CodecError> {
+        if (this.pos + 4 > this.len) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        unsafe {
+            let b0: u32 = (*(this.ptr + this.pos)) as u32;
+            let b1: u32 = (*(this.ptr + (this.pos + 1))) as u32;
+            let b2: u32 = (*(this.ptr + (this.pos + 2))) as u32;
+            let b3: u32 = (*(this.ptr + (this.pos + 3))) as u32;
+            this.pos = this.pos + 4;
+            return Ok(b0 | (b1 << (8 as u32)) | (b2 << (16 as u32)) | (b3 << (24 as u32)));
+        }
+    }
+
+    fn read_u32_be(): Result<u32, CodecError> {
+        if (this.pos + 4 > this.len) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        unsafe {
+            let b0: u32 = (*(this.ptr + this.pos)) as u32;
+            let b1: u32 = (*(this.ptr + (this.pos + 1))) as u32;
+            let b2: u32 = (*(this.ptr + (this.pos + 2))) as u32;
+            let b3: u32 = (*(this.ptr + (this.pos + 3))) as u32;
+            this.pos = this.pos + 4;
+            return Ok((b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3);
+        }
+    }
+
+    fn read_i32_le(): Result<i32, CodecError> {
+        let v: u32 = this.read_u32_le()?;
+        return Ok(v as i32);
+    }
+
+    fn read_str(count: i64): Result<string, CodecError> {
+        if (count < 0 || this.pos + count > this.len) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        if (count == 0) {
+            return Ok("");
+        }
+        unsafe {
+            let s: string = str_from_raw(this.ptr + this.pos, count);
+            this.pos = this.pos + count;
+            return Ok(s);
+        }
+    }
+}
+
+fn bytes_reader_from_raw(ptr: *u8, len: i64): BytesReader {
+    let mut n: i64 = 0;
+    if (len > 0) { n = len; }
+    return BytesReader { ptr: ptr, len: n, pos: 0 as i64 };
+}
+
+fn bytes_reader_from_bytes(b: &[u8]): BytesReader {
+    let s: string = str_from_bytes(b);
+    return BytesReader { ptr: str_as_ptr(s), len: s.len(), pos: 0 as i64 };
+}
+
+class BytesWriter implements Drop {
+    data: *u8,
+    len: i64,
+    cap: i64,
+
+    fn ensure_cap(needed: i64): void {
+        if (needed <= this.cap) { return; }
+        let mut new_cap: i64 = 64;
+        if (this.cap > 0) { new_cap = this.cap; }
+        while (new_cap < needed) {
+            new_cap = new_cap * 2;
+        }
+        unsafe {
+            let new_buf: *u8 = sph_alloc(new_cap);
+            let mut i: i64 = 0;
+            while (i < this.len) {
+                *(new_buf + i) = *(this.data + i);
+                i = i + 1;
+            }
+            if (this.cap > 0) {
+                sph_free(this.data);
+            }
+            this.data = new_buf;
+            this.cap = new_cap;
+        }
+    }
+
+    fn len(): i64 {
+        return this.len;
+    }
+
+    fn as_ptr(): *u8 {
+        return this.data;
+    }
+
+    fn write_u8(v: u8): void {
+        this.ensure_cap(this.len + 1);
+        unsafe {
+            *(this.data + this.len) = v;
+        }
+        this.len = this.len + 1;
+    }
+
+    fn write_u16_le(v: u16): void {
+        let iv: i32 = v as i32;
+        this.ensure_cap(this.len + 2);
+        unsafe {
+            *(this.data + this.len) = (iv & 255) as u8;
+            *(this.data + (this.len + 1)) = ((iv >> 8) & 255) as u8;
+        }
+        this.len = this.len + 2;
+    }
+
+    fn write_u16_be(v: u16): void {
+        let iv: i32 = v as i32;
+        this.ensure_cap(this.len + 2);
+        unsafe {
+            *(this.data + this.len) = ((iv >> 8) & 255) as u8;
+            *(this.data + (this.len + 1)) = (iv & 255) as u8;
+        }
+        this.len = this.len + 2;
+    }
+
+    fn write_u32_le(v: u32): void {
+        this.ensure_cap(this.len + 4);
+        unsafe {
+            *(this.data + this.len) = (v & (255 as u32)) as u8;
+            *(this.data + (this.len + 1)) = ((v >> (8 as u32)) & (255 as u32)) as u8;
+            *(this.data + (this.len + 2)) = ((v >> (16 as u32)) & (255 as u32)) as u8;
+            *(this.data + (this.len + 3)) = ((v >> (24 as u32)) & (255 as u32)) as u8;
+        }
+        this.len = this.len + 4;
+    }
+
+    fn write_u32_be(v: u32): void {
+        this.ensure_cap(this.len + 4);
+        unsafe {
+            *(this.data + this.len) = ((v >> (24 as u32)) & (255 as u32)) as u8;
+            *(this.data + (this.len + 1)) = ((v >> (16 as u32)) & (255 as u32)) as u8;
+            *(this.data + (this.len + 2)) = ((v >> (8 as u32)) & (255 as u32)) as u8;
+            *(this.data + (this.len + 3)) = (v & (255 as u32)) as u8;
+        }
+        this.len = this.len + 4;
+    }
+
+    fn write_raw(ptr: *u8, count: i64): void {
+        if (count <= 0) { return; }
+        this.ensure_cap(this.len + count);
+        unsafe {
+            let mut i: i64 = 0;
+            while (i < count) {
+                *(this.data + (this.len + i)) = *(ptr + i);
+                i = i + 1;
+            }
+        }
+        this.len = this.len + count;
+    }
+
+    fn write_bytes(b: &[u8]): void {
+        let s: string = str_from_bytes(b);
+        this.write_raw(str_as_ptr(s), s.len());
+    }
+
+    fn write_str(s: string): void {
+        this.write_raw(str_as_ptr(s), s.len());
+    }
+
+    fn as_bytes(): &[u8] {
+        if (this.len <= 0) {
+            return str_as_bytes("");
+        }
+        return str_as_bytes(str_from_raw(this.data, this.len));
+    }
+
+    fn clear(): void {
+        this.len = 0;
+    }
+
+    fn drop(): void {
+        if (this.cap > 0) {
+            sph_free(this.data);
+            this.cap = 0;
+            this.len = 0;
+        }
+    }
+}
+
+fn bytes_writer_new(): BytesWriter {
+    unsafe {
+        return BytesWriter { data: 0 as *u8, len: 0 as i64, cap: 0 as i64 };
+    }
+}

@@ -1,0 +1,154 @@
+<?php
+
+// SantientPHP Standard Library: PCM WAV Decoder & Encoder
+
+import "std/collections.sph";
+import "std/binary.sph";
+
+class WavAudio {
+    sample_rate: i32,
+    channels: i32,
+    bits_per_sample: i32,
+    pcm_bytes: ByteVec,
+
+    fn sample_count(): i64 {
+        let frame_bytes: i64 = (this.channels as i64) * ((this.bits_per_sample / 8) as i64);
+        if (frame_bytes <= 0) {
+            return 0;
+        }
+        return this.pcm_bytes.len() / frame_bytes;
+    }
+
+    fn as_ptr(): *u8 {
+        return this.pcm_bytes.as_ptr();
+    }
+
+    fn as_bytes(): &[u8] {
+        return this.pcm_bytes.as_bytes();
+    }
+}
+
+fn wav_decode(src: &[u8]): Result<WavAudio, CodecError> {
+    let s: string = str_from_bytes(src);
+    let ptr: *u8 = str_as_ptr(s);
+    let len: i64 = s.len();
+    if (len < 44) {
+        return Err(CodecError::InvalidHeader);
+    }
+    let mut r: BytesReader = bytes_reader_from_raw(ptr, len);
+    if ((r.read_u8()? as i32) != 82 || (r.read_u8()? as i32) != 73 || (r.read_u8()? as i32) != 70 || (r.read_u8()? as i32) != 70) {
+        return Err(CodecError::InvalidFormat);
+    }
+    let _riff_size: u32 = r.read_u32_le()?;
+    if ((r.read_u8()? as i32) != 87 || (r.read_u8()? as i32) != 65 || (r.read_u8()? as i32) != 86 || (r.read_u8()? as i32) != 69) {
+        return Err(CodecError::InvalidFormat);
+    }
+
+    let mut have_fmt: bool = false;
+    let mut have_data: bool = false;
+    let mut audio_format: i32 = 0;
+    let mut channels: i32 = 0;
+    let mut sample_rate: i32 = 0;
+    let mut bits_per_sample: i32 = 0;
+    let mut pcm: ByteVec = byte_vec_with_cap(64);
+
+    unsafe {
+        while (r.remaining() >= 8) {
+            let c0: i32 = (r.read_u8()?) as i32;
+            let c1: i32 = (r.read_u8()?) as i32;
+            let c2: i32 = (r.read_u8()?) as i32;
+            let c3: i32 = (r.read_u8()?) as i32;
+            let csize: i64 = (r.read_u32_le()?) as i64;
+            if (csize < 0 || r.remaining() < csize) {
+                return Err(CodecError::UnexpectedEof);
+            }
+            let data_off: i64 = r.position();
+            if (c0 == 102 && c1 == 109 && c2 == 116 && c3 == 32) {
+                if (csize < 16) {
+                    return Err(CodecError::InvalidHeader);
+                }
+                let mut fr: BytesReader = bytes_reader_from_raw(ptr + data_off, csize);
+                audio_format = (fr.read_u16_le()?) as i32;
+                channels = (fr.read_u16_le()?) as i32;
+                sample_rate = (fr.read_u32_le()?) as i32;
+                let _byte_rate: u32 = fr.read_u32_le()?;
+                let _block_align: u16 = fr.read_u16_le()?;
+                bits_per_sample = (fr.read_u16_le()?) as i32;
+                if (audio_format != 1 || channels <= 0 || sample_rate <= 0 || (bits_per_sample != 8 && bits_per_sample != 16)) {
+                    return Err(CodecError::Unsupported);
+                }
+                have_fmt = true;
+            } else if (c0 == 100 && c1 == 97 && c2 == 116 && c3 == 97) {
+                pcm.clear();
+                pcm.append_raw(ptr + data_off, csize);
+                have_data = true;
+            }
+            let padded: i64 = ((csize + 1) / 2) * 2;
+            let next_pos: i64 = data_off + padded;
+            if (next_pos <= len) {
+                r.seek(next_pos)?;
+            } else {
+                r.seek(len)?;
+            }
+        }
+    }
+
+    if (!have_fmt || !have_data) {
+        return Err(CodecError::InvalidHeader);
+    }
+
+    return Ok(WavAudio {
+        sample_rate: sample_rate,
+        channels: channels,
+        bits_per_sample: bits_per_sample,
+        pcm_bytes: pcm,
+    });
+}
+
+fn wav_encode_pcm(sample_rate: i32, channels: i32, bits_per_sample: i32, pcm: &[u8]): Result<ByteVec, CodecError> {
+    if (sample_rate <= 0 || channels <= 0 || (bits_per_sample != 8 && bits_per_sample != 16)) {
+        return Err(CodecError::InvalidHeader);
+    }
+    let s: string = str_from_bytes(pcm);
+    let data_len: i64 = s.len();
+    let ptr: *u8 = str_as_ptr(s);
+    let block_align: i32 = channels * (bits_per_sample / 8);
+    let byte_rate: i32 = sample_rate * block_align;
+    let riff_size: i64 = 36 + data_len;
+
+    let mut w: BytesWriter = bytes_writer_new();
+    w.write_u8(82 as u8);
+    w.write_u8(73 as u8);
+    w.write_u8(70 as u8);
+    w.write_u8(70 as u8);
+    w.write_u32_le(riff_size as u32);
+    w.write_u8(87 as u8);
+    w.write_u8(65 as u8);
+    w.write_u8(86 as u8);
+    w.write_u8(69 as u8);
+
+    w.write_u8(102 as u8);
+    w.write_u8(109 as u8);
+    w.write_u8(116 as u8);
+    w.write_u8(32 as u8);
+    w.write_u32_le(16 as u32);
+    w.write_u16_le(1 as u16);
+    w.write_u16_le(channels as u16);
+    w.write_u32_le(sample_rate as u32);
+    w.write_u32_le(byte_rate as u32);
+    w.write_u16_le(block_align as u16);
+    w.write_u16_le(bits_per_sample as u16);
+
+    w.write_u8(100 as u8);
+    w.write_u8(97 as u8);
+    w.write_u8(116 as u8);
+    w.write_u8(97 as u8);
+    w.write_u32_le(data_len as u32);
+    if (data_len > 0) {
+        w.write_raw(ptr, data_len);
+    }
+
+    let mut out: ByteVec = byte_vec_with_cap(w.len());
+    out.append_raw(w.as_ptr(), w.len());
+    return Ok(out);
+}

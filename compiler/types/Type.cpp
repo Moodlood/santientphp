@@ -10,9 +10,11 @@ std::string Type::toString() const {
         case TypeKind::I64:      return "i64";
         case TypeKind::F32:      return "f32";
         case TypeKind::F64:      return "f64";
-        case TypeKind::Bool:     return "bool";
-        case TypeKind::String:   return "string";
-        case TypeKind::Error:    return "<error>";
+        case TypeKind::Bool:      return "bool";
+        case TypeKind::String:    return "string";
+        case TypeKind::StringBuf: return "StringBuf";
+        case TypeKind::FmtBuf:    return "FmtBuf";
+        case TypeKind::Error:     return "<error>";
         case TypeKind::Unknown:  return "<unknown>";
         case TypeKind::Function: return "function";
         case TypeKind::Struct:   return "struct";
@@ -90,9 +92,11 @@ size_t Type::getSize() const {
         case TypeKind::I32:      return 4;
         case TypeKind::I64:      return 8;
         case TypeKind::F32:      return 4;
-        case TypeKind::F64:      return 8;
-        case TypeKind::String:   return 8;
-        case TypeKind::Function: return 8;
+        case TypeKind::F64:       return 8;
+        case TypeKind::String:    return 16;
+        case TypeKind::StringBuf: return 24;
+        case TypeKind::FmtBuf:    return 520;
+        case TypeKind::Function:  return 8;
         case TypeKind::Pointer:  return 8;
         case TypeKind::Rc:       return 8;
         case TypeKind::Box:      return 8;
@@ -120,9 +124,11 @@ size_t Type::getAlignment() const {
         case TypeKind::I32:      return 4;
         case TypeKind::I64:      return 8;
         case TypeKind::F32:      return 4;
-        case TypeKind::F64:      return 8;
-        case TypeKind::String:   return 8;
-        case TypeKind::Function: return 8;
+        case TypeKind::F64:       return 8;
+        case TypeKind::String:    return 8;
+        case TypeKind::StringBuf: return 8;
+        case TypeKind::FmtBuf:    return 8;
+        case TypeKind::Function:  return 8;
         case TypeKind::Pointer:  return 8;
         case TypeKind::Rc:       return 8;
         case TypeKind::Box:      return 8;
@@ -195,6 +201,16 @@ std::shared_ptr<Type> Type::getBool() {
 
 std::shared_ptr<Type> Type::getString() {
     static auto instance = std::shared_ptr<Type>(new Type(TypeKind::String));
+    return instance;
+}
+
+std::shared_ptr<Type> Type::getStringBuf() {
+    static auto instance = std::shared_ptr<Type>(new Type(TypeKind::StringBuf));
+    return instance;
+}
+
+std::shared_ptr<Type> Type::getFmtBuf() {
+    static auto instance = std::shared_ptr<Type>(new Type(TypeKind::FmtBuf));
     return instance;
 }
 
@@ -335,6 +351,8 @@ std::shared_ptr<Type> Type::fromString(const std::string& name) {
     if (name == "f64" || name == "float")   return getF64();
     if (name == "bool" || name == "boolean") return getBool();
     if (name == "string") return getString();
+    if (name == "StringBuf") return getStringBuf();
+    if (name == "FmtBuf") return getFmtBuf();
     if (name == "void")   return getVoid();
     if (name == "dynamic" || name == "Value") return getDynamic();
     if (name == "Arena")  return ArenaType::get();

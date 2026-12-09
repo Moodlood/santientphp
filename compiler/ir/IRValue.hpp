@@ -79,7 +79,7 @@ private:
 class ConstantString : public IRValue {
 public:
     explicit ConstantString(std::string val)
-        : IRValue(Type::getString(), "\"" + val + "\""), m_value(std::move(val)) {}
+        : IRValue(PointerType::get(Type::getU8()), "\"" + val + "\""), m_value(std::move(val)) {}
 
     [[nodiscard]] const std::string& getValue() const noexcept { return m_value; }
     [[nodiscard]] bool isConstant() const noexcept override { return true; }

@@ -5,17 +5,22 @@
 #include <stdio.h>
 
 
-// Native 4-Channel Chiptune Synthesizer & Software Mixer
-void sph_audio_init(void);
-void sph_audio_shutdown(void);
-void sph_audio_play_sfx(int32_t sfx_id);
-void sph_audio_set_bgm(int32_t track_id);
-void sph_audio_set_volume(float vol);
-void sph_audio_toggle_mute(void);
-
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// Generic PCM Stream & 4-Voice Synthesizer Audio Runtime
+typedef void (*sph_audio_callback)(int16_t* out_samples, int32_t frame_count, int32_t channels, void* user_data);
+
+void sph_audio_init(void);
+void sph_audio_shutdown(void);
+int32_t sph_audio_open(int32_t sample_rate, int32_t channels, sph_audio_callback cb, void* user_data);
+int32_t sph_audio_push_samples(const int16_t* samples, int32_t frame_count);
+void sph_audio_close(void);
+int32_t sph_audio_trigger_tone(int32_t voice, int32_t waveform, float freq, float target_freq,
+                               float slide_rate, float volume, float decay_rate, float duty);
+void sph_audio_set_volume(float vol);
+void sph_audio_toggle_mute(void);
 
 // ============================================================================
 // Core GUI Types and Geometry
@@ -129,7 +134,6 @@ void sph_canvas_apply_lighting_simd(sph_canvas* canvas, const sph_light_c* light
 
 void sph_canvas_map_mouse(sph_canvas* canvas, int32_t client_x, int32_t client_y, int32_t* out_x, int32_t* out_y);
 void sph_gui_window_toggle_fullscreen(void* hwnd);
-void sph_canvas_inject_bigfoot(uint32_t* atlas_pixels, int32_t atlas_w, int32_t atlas_h, int32_t dst_x, int32_t dst_y);
 
 // Hardware OpenGL Surface Integration
 void* sph_gl_context_create(void* hwnd);

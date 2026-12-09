@@ -726,5 +726,20 @@ void ASTPrinter::visit(SizeofExpr& node) {
     m_out << "Sizeof: " << node.getTypeName() << "\n";
 }
 
+ClosureExpr::ClosureExpr(std::vector<Parameter> params, std::string returnType,
+                         std::unique_ptr<BlockStmt> body, SourceSpan span)
+    : ExprAST(span), m_params(std::move(params)), m_returnType(std::move(returnType)),
+      m_body(std::move(body)) {}
+
+ClosureExpr::~ClosureExpr() = default;
+
+void ASTPrinter::visit(ClosureExpr& node) {
+    indent();
+    m_out << "Closure: |" << node.getParams().size() << " params|: " << node.getReturnType() << "\n";
+    ++m_indentLevel;
+    node.getBody().accept(*this);
+    --m_indentLevel;
+}
+
 } // namespace sph
 

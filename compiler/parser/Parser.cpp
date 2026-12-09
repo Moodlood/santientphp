@@ -252,9 +252,39 @@ std::unique_ptr<ProgramAST> Parser::parseProgram() {
             } else {
                 synchronize();
             }
-        } else if (check(TokenKind::Hash) || check(TokenKind::KwStruct) || check(TokenKind::KwUnion)) {
-            StructAttribute attr = parseStructAttributes();
-            auto st = parseStruct(attr);
+        } else if (check(TokenKind::Hash)) {
+            StructAttribute structAttr;
+            FunctionAttribute fnAttr;
+            parseAttributes(structAttr, fnAttr);
+            if (check(TokenKind::KwStruct) || check(TokenKind::KwUnion)) {
+                auto st = parseStruct(structAttr);
+                if (st) {
+                    structs.push_back(std::move(st));
+                } else {
+                    synchronize();
+                }
+            } else if (check(TokenKind::KwAsync) || check(TokenKind::KwFn) || check(TokenKind::KwFunction)) {
+                auto fn = parseFunction();
+                if (fn) {
+                    fn->setAttribute(fnAttr);
+                    functions.push_back(std::move(fn));
+                } else {
+                    synchronize();
+                }
+            } else if (check(TokenKind::KwExtern)) {
+                auto extFn = parseExternFunction();
+                if (extFn) {
+                    extFn->setAttribute(fnAttr);
+                    functions.push_back(std::move(extFn));
+                } else {
+                    synchronize();
+                }
+            } else {
+                error(peek().span, "expected 'struct', 'union', 'fn', 'function', or 'extern' after attribute");
+                synchronize();
+            }
+        } else if (check(TokenKind::KwStruct) || check(TokenKind::KwUnion)) {
+            auto st = parseStruct({});
             if (st) {
                 structs.push_back(std::move(st));
             } else {
@@ -335,41 +365,56 @@ std::unique_ptr<EnumDecl> Parser::parseEnum() {
     return std::make_unique<EnumDecl>(std::move(enumName), std::move(variants), SourceSpan(startLoc, endLoc));
 }
 
-StructAttribute Parser::parseStructAttributes() {
-    StructAttribute attr;
+void Parser::parseAttributes(StructAttribute& structAttr, FunctionAttribute& fnAttr) {
     while (match(TokenKind::Hash)) {
-        if (!expect(TokenKind::LBracket, "expected '[' after '#'")) return attr;
-        const Token* idTok = expect(TokenKind::Identifier, "expected attribute name (e.g. 'repr' or 'align')");
-        if (!idTok) return attr;
+        if (!expect(TokenKind::LBracket, "expected '[' after '#'")) return;
+        const Token* idTok = expect(TokenKind::Identifier, "expected attribute name (e.g. 'repr', 'align', 'test', 'should_panic', 'ignore', 'inline', 'export')");
+        if (!idTok) return;
 
         if (idTok->text == "repr") {
-            if (!expect(TokenKind::LParen, "expected '(' after 'repr'")) return attr;
+            if (!expect(TokenKind::LParen, "expected '(' after 'repr'")) return;
             const Token* kindTok = expect(TokenKind::Identifier, "expected 'packed' or 'C' in 'repr(...)'");
-            if (!kindTok) return attr;
+            if (!kindTok) return;
             if (kindTok->text == "packed") {
-                attr.layout = StructLayout::Packed;
+                structAttr.layout = StructLayout::Packed;
             } else if (kindTok->text == "C") {
-                attr.layout = StructLayout::C;
+                structAttr.layout = StructLayout::C;
             } else {
                 error(kindTok->span, "unknown repr layout '" + kindTok->text + "'; expected 'packed' or 'C'");
             }
             expect(TokenKind::RParen, "expected ')' after repr modifier");
         } else if (idTok->text == "align") {
-            if (!expect(TokenKind::LParen, "expected '(' after 'align'")) return attr;
+            if (!expect(TokenKind::LParen, "expected '(' after 'align'")) return;
             const Token* numTok = expect(TokenKind::IntLiteral, "expected integer alignment in 'align(...)'");
-            if (!numTok) return attr;
+            if (!numTok) return;
             try {
-                attr.explicitAlignment = std::stoull(numTok->text);
+                structAttr.explicitAlignment = std::stoull(numTok->text);
             } catch (...) {
                 error(numTok->span, "invalid alignment literal");
             }
             expect(TokenKind::RParen, "expected ')' after align modifier");
+        } else if (idTok->text == "test") {
+            fnAttr.isTest = true;
+        } else if (idTok->text == "should_panic") {
+            fnAttr.shouldPanic = true;
+        } else if (idTok->text == "ignore") {
+            fnAttr.isIgnored = true;
+        } else if (idTok->text == "inline") {
+            fnAttr.isInline = true;
+        } else if (idTok->text == "export") {
+            fnAttr.isExport = true;
         } else {
             error(idTok->span, "unknown attribute '" + idTok->text + "'");
         }
 
         expect(TokenKind::RBracket, "expected ']' after attribute");
     }
+}
+
+StructAttribute Parser::parseStructAttributes() {
+    StructAttribute attr;
+    FunctionAttribute fnAttr;
+    parseAttributes(attr, fnAttr);
     return attr;
 }
 
@@ -432,6 +477,8 @@ std::unique_ptr<InterfaceDecl> Parser::parseInterface() {
     if (!nameTok) return nullptr;
     std::string interfaceName = nameTok->text;
 
+    std::vector<std::string> typeParams = parseTypeParameterList();
+
     if (!expect(TokenKind::LBrace, "expected '{' after interface name")) return nullptr;
 
     std::vector<MethodSignature> methods;
@@ -462,7 +509,7 @@ std::unique_ptr<InterfaceDecl> Parser::parseInterface() {
 
     const Token* rbrace = expect(TokenKind::RBrace, "expected '}' after interface body");
     SourceLocation endLoc = rbrace ? rbrace->span.end : (methods.empty() ? nameTok->span.end : methods.back().span.end);
-    return std::make_unique<InterfaceDecl>(std::move(interfaceName), std::move(methods), SourceSpan(startLoc, endLoc));
+    return std::make_unique<InterfaceDecl>(std::move(interfaceName), std::move(typeParams), std::move(methods), SourceSpan(startLoc, endLoc));
 }
 
 std::unique_ptr<ClassDecl> Parser::parseClass() {
@@ -474,12 +521,24 @@ std::unique_ptr<ClassDecl> Parser::parseClass() {
     if (!nameTok) return nullptr;
     std::string className = nameTok->text;
 
+    std::vector<std::string> typeParams = parseTypeParameterList();
+
     std::vector<std::string> implementsInterfaces;
     if (match(TokenKind::KwImplements)) {
         do {
             const Token* ifaceTok = expect(TokenKind::Identifier, "expected interface name after 'implements'");
             if (!ifaceTok) return nullptr;
-            implementsInterfaces.push_back(ifaceTok->text);
+            std::string ifaceStr = ifaceTok->text;
+            if (check(TokenKind::Less)) {
+                auto args = parseTypeArgumentList();
+                ifaceStr += "<";
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (i > 0) ifaceStr += ", ";
+                    ifaceStr += args[i];
+                }
+                ifaceStr += ">";
+            }
+            implementsInterfaces.push_back(std::move(ifaceStr));
         } while (match(TokenKind::Comma));
     }
 
@@ -534,7 +593,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass() {
 
     const Token* rbrace = expect(TokenKind::RBrace, "expected '}' after class body");
     SourceLocation endLoc = rbrace ? rbrace->span.end : (methods.empty() && fields.empty() ? nameTok->span.end : previous().span.end);
-    return std::make_unique<ClassDecl>(std::move(className), std::move(implementsInterfaces), std::move(fields), std::move(methods), SourceSpan(startLoc, endLoc));
+    return std::make_unique<ClassDecl>(std::move(className), std::move(typeParams), std::move(implementsInterfaces), std::move(fields), std::move(methods), SourceSpan(startLoc, endLoc));
 }
 
 std::unique_ptr<FunctionDecl> Parser::parseFunction() {
@@ -831,6 +890,30 @@ std::string Parser::parseType() {
         if (elemType.empty()) return "";
         if (!consumeClosingAngle()) return "";
         return "Vec<" + elemType + ">";
+    }
+    if (match(TokenKind::KwFn) || (check(TokenKind::Identifier) && peek().text == "Fn")) {
+        bool isClosure = !previous().is(TokenKind::KwFn);
+        if (isClosure) advance();
+        if (!expect(TokenKind::LParen, "expected '(' after 'fn' in function type")) return "";
+        std::string sig = isClosure ? "Fn(" : "fn(";
+        if (!check(TokenKind::RParen)) {
+            bool first = true;
+            do {
+                if (!first) sig += ", ";
+                first = false;
+                std::string pType = parseType();
+                if (pType.empty()) return "";
+                sig += pType;
+            } while (match(TokenKind::Comma));
+        }
+        if (!expect(TokenKind::RParen, "expected ')' after parameter types")) return "";
+        std::string retType = "void";
+        if (match(TokenKind::Colon)) {
+            retType = parseType();
+            if (retType.empty()) return "";
+        }
+        sig += "): " + retType;
+        return sig;
     }
     if (match(TokenKind::Identifier) || match(TokenKind::KwOption) || match(TokenKind::KwResult)) {
         std::string name = previous().text;
@@ -1421,6 +1504,10 @@ std::unique_ptr<ExprAST> Parser::parsePostfix() {
             advance(); // consume '.'
             const Token* memberTok = expect(TokenKind::Identifier, "expected member name after '.'");
             if (!memberTok) return nullptr;
+            std::vector<std::string> methodTypeArgs;
+            if (check(TokenKind::Less) && isGenericCallOrStructInit()) {
+                methodTypeArgs = parseTypeArgumentList();
+            }
             if (match(TokenKind::LParen)) {
                 // Method call: expr.method(args...)
                 std::vector<std::unique_ptr<ExprAST>> args;
@@ -1434,7 +1521,7 @@ std::unique_ptr<ExprAST> Parser::parsePostfix() {
                 const Token* rparen = expect(TokenKind::RParen, "expected ')' after arguments");
                 SourceLocation endLoc = rparen ? rparen->span.end : (args.empty() ? memberTok->span.end : args.back()->getSpan().end);
                 SourceSpan span(expr->getSpan().start, endLoc);
-                expr = std::make_unique<MethodCallExpr>(std::move(expr), memberTok->text, std::move(args), span);
+                expr = std::make_unique<MethodCallExpr>(std::move(expr), memberTok->text, std::move(methodTypeArgs), std::move(args), span);
             } else {
                 SourceSpan span(expr->getSpan().start, memberTok->span.end);
                 expr = std::make_unique<MemberAccessExpr>(std::move(expr), memberTok->text, span);
@@ -1533,6 +1620,38 @@ std::unique_ptr<ExprAST> Parser::parsePrimary() {
         return parseMatch();
     }
 
+    if (match(TokenKind::Pipe) || match(TokenKind::PipePipe)) {
+        SourceLocation startLoc = previous().span.start;
+        bool emptyParams = previous().is(TokenKind::PipePipe);
+        std::vector<Parameter> params;
+        if (!emptyParams && !check(TokenKind::Pipe)) {
+            do {
+                SourceLocation pStart = peek().span.start;
+                const Token* idTok = expect(TokenKind::Identifier, "expected closure parameter name");
+                if (!idTok) return nullptr;
+                std::string pName = idTok->text;
+                std::string pType = "dynamic";
+                if (match(TokenKind::Colon)) {
+                    pType = parseType();
+                    if (pType.empty()) return nullptr;
+                }
+                params.push_back(Parameter{std::move(pName), std::move(pType), SourceSpan(pStart, previous().span.end), false});
+            } while (match(TokenKind::Comma));
+        }
+        if (!emptyParams) {
+            if (!expect(TokenKind::Pipe, "expected '|' after closure parameters")) return nullptr;
+        }
+        std::string returnType = "void";
+        if (match(TokenKind::Colon)) {
+            returnType = parseType();
+            if (returnType.empty()) return nullptr;
+        }
+        auto body = parseBlock();
+        if (!body) return nullptr;
+        SourceLocation endLoc = body->getSpan().end;
+        return std::make_unique<ClosureExpr>(std::move(params), std::move(returnType), std::move(body), SourceSpan(startLoc, endLoc));
+    }
+
     if (match(TokenKind::LBracket)) {
         SourceLocation startLoc = previous().span.start;
         std::vector<ArrayLiteralExpr::Element> elements;
@@ -1540,6 +1659,13 @@ std::unique_ptr<ExprAST> Parser::parsePrimary() {
             while (!check(TokenKind::RBracket) && !isAtEnd()) {
                 auto first = parseExpression();
                 if (!first) return nullptr;
+                if (elements.empty() && match(TokenKind::Semicolon)) {
+                    const Token* countTok = expect(TokenKind::IntLiteral, "expected integer repeat count after ';' in array literal");
+                    size_t repeatCount = countTok ? static_cast<size_t>(parseInteger(countTok->text)) : 0;
+                    const Token* rbracket = expect(TokenKind::RBracket, "expected ']' after array repeat count");
+                    SourceLocation endLoc = rbracket ? rbracket->span.end : previous().span.end;
+                    return std::make_unique<ArrayLiteralExpr>(std::move(first), repeatCount, SourceSpan(startLoc, endLoc));
+                }
                 if (match(TokenKind::DoubleArrow)) {
                     auto val = parseExpression();
                     if (!val) return nullptr;
@@ -1848,10 +1974,15 @@ std::unique_ptr<ExprAST> Parser::parsePrimary() {
             return std::make_unique<StructInitExpr>(idTok.text, std::move(typeArgs), std::move(fields), SourceSpan(idTok.span.start, endLoc));
         }
 
-        // Check if scoped access or static call: e.g. Status::Active or File::read(...)
+        // Check if scoped access or static call: e.g. Status::Active or File::read(...) or StringBuf::new()
         if (match(TokenKind::ColonColon)) {
-            const Token* memberTok = expect(TokenKind::Identifier, "expected member name after '::'");
-            if (!memberTok) return nullptr;
+            const Token* memberTok = nullptr;
+            if (check(TokenKind::Identifier) || check(TokenKind::KwNew)) {
+                memberTok = &advance();
+            } else {
+                expect(TokenKind::Identifier, "expected member name after '::'");
+                return nullptr;
+            }
 
             std::vector<std::string> memberTypeArgs;
             if (peek().is(TokenKind::Less) && isGenericCallOrStructInit()) {

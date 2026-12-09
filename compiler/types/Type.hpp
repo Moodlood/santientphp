@@ -17,7 +17,10 @@ enum class TypeKind {
     F64,
     Bool,
     String,
+    StringBuf,
+    FmtBuf,
     Function,
+    Closure,
     Struct,
     Union,
     U8,
@@ -71,9 +74,12 @@ public:
     [[nodiscard]] bool isNumeric() const noexcept { return isInteger() || isFloatingPoint(); }
     [[nodiscard]] bool isBoolean() const noexcept { return m_kind == TypeKind::Bool; }
     [[nodiscard]] bool isString() const noexcept { return m_kind == TypeKind::String; }
+    [[nodiscard]] bool isStringBuf() const noexcept { return m_kind == TypeKind::StringBuf; }
+    [[nodiscard]] bool isFmtBuf() const noexcept { return m_kind == TypeKind::FmtBuf; }
     [[nodiscard]] bool isError() const noexcept { return m_kind == TypeKind::Error; }
     [[nodiscard]] bool isUnknown() const noexcept { return m_kind == TypeKind::Unknown; }
     [[nodiscard]] bool isFunction() const noexcept { return m_kind == TypeKind::Function; }
+    [[nodiscard]] bool isClosure() const noexcept { return m_kind == TypeKind::Closure; }
     [[nodiscard]] bool isStruct() const noexcept { return m_kind == TypeKind::Struct; }
     [[nodiscard]] bool isUnion() const noexcept { return m_kind == TypeKind::Union; }
     [[nodiscard]] bool isArray() const noexcept { return m_kind == TypeKind::Array; }
@@ -88,7 +94,8 @@ public:
     [[nodiscard]] bool isResult() const noexcept { return m_kind == TypeKind::Result; }
     [[nodiscard]] bool isOption() const noexcept { return m_kind == TypeKind::Option; }
     [[nodiscard]] bool isDynamic() const noexcept { return m_kind == TypeKind::Dynamic; }
-    [[nodiscard]] virtual bool isMoveOnly() const noexcept { return isBox() || isArena() || isVector(); }
+    [[nodiscard]] virtual bool isMoveOnly() const noexcept { return isBox() || isArena() || isVector() || isStringBuf(); }
+    [[nodiscard]] virtual bool needsDrop() const noexcept { return isBox() || isRc() || isArc() || isVector() || isStringBuf(); }
     [[nodiscard]] virtual bool isCopy() const noexcept {
         return !isMoveOnly();
     }
@@ -118,6 +125,8 @@ public:
     static std::shared_ptr<Type> getF64();
     static std::shared_ptr<Type> getBool();
     static std::shared_ptr<Type> getString();
+    static std::shared_ptr<Type> getStringBuf();
+    static std::shared_ptr<Type> getFmtBuf();
     static std::shared_ptr<Type> getDynamic();
     static std::shared_ptr<Type> getError();
     static std::shared_ptr<Type> getUnknown();
@@ -182,6 +191,12 @@ public:
         }
         return false;
     }
+    [[nodiscard]] bool needsDrop() const noexcept override {
+        for (const auto& m : m_members) {
+            if (m.type && m.type->needsDrop()) return true;
+        }
+        return false;
+    }
 
     static std::shared_ptr<StructType> get(std::string name, std::vector<StructMember> members, bool isPacked = false, size_t explicitAlign = 0);
 
@@ -242,6 +257,16 @@ public:
             if (i == ifaceName) return true;
         }
         return false;
+    }
+
+    [[nodiscard]] bool isMoveOnly() const noexcept override {
+        return implementsInterface("Drop") || findMethod("drop") != nullptr ||
+               findMethod("__destruct") != nullptr || StructType::isMoveOnly();
+    }
+
+    [[nodiscard]] bool needsDrop() const noexcept override {
+        return implementsInterface("Drop") || findMethod("drop") != nullptr ||
+               findMethod("__destruct") != nullptr || StructType::needsDrop();
     }
 
     static std::shared_ptr<ClassType> get(std::string name, std::vector<StructMember> fields) {
@@ -364,6 +389,12 @@ public:
         return m_elementCount == arrOther.m_elementCount &&
                m_elementType && arrOther.m_elementType &&
                m_elementType->isEqual(*arrOther.m_elementType);
+    }
+    [[nodiscard]] bool isMoveOnly() const noexcept override {
+        return m_elementType && m_elementType->isMoveOnly();
+    }
+    [[nodiscard]] bool needsDrop() const noexcept override {
+        return m_elementType && m_elementType->needsDrop();
     }
 
     static std::shared_ptr<ArrayType> get(std::shared_ptr<Type> elementType, size_t elementCount) {
@@ -630,8 +661,24 @@ public:
         return "Result<" + okStr + ", " + errStr + ">";
     }
 
-    [[nodiscard]] size_t getSize() const override { return 8; }
-    [[nodiscard]] size_t getAlignment() const override { return 8; }
+    [[nodiscard]] size_t getAlignment() const override {
+        size_t okAlign = (m_okType && !m_okType->isVoid()) ? m_okType->getAlignment() : 1;
+        size_t errAlign = (m_errType && !m_errType->isVoid()) ? m_errType->getAlignment() : 1;
+        return std::max<size_t>(1, std::max(okAlign, errAlign));
+    }
+
+    [[nodiscard]] size_t getPayloadOffset() const noexcept {
+        size_t align = getAlignment();
+        return (1 + align - 1) & ~(align - 1);
+    }
+
+    [[nodiscard]] size_t getSize() const override {
+        size_t okSize = (m_okType && !m_okType->isVoid()) ? m_okType->getSize() : 0;
+        size_t errSize = (m_errType && !m_errType->isVoid()) ? m_errType->getSize() : 0;
+        size_t align = getAlignment();
+        size_t raw = getPayloadOffset() + std::max(okSize, errSize);
+        return std::max<size_t>(align, (raw + align - 1) & ~(align - 1));
+    }
 
     [[nodiscard]] bool isEqual(const Type& other) const override {
         if (other.getKind() != TypeKind::Result) return false;
@@ -644,6 +691,11 @@ public:
         bool okMove = m_okType && m_okType->isMoveOnly();
         bool errMove = m_errType && m_errType->isMoveOnly();
         return okMove || errMove;
+    }
+    [[nodiscard]] bool needsDrop() const noexcept override {
+        bool okDrop = m_okType && m_okType->needsDrop();
+        bool errDrop = m_errType && m_errType->needsDrop();
+        return okDrop || errDrop;
     }
     [[nodiscard]] bool isCopy() const noexcept override { return !isMoveOnly(); }
 
@@ -668,8 +720,22 @@ public:
         return "Option<" + valStr + ">";
     }
 
-    [[nodiscard]] size_t getSize() const override { return 8; }
-    [[nodiscard]] size_t getAlignment() const override { return 8; }
+    [[nodiscard]] size_t getAlignment() const override {
+        size_t valAlign = (m_valueType && !m_valueType->isVoid()) ? m_valueType->getAlignment() : 1;
+        return std::max<size_t>(1, valAlign);
+    }
+
+    [[nodiscard]] size_t getPayloadOffset() const noexcept {
+        size_t align = getAlignment();
+        return (1 + align - 1) & ~(align - 1);
+    }
+
+    [[nodiscard]] size_t getSize() const override {
+        size_t valSize = (m_valueType && !m_valueType->isVoid()) ? m_valueType->getSize() : 0;
+        size_t align = getAlignment();
+        size_t raw = getPayloadOffset() + valSize;
+        return std::max<size_t>(align, (raw + align - 1) & ~(align - 1));
+    }
 
     [[nodiscard]] bool isEqual(const Type& other) const override {
         if (other.getKind() != TypeKind::Option) return false;
@@ -681,6 +747,9 @@ public:
     [[nodiscard]] bool isMoveOnly() const noexcept override {
         return m_valueType && m_valueType->isMoveOnly();
     }
+    [[nodiscard]] bool needsDrop() const noexcept override {
+        return m_valueType && m_valueType->needsDrop();
+    }
     [[nodiscard]] bool isCopy() const noexcept override { return !isMoveOnly(); }
 
     static std::shared_ptr<OptionType> get(std::shared_ptr<Type> valueType) {
@@ -689,6 +758,41 @@ public:
 
 private:
     std::shared_ptr<Type> m_valueType;
+};
+
+class ClosureType : public Type {
+public:
+    explicit ClosureType(std::shared_ptr<FunctionType> fnType)
+        : Type(TypeKind::Closure), m_fnType(std::move(fnType)) {}
+
+    [[nodiscard]] const std::shared_ptr<FunctionType>& getFunctionType() const noexcept { return m_fnType; }
+
+    [[nodiscard]] std::string toString() const override {
+        if (!m_fnType) return "Fn(): void";
+        std::string s = m_fnType->toString();
+        if (s.rfind("fn(", 0) == 0) {
+            return "Fn(" + s.substr(3);
+        }
+        return "Fn" + s;
+    }
+
+    [[nodiscard]] size_t getSize() const override { return 16; }
+    [[nodiscard]] size_t getAlignment() const override { return 8; }
+
+    [[nodiscard]] bool isEqual(const Type& other) const override {
+        if (other.getKind() != TypeKind::Closure) return false;
+        const auto& o = static_cast<const ClosureType&>(other);
+        if (!m_fnType && !o.m_fnType) return true;
+        if (!m_fnType || !o.m_fnType) return false;
+        return m_fnType->isEqual(*o.m_fnType);
+    }
+
+    static std::shared_ptr<ClosureType> get(std::shared_ptr<FunctionType> fnType) {
+        return std::make_shared<ClosureType>(std::move(fnType));
+    }
+
+private:
+    std::shared_ptr<FunctionType> m_fnType;
 };
 
 } // namespace sph

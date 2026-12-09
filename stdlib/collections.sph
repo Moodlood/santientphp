@@ -1,6 +1,9 @@
 <?php
 
-// SantientPHP Standard Library: Collections & Data Structures
+// SantientPHP Standard Library: Collections & RAII Data Structures
+
+extern "C" fn sph_alloc(bytes: i64): *u8;
+extern "C" fn sph_free(ptr: *u8): void;
 
 struct KeyValuePair {
     key: string,
@@ -57,3 +60,646 @@ fn stack_size(s: IntStack): i32 {
     return s.top;
 }
 
+class ByteVec implements Drop {
+    data: *u8,
+    len: i64,
+    cap: i64,
+
+    fn ensure_cap(needed: i64): void {
+        if (needed <= this.cap) { return; }
+        let mut new_cap: i64 = 64;
+        if (this.cap > 0) { new_cap = this.cap; }
+        while (new_cap < needed) {
+            new_cap = new_cap * 2;
+        }
+        unsafe {
+            let new_buf: *u8 = sph_alloc(new_cap);
+            let mut i: i64 = 0;
+            while (i < this.len) {
+                *(new_buf + i) = *(this.data + i);
+                i = i + 1;
+            }
+            if (this.cap > 0) {
+                sph_free(this.data);
+            }
+            this.data = new_buf;
+            this.cap = new_cap;
+        }
+    }
+
+    fn len(): i64 {
+        return this.len;
+    }
+
+    fn cap(): i64 {
+        return this.cap;
+    }
+
+    fn is_empty(): bool {
+        return this.len == 0;
+    }
+
+    fn push(v: u8): void {
+        this.ensure_cap(this.len + 1);
+        unsafe {
+            *(this.data + this.len) = v;
+        }
+        this.len = this.len + 1;
+    }
+
+    fn get(idx: i64): u8 {
+        if (idx < 0 || idx >= this.len) {
+            return 0 as u8;
+        }
+        unsafe {
+            return *(this.data + idx);
+        }
+    }
+
+    fn set(idx: i64, v: u8): void {
+        if (idx >= 0 && idx < this.len) {
+            unsafe {
+                *(this.data + idx) = v;
+            }
+        }
+    }
+
+    fn append_raw(ptr: *u8, count: i64): void {
+        if (count <= 0) { return; }
+        this.ensure_cap(this.len + count);
+        unsafe {
+            let mut i: i64 = 0;
+            while (i < count) {
+                *(this.data + (this.len + i)) = *(ptr + i);
+                i = i + 1;
+            }
+        }
+        this.len = this.len + count;
+    }
+
+    fn append_str(s: string): void {
+        this.append_raw(str_as_ptr(s), s.len());
+    }
+
+    fn append_bytes(b: &[u8]): void {
+        let s: string = str_from_bytes(b);
+        this.append_raw(str_as_ptr(s), s.len());
+    }
+
+    fn as_ptr(): *u8 {
+        return this.data;
+    }
+
+    fn as_bytes(): &[u8] {
+        if (this.len <= 0) {
+            return str_as_bytes("");
+        }
+        return str_as_bytes(str_from_raw(this.data, this.len));
+    }
+
+    fn as_str(): string {
+        if (this.len <= 0) {
+            return "";
+        }
+        return str_from_raw(this.data, this.len);
+    }
+
+    fn clear(): void {
+        this.len = 0;
+    }
+
+    fn clone(): ByteVec {
+        unsafe {
+            if (this.len <= 0) {
+                return ByteVec { data: 0 as *u8, len: 0 as i64, cap: 0 as i64 };
+            }
+            let buf: *u8 = sph_alloc(this.len);
+            let mut i: i64 = 0;
+            while (i < this.len) {
+                *(buf + i) = *(this.data + i);
+                i = i + 1;
+            }
+            return ByteVec { data: buf, len: this.len, cap: this.len };
+        }
+    }
+
+    fn drop(): void {
+        if (this.cap > 0) {
+            sph_free(this.data);
+            unsafe {
+                this.data = 0 as *u8;
+            }
+            this.cap = 0;
+            this.len = 0;
+        }
+    }
+}
+
+fn byte_vec_new(): ByteVec {
+    unsafe {
+        return ByteVec { data: 0 as *u8, len: 0 as i64, cap: 0 as i64 };
+    }
+}
+
+fn byte_vec_with_cap(cap: i64): ByteVec {
+    unsafe {
+        if (cap <= 0) {
+            return ByteVec { data: 0 as *u8, len: 0 as i64, cap: 0 as i64 };
+        }
+        return ByteVec { data: sph_alloc(cap), len: 0 as i64, cap: cap };
+    }
+}
+
+class List<T> {
+    inner: Vec<T>,
+
+    fn len(): i64 {
+        return this.inner.len();
+    }
+
+    fn is_empty(): bool {
+        return this.inner.len() == 0;
+    }
+
+    fn push(val: T): void {
+        this.inner.push(val);
+    }
+
+    fn pop(): T {
+        return this.inner.pop();
+    }
+
+    fn get(idx: i64): T {
+        return this.inner[idx];
+    }
+}
+
+fn list_new<T>(): List<T> {
+    let mut v: Vec<T> = Vec::new();
+    return List<T> { inner: v };
+}
+
+fn str_fnv1a(ptr: *u8, len: i64): i64 {
+    let mut h: u64 = ((3421699300 as u64) << (32 as u64)) | (2216829733 as u64);
+    let prime: u64 = 1099511628211 as u64;
+    let mut i: i64 = 0;
+    unsafe {
+        while (i < len) {
+            let b: u64 = (*(ptr + i)) as u64;
+            h = (h ^ b) * prime;
+            i = i + 1;
+        }
+    }
+    let mut res: i64 = (h >> (1 as u64)) as i64;
+    if (res < 0) { res = 0 - res; }
+    return res;
+}
+
+fn str_mem_eq(a: *u8, alen: i64, b: *u8, blen: i64): bool {
+    if (alen != blen) { return false; }
+    let mut i: i64 = 0;
+    unsafe {
+        while (i < alen) {
+            if (*(a + i) != *(b + i)) { return false; }
+            i = i + 1;
+        }
+    }
+    return true;
+}
+
+class StrMap<V> implements Drop {
+    states: *u8,
+    key_ptrs: *i64,
+    key_lens: *i64,
+    vals: *V,
+    cap: i64,
+    count: i64,
+
+    fn rehash(new_cap: i64): void {
+        let old_states: *u8 = this.states;
+        let old_ptrs: *i64 = this.key_ptrs;
+        let old_lens: *i64 = this.key_lens;
+        let old_vals: *V = this.vals;
+        let old_cap: i64 = this.cap;
+
+        unsafe {
+            this.states = sph_alloc(new_cap);
+            this.key_ptrs = sph_alloc(new_cap * 8) as *i64;
+            this.key_lens = sph_alloc(new_cap * 8) as *i64;
+            this.vals = sph_alloc(new_cap * sizeof(V)) as *V;
+            this.cap = new_cap;
+            this.count = 0;
+
+            let mut i: i64 = 0;
+            while (i < new_cap) {
+                *(this.states + i) = 0 as u8;
+                i = i + 1;
+            }
+
+            i = 0;
+            while (i < old_cap) {
+                if ((*(old_states + i)) as i32 == 1) {
+                    let kp: *u8 = (*(old_ptrs + i)) as *u8;
+                    let kl: i64 = *(old_lens + i);
+                    let v: V = *(old_vals + i);
+                    let mut idx: i64 = str_fnv1a(kp, kl) % this.cap;
+                    while ((*(this.states + idx)) as i32 == 1) {
+                        idx = (idx + 1) % this.cap;
+                    }
+                    *(this.states + idx) = 1 as u8;
+                    *(this.key_ptrs + idx) = kp as i64;
+                    *(this.key_lens + idx) = kl;
+                    *(this.vals + idx) = v;
+                    this.count = this.count + 1;
+                }
+                i = i + 1;
+            }
+
+            if (old_cap > 0) {
+                sph_free(old_states);
+                sph_free(old_ptrs as *u8);
+                sph_free(old_lens as *u8);
+                sph_free(old_vals as *u8);
+            }
+        }
+    }
+
+    fn insert(key: string, val: V): void {
+        if (this.cap == 0 || (this.count + 1) * 10 >= this.cap * 7) {
+            let mut next_cap: i64 = 16;
+            if (this.cap > 0) { next_cap = this.cap * 2; }
+            this.rehash(next_cap);
+        }
+        let kp: *u8 = str_as_ptr(key);
+        let kl: i64 = key.len();
+        let mut idx: i64 = str_fnv1a(kp, kl) % this.cap;
+        let mut first_tomb: i64 = -1;
+        let mut step: i64 = 0;
+        unsafe {
+            while (step < this.cap) {
+                let st: i32 = (*(this.states + idx)) as i32;
+                if (st == 0) {
+                    let mut target: i64 = idx;
+                    if (first_tomb >= 0) { target = first_tomb; }
+                    let kcopy: *u8 = sph_alloc(kl + 1);
+                    let mut c: i64 = 0;
+                    while (c < kl) {
+                        *(kcopy + c) = *(kp + c);
+                        c = c + 1;
+                    }
+                    *(kcopy + kl) = 0 as u8;
+                    *(this.states + target) = 1 as u8;
+                    *(this.key_ptrs + target) = kcopy as i64;
+                    *(this.key_lens + target) = kl;
+                    *(this.vals + target) = val;
+                    this.count = this.count + 1;
+                    return;
+                }
+                if (st == 1) {
+                    let ep: *u8 = (*(this.key_ptrs + idx)) as *u8;
+                    let el: i64 = *(this.key_lens + idx);
+                    if (str_mem_eq(ep, el, kp, kl)) {
+                        *(this.vals + idx) = val;
+                        return;
+                    }
+                } else if (st == 2 && first_tomb < 0) {
+                    first_tomb = idx;
+                }
+                idx = (idx + 1) % this.cap;
+                step = step + 1;
+            }
+        }
+    }
+
+    fn get(key: string): Option<V> {
+        if (this.cap == 0 || this.count == 0) { return None; }
+        let kp: *u8 = str_as_ptr(key);
+        let kl: i64 = key.len();
+        let mut idx: i64 = str_fnv1a(kp, kl) % this.cap;
+        let mut step: i64 = 0;
+        unsafe {
+            while (step < this.cap) {
+                let st: i32 = (*(this.states + idx)) as i32;
+                if (st == 0) { return None; }
+                if (st == 1) {
+                    let ep: *u8 = (*(this.key_ptrs + idx)) as *u8;
+                    let el: i64 = *(this.key_lens + idx);
+                    if (str_mem_eq(ep, el, kp, kl)) {
+                        return Some(*(this.vals + idx));
+                    }
+                }
+                idx = (idx + 1) % this.cap;
+                step = step + 1;
+            }
+        }
+        return None;
+    }
+
+    fn contains(key: string): bool {
+        return this.get(key).is_some();
+    }
+
+    fn remove(key: string): bool {
+        if (this.cap == 0 || this.count == 0) { return false; }
+        let kp: *u8 = str_as_ptr(key);
+        let kl: i64 = key.len();
+        let mut idx: i64 = str_fnv1a(kp, kl) % this.cap;
+        let mut step: i64 = 0;
+        unsafe {
+            while (step < this.cap) {
+                let st: i32 = (*(this.states + idx)) as i32;
+                if (st == 0) { return false; }
+                if (st == 1) {
+                    let ep: *u8 = (*(this.key_ptrs + idx)) as *u8;
+                    let el: i64 = *(this.key_lens + idx);
+                    if (str_mem_eq(ep, el, kp, kl)) {
+                        sph_free(ep);
+                        *(this.states + idx) = 2 as u8;
+                        *(this.key_ptrs + idx) = 0;
+                        *(this.key_lens + idx) = 0;
+                        this.count = this.count - 1;
+                        return true;
+                    }
+                }
+                idx = (idx + 1) % this.cap;
+                step = step + 1;
+            }
+        }
+        return false;
+    }
+
+    fn len(): i64 {
+        return this.count;
+    }
+
+    fn drop(): void {
+        if (this.cap > 0) {
+            unsafe {
+                let mut i: i64 = 0;
+                while (i < this.cap) {
+                    if ((*(this.states + i)) as i32 == 1) {
+                        let ep: *u8 = (*(this.key_ptrs + i)) as *u8;
+                        sph_free(ep);
+                    }
+                    i = i + 1;
+                }
+                sph_free(this.states);
+                sph_free(this.key_ptrs as *u8);
+                sph_free(this.key_lens as *u8);
+                sph_free(this.vals as *u8);
+            }
+            this.cap = 0;
+            this.count = 0;
+        }
+    }
+}
+
+fn str_map_new<V>(): StrMap<V> {
+    unsafe {
+        return StrMap<V> {
+            states: 0 as *u8,
+            key_ptrs: 0 as *i64,
+            key_lens: 0 as *i64,
+            vals: 0 as *V,
+            cap: 0 as i64,
+            count: 0 as i64,
+        };
+    }
+}
+
+class HashMap<K, V> implements Drop {
+    keys: *K,
+    vals: *V,
+    states: *u8,
+    cap: i64,
+    count: i64,
+
+    fn hash_val(k: K): i64 {
+        let mut x: u64 = (k as i64) as u64;
+        x = (x ^ (x >> (30 as u64))) * (6364136223846793005 as u64);
+        x = (x ^ (x >> (27 as u64))) * (2862933555777941757 as u64);
+        x = x ^ (x >> (31 as u64));
+        let mut res: i64 = (x >> (1 as u64)) as i64;
+        if (res < 0) { res = 0 - res; }
+        return res;
+    }
+
+    fn rehash(new_cap: i64): void {
+        let old_states: *u8 = this.states;
+        let old_keys: *K = this.keys;
+        let old_vals: *V = this.vals;
+        let old_cap: i64 = this.cap;
+
+        unsafe {
+            this.states = sph_alloc(new_cap);
+            this.keys = sph_alloc(new_cap * sizeof(K)) as *K;
+            this.vals = sph_alloc(new_cap * sizeof(V)) as *V;
+            this.cap = new_cap;
+            this.count = 0;
+
+            let mut i: i64 = 0;
+            while (i < new_cap) {
+                *(this.states + i) = 0 as u8;
+                i = i + 1;
+            }
+
+            i = 0;
+            while (i < old_cap) {
+                if ((*(old_states + i)) as i32 == 1) {
+                    let k: K = *(old_keys + i);
+                    let v: V = *(old_vals + i);
+                    let mut idx: i64 = this.hash_val(k) % this.cap;
+                    while ((*(this.states + idx)) as i32 == 1) {
+                        idx = (idx + 1) % this.cap;
+                    }
+                    *(this.states + idx) = 1 as u8;
+                    *(this.keys + idx) = k;
+                    *(this.vals + idx) = v;
+                    this.count = this.count + 1;
+                }
+                i = i + 1;
+            }
+
+            if (old_cap > 0) {
+                sph_free(old_states);
+                sph_free(old_keys as *u8);
+                sph_free(old_vals as *u8);
+            }
+        }
+    }
+
+    fn insert(key: K, val: V): void {
+        if (this.cap == 0 || (this.count + 1) * 10 >= this.cap * 7) {
+            let mut next_cap: i64 = 16;
+            if (this.cap > 0) { next_cap = this.cap * 2; }
+            this.rehash(next_cap);
+        }
+        let mut idx: i64 = this.hash_val(key) % this.cap;
+        let mut first_tomb: i64 = -1;
+        let mut step: i64 = 0;
+        unsafe {
+            while (step < this.cap) {
+                let st: i32 = (*(this.states + idx)) as i32;
+                if (st == 0) {
+                    let mut target: i64 = idx;
+                    if (first_tomb >= 0) { target = first_tomb; }
+                    *(this.states + target) = 1 as u8;
+                    *(this.keys + target) = key;
+                    *(this.vals + target) = val;
+                    this.count = this.count + 1;
+                    return;
+                }
+                if (st == 1 && *(this.keys + idx) == key) {
+                    *(this.vals + idx) = val;
+                    return;
+                }
+                if (st == 2 && first_tomb < 0) {
+                    first_tomb = idx;
+                }
+                idx = (idx + 1) % this.cap;
+                step = step + 1;
+            }
+        }
+    }
+
+    fn get(key: K): Option<V> {
+        if (this.cap == 0 || this.count == 0) { return None; }
+        let mut idx: i64 = this.hash_val(key) % this.cap;
+        let mut step: i64 = 0;
+        unsafe {
+            while (step < this.cap) {
+                let st: i32 = (*(this.states + idx)) as i32;
+                if (st == 0) { return None; }
+                if (st == 1 && *(this.keys + idx) == key) {
+                    return Some(*(this.vals + idx));
+                }
+                idx = (idx + 1) % this.cap;
+                step = step + 1;
+            }
+        }
+        return None;
+    }
+
+    fn contains(key: K): bool {
+        return this.get(key).is_some();
+    }
+
+    fn remove(key: K): bool {
+        if (this.cap == 0 || this.count == 0) { return false; }
+        let mut idx: i64 = this.hash_val(key) % this.cap;
+        let mut step: i64 = 0;
+        unsafe {
+            while (step < this.cap) {
+                let st: i32 = (*(this.states + idx)) as i32;
+                if (st == 0) { return false; }
+                if (st == 1 && *(this.keys + idx) == key) {
+                    *(this.states + idx) = 2 as u8;
+                    this.count = this.count - 1;
+                    return true;
+                }
+                idx = (idx + 1) % this.cap;
+                step = step + 1;
+            }
+        }
+        return false;
+    }
+
+    fn len(): i64 {
+        return this.count;
+    }
+
+    fn drop(): void {
+        if (this.cap > 0) {
+            unsafe {
+                sph_free(this.states);
+                sph_free(this.keys as *u8);
+                sph_free(this.vals as *u8);
+            }
+            this.cap = 0;
+            this.count = 0;
+        }
+    }
+}
+
+fn hash_map_new<K, V>(): HashMap<K, V> {
+    unsafe {
+        return HashMap<K, V> {
+            keys: 0 as *K,
+            vals: 0 as *V,
+            states: 0 as *u8,
+            cap: 0 as i64,
+            count: 0 as i64,
+        };
+    }
+}
+
+class Set<T> {
+    inner: Vec<T>,
+
+    fn len(): i64 {
+        return this.inner.len();
+    }
+
+    fn contains(val: T): bool {
+        let n: i64 = this.inner.len();
+        let mut i: i64 = 0;
+        while (i < n) {
+            if (this.inner[i] == val) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    fn insert(val: T): bool {
+        if (this.contains(val)) { return false; }
+        this.inner.push(val);
+        return true;
+    }
+
+    fn remove(val: T): bool {
+        let n: i64 = this.inner.len();
+        let mut i: i64 = 0;
+        while (i < n) {
+            if (this.inner[i] == val) {
+                if (i + 1 < n) {
+                    this.inner[i] = this.inner[n - 1];
+                }
+                let _unused: T = this.inner.pop();
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn set_new<T>(): Set<T> {
+    let mut v: Vec<T> = Vec::new();
+    return Set<T> { inner: v };
+}
+
+class StrSet {
+    inner: StrMap<i32>,
+
+    fn insert(key: string): bool {
+        if (this.inner.contains(key)) { return false; }
+        this.inner.insert(key, 1);
+        return true;
+    }
+
+    fn contains(key: string): bool {
+        return this.inner.contains(key);
+    }
+
+    fn remove(key: string): bool {
+        return this.inner.remove(key);
+    }
+
+    fn len(): i64 {
+        return this.inner.len();
+    }
+}
+
+fn str_set_new(): StrSet {
+    return StrSet { inner: str_map_new<i32>() };
+}

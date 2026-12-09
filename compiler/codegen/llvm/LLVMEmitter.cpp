@@ -13,9 +13,12 @@ std::string LLVMEmitter::mapType(const Type& type) {
         case TypeKind::I64:      return "i64";
         case TypeKind::F32:      return "float";
         case TypeKind::F64:      return "double";
-        case TypeKind::Bool:     return "i1";
-        case TypeKind::String:   return "ptr";
-        case TypeKind::Function: return "ptr";
+        case TypeKind::Bool:      return "i1";
+        case TypeKind::String:    return "{ ptr, i64 }";
+        case TypeKind::StringBuf: return "{ ptr, i64, i64 }";
+        case TypeKind::FmtBuf:    return "{ [512 x i8], i64 }";
+        case TypeKind::Function:  return "ptr";
+        case TypeKind::Closure:  return "{ ptr, ptr }";
         case TypeKind::Struct:   return "%struct." + static_cast<const StructType&>(type).getName();
         case TypeKind::Class:     return "%class." + static_cast<const StructType&>(type).getName();
         case TypeKind::Union:     return "[" + std::to_string(type.getSize()) + " x i8]";
@@ -31,14 +34,14 @@ std::string LLVMEmitter::mapType(const Type& type) {
             const auto& arr = static_cast<const ArrayType&>(type);
             return "[" + std::to_string(arr.getElementCount()) + " x " + mapType(*arr.getElementType()) + "]";
         }
+        case TypeKind::Result:
+        case TypeKind::Option:    return "[" + std::to_string(std::max<size_t>(1, type.getSize())) + " x i8]";
         case TypeKind::Pointer:
         case TypeKind::Rc:
         case TypeKind::Arc:
         case TypeKind::Box:
         case TypeKind::Arena:
         case TypeKind::Vector:
-        case TypeKind::Result:
-        case TypeKind::Option:
         case TypeKind::Dynamic:   return "ptr";
         case TypeKind::Error:
         case TypeKind::Unknown:  return "void";
@@ -87,6 +90,33 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "declare void @sph_println_f64(double)\n";
     m_out << "declare void @sph_println_bool(i32)\n";
     m_out << "declare void @sph_println_string(ptr)\n";
+    m_out << "declare void @sph_println_str_slice(ptr, i64)\n";
+    m_out << "declare void @sph_echo_str_slice(ptr, i64)\n";
+    m_out << "declare i32 @sph_string_slice_eq(ptr, i64, ptr, i64)\n";
+    m_out << "declare ptr @sph_string_slice_concat(ptr, i64, ptr, i64)\n";
+    m_out << "declare ptr @sph_string_append_len(ptr, i64, ptr, i64)\n";
+    m_out << "declare ptr @sph_value_create_string_len(ptr, i64)\n";
+    m_out << "declare void @sph_string_buf_init(ptr)\n";
+    m_out << "declare void @sph_string_buf_init_with_cap(ptr, i64)\n";
+    m_out << "declare void @sph_string_buf_from_str(ptr, ptr, i64)\n";
+    m_out << "declare void @sph_string_buf_push_str(ptr, ptr, i64)\n";
+    m_out << "declare void @sph_string_buf_push_byte(ptr, i8)\n";
+    m_out << "declare void @sph_string_buf_push_char(ptr, i32)\n";
+    m_out << "declare void @sph_string_buf_push_i32(ptr, i32)\n";
+    m_out << "declare void @sph_string_buf_push_i64(ptr, i64)\n";
+    m_out << "declare void @sph_string_buf_push_f64(ptr, double)\n";
+    m_out << "declare void @sph_string_buf_push_bool(ptr, i32)\n";
+    m_out << "declare void @sph_string_buf_clear(ptr)\n";
+    m_out << "declare void @sph_string_buf_clone(ptr, ptr)\n";
+    m_out << "declare void @sph_string_buf_drop(ptr)\n";
+    m_out << "declare ptr @sph_string_buf_cstr(ptr)\n";
+    m_out << "declare i64 @sph_fmt_append_bytes(ptr, i64, i64, ptr, i64)\n";
+    m_out << "declare i64 @sph_fmt_append_cstr(ptr, i64, i64, ptr)\n";
+    m_out << "declare i64 @sph_fmt_append_byte(ptr, i64, i64, i8)\n";
+    m_out << "declare i64 @sph_fmt_append_i32(ptr, i64, i64, i32)\n";
+    m_out << "declare i64 @sph_fmt_append_i64(ptr, i64, i64, i64)\n";
+    m_out << "declare i64 @sph_fmt_append_f64(ptr, i64, i64, double)\n";
+    m_out << "declare i64 @sph_fmt_append_bool(ptr, i64, i64, i32)\n";
     m_out << "declare void @sph_println_f32x4(ptr)\n";
     m_out << "declare void @sph_println_i32x4(ptr)\n";
     m_out << "declare void @sph_println_f64x2(ptr)\n";
@@ -125,6 +155,13 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "declare i64 @sph_vec_cap(ptr)\n";
     m_out << "declare void @sph_vec_destroy(ptr)\n";
     m_out << "declare void @sph_panic(ptr)\n";
+    m_out << "declare void @sph_print_backtrace()\n";
+    m_out << "declare void @sph_trap_bounds(ptr, i32, i64, i64)\n";
+    m_out << "declare void @sph_trap_null(ptr, i32)\n";
+    m_out << "declare void @sph_install_crash_handler()\n";
+    m_out << "declare i32 @sph_test_exec(ptr, ptr, i32)\n";
+    m_out << "declare ptr @sph_test_last_panic()\n";
+    m_out << "declare void @sph_test_summary(i32, i32, i32, i32)\n";
     m_out << "declare ptr @sph_result_create_ok(i64, ptr)\n";
     m_out << "declare ptr @sph_result_create_err(i64, ptr)\n";
     m_out << "declare i32 @sph_result_is_ok(ptr)\n";
@@ -251,11 +288,14 @@ void LLVMEmitter::emit(const IRModule& module) {
 
 void LLVMEmitter::emitFunction(const IRFunction& fn) {
     if (fn.isDeclaration()) {
-        m_out << "declare " << mapType(*fn.getReturnType()) << " @" << fn.getName() << "(";
+        auto declMap = [&](const Type& t) {
+            return t.isString() ? std::string("ptr") : mapType(t);
+        };
+        m_out << "declare " << declMap(*fn.getReturnType()) << " @" << fn.getName() << "(";
         const auto& params = fn.getParameters();
         for (size_t i = 0; i < params.size(); ++i) {
             if (i > 0) m_out << ", ";
-            m_out << mapType(*params[i]->getType());
+            m_out << declMap(*params[i]->getType());
         }
         m_out << ")\n";
         return;
@@ -310,12 +350,14 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         }
         case IROpcode::GetFieldPtr: {
             const auto& gfp = static_cast<const GetFieldPtrInst&>(inst);
-            std::string structName = "struct";
             if (gfp.getBasePtr()->getType()->isStruct() || gfp.getBasePtr()->getType()->isClass()) {
-                structName = mapType(*gfp.getBasePtr()->getType());
+                std::string structName = mapType(*gfp.getBasePtr()->getType());
+                m_out << formatValue(gfp) << " = getelementptr inbounds " << structName
+                      << ", ptr " << formatValue(*gfp.getBasePtr()) << ", i32 0, i32 " << gfp.getFieldIndex();
+            } else {
+                m_out << formatValue(gfp) << " = getelementptr inbounds i8, ptr "
+                      << formatValue(*gfp.getBasePtr()) << ", i64 " << gfp.getByteOffset();
             }
-            m_out << formatValue(gfp) << " = getelementptr inbounds " << structName
-                  << ", ptr " << formatValue(*gfp.getBasePtr()) << ", i32 0, i32 " << gfp.getFieldIndex();
             break;
         }
         case IROpcode::GetElementPtr: {
@@ -474,7 +516,10 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
             } else if (srcType->isInteger() && dstType->isPointer()) {
                 castOp = "inttoptr";
             } else if (srcType->isInteger() && dstType->isInteger()) {
-                if (srcType->getSize() < dstType->getSize()) castOp = "sext";
+                if (srcType->getSize() < dstType->getSize()) {
+                    bool isUnsigned = srcType->isU8() || srcType->isU16() || srcType->isU32() || srcType->isU64() || srcType->isUsize();
+                    castOp = isUnsigned ? "zext" : "sext";
+                }
                 else if (srcType->getSize() > dstType->getSize()) castOp = "trunc";
                 else castOp = "bitcast";
             } else if (srcType->isFloatingPoint() && dstType->isInteger()) {

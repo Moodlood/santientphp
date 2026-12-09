@@ -1,0 +1,391 @@
+<?php
+
+// SantientPHP Standard Library: RFC 1950 / 1951 Zlib & DEFLATE Inflate / Deflate
+
+import "std/collections.sph";
+import "std/binary.sph";
+
+fn crc32(b: &[u8]): u32 {
+    let s: string = str_from_bytes(b);
+    let ptr: *u8 = str_as_ptr(s);
+    let len: i64 = s.len();
+    let mut c: u32 = 4294967295 as u32;
+    let poly: u32 = 3988292384 as u32;
+    let mut i: i64 = 0;
+    unsafe {
+        while (i < len) {
+            c = c ^ ((*(ptr + i)) as u32);
+            let mut bit: i32 = 0;
+            while (bit < 8) {
+                if ((c & (1 as u32)) != (0 as u32)) {
+                    c = (c >> (1 as u32)) ^ poly;
+                } else {
+                    c = c >> (1 as u32);
+                }
+                bit = bit + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return c ^ (4294967295 as u32);
+}
+
+fn adler32(b: &[u8]): u32 {
+    let s: string = str_from_bytes(b);
+    let ptr: *u8 = str_as_ptr(s);
+    let len: i64 = s.len();
+    let mut s1: u32 = 1 as u32;
+    let mut s2: u32 = 0 as u32;
+    let mod_val: u32 = 65521 as u32;
+    let mut i: i64 = 0;
+    unsafe {
+        while (i < len) {
+            s1 = (s1 + ((*(ptr + i)) as u32)) % mod_val;
+            s2 = (s2 + s1) % mod_val;
+            i = i + 1;
+        }
+    }
+    return (s2 << (16 as u32)) | s1;
+}
+
+class BitStream {
+    ptr: *u8,
+    len: i64,
+    byte_pos: i64,
+    bit_buf: u32,
+    bit_cnt: i32,
+
+    fn ensure_bits(n: i32): bool {
+        unsafe {
+            while (this.bit_cnt < n) {
+                if (this.byte_pos >= this.len) {
+                    return false;
+                }
+                let b: u32 = (*(this.ptr + this.byte_pos)) as u32;
+                this.byte_pos = this.byte_pos + 1;
+                this.bit_buf = this.bit_buf | (b << (this.bit_cnt as u32));
+                this.bit_cnt = this.bit_cnt + 8;
+            }
+        }
+        return true;
+    }
+
+    fn read_bits(n: i32): Result<i32, CodecError> {
+        if (n == 0) { return Ok(0); }
+        if (!this.ensure_bits(n)) {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let mask: u32 = ((1 as u32) << (n as u32)) - (1 as u32);
+        let val: i32 = (this.bit_buf & mask) as i32;
+        this.bit_buf = this.bit_buf >> (n as u32);
+        this.bit_cnt = this.bit_cnt - n;
+        return Ok(val);
+    }
+
+    fn align_to_byte(): void {
+        let drop_bits: i32 = this.bit_cnt & 7;
+        this.bit_buf = this.bit_buf >> (drop_bits as u32);
+        this.bit_cnt = this.bit_cnt - drop_bits;
+    }
+
+    fn read_aligned_u16(): Result<i32, CodecError> {
+        this.align_to_byte();
+        let lo: i32 = this.read_bits(8)?;
+        let hi: i32 = this.read_bits(8)?;
+        return Ok(lo | (hi << 8));
+    }
+}
+
+struct HuffTable {
+    counts: [i32; 16],
+    symbols: [i32; 320],
+}
+
+fn build_huff_table(lengths: *i32, num_syms: i32): HuffTable {
+    let mut tbl = HuffTable {
+        counts: [0; 16],
+        symbols: [0; 320],
+    };
+    unsafe {
+        let mut i: i32 = 0;
+        while (i < num_syms) {
+            let l: i32 = *(lengths + i);
+            if (l > 0 && l < 16) {
+                tbl.counts[l] = tbl.counts[l] + 1;
+            }
+            i = i + 1;
+        }
+        let mut offs: [i32; 16] = [0; 16];
+        let mut sum: i32 = 0;
+        let mut b: i32 = 1;
+        while (b < 16) {
+            offs[b] = sum;
+            sum = sum + tbl.counts[b];
+            b = b + 1;
+        }
+        i = 0;
+        while (i < num_syms) {
+            let l: i32 = *(lengths + i);
+            if (l > 0 && l < 16) {
+                let slot: i32 = offs[l];
+                tbl.symbols[slot] = i;
+                offs[l] = slot + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return tbl;
+}
+
+fn decode_huff(bs: *BitStream, tbl: *HuffTable): Result<i32, CodecError> {
+    let mut code: i32 = 0;
+    let mut first: i32 = 0;
+    let mut index: i32 = 0;
+    let mut len: i32 = 1;
+    unsafe {
+        while (len <= 15) {
+            let bit: i32 = (*bs).read_bits(1)?;
+            code = code | bit;
+            let cnt: i32 = (*tbl).counts[len];
+            if (code - cnt < first) {
+                return Ok((*tbl).symbols[index + (code - first)]);
+            }
+            index = index + cnt;
+            first = (first + cnt) << 1;
+            code = code << 1;
+            len = len + 1;
+        }
+    }
+    return Err(CodecError::CorruptedStream);
+}
+
+fn deflate_length_base(sym: i32): i32 {
+    let bases: [i32; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    ];
+    return bases[sym - 257];
+}
+
+fn deflate_length_extra(sym: i32): i32 {
+    let ex: [i32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    ];
+    return ex[sym - 257];
+}
+
+fn deflate_dist_base(sym: i32): i32 {
+    let bases: [i32; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    ];
+    return bases[sym];
+}
+
+fn deflate_dist_extra(sym: i32): i32 {
+    let ex: [i32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    ];
+    return ex[sym];
+}
+
+fn decode_huff_block(bs: *BitStream, lit_tbl: *HuffTable, dist_tbl: *HuffTable, out: *ByteVec): Result<bool, CodecError> {
+    unsafe {
+        while (true) {
+            let sym: i32 = decode_huff(bs, lit_tbl)?;
+            if (sym < 256) {
+                (*out).push(sym as u8);
+            } else if (sym == 256) {
+                return Ok(true);
+            } else {
+                if (sym > 285) { return Err(CodecError::CorruptedStream); }
+                let extra_len: i32 = (*bs).read_bits(deflate_length_extra(sym))?;
+                let length: i32 = deflate_length_base(sym) + extra_len;
+                let dist_sym: i32 = decode_huff(bs, dist_tbl)?;
+                if (dist_sym >= 30) { return Err(CodecError::CorruptedStream); }
+                let extra_dist: i32 = (*bs).read_bits(deflate_dist_extra(dist_sym))?;
+                let dist: i64 = (deflate_dist_base(dist_sym) + extra_dist) as i64;
+                let cur_len: i64 = (*out).len();
+                if (dist <= 0 || dist > cur_len) { return Err(CodecError::CorruptedStream); }
+                let mut k: i32 = 0;
+                while (k < length) {
+                    let b: u8 = (*out).get((*out).len() - dist);
+                    (*out).push(b);
+                    k = k + 1;
+                }
+            }
+        }
+    }
+    return Ok(true);
+}
+
+fn deflate_decompress(src: &[u8]): Result<ByteVec, CodecError> {
+    let s: string = str_from_bytes(src);
+    let mut bs = BitStream {
+        ptr: str_as_ptr(s),
+        len: s.len(),
+        byte_pos: 0 as i64,
+        bit_buf: 0 as u32,
+        bit_cnt: 0,
+    };
+    let mut out: ByteVec = byte_vec_with_cap(s.len() * 2 + 16);
+
+    let mut bfinal: i32 = 0;
+    while (bfinal == 0) {
+        bfinal = bs.read_bits(1)?;
+        let btype: i32 = bs.read_bits(2)?;
+        if (btype == 0) {
+            let blen: i32 = bs.read_aligned_u16()?;
+            let nlen: i32 = bs.read_aligned_u16()?;
+            if ((blen ^ nlen) != 65535) {
+                return Err(CodecError::CorruptedStream);
+            }
+            let mut k: i32 = 0;
+            while (k < blen) {
+                let b: i32 = bs.read_bits(8)?;
+                out.push(b as u8);
+                k = k + 1;
+            }
+        } else if (btype == 1) {
+            let mut lit_lens: [i32; 288] = [0; 288];
+            let mut i: i32 = 0;
+            while (i <= 143) { lit_lens[i] = 8; i = i + 1; }
+            while (i <= 255) { lit_lens[i] = 9; i = i + 1; }
+            while (i <= 279) { lit_lens[i] = 7; i = i + 1; }
+            while (i <= 287) { lit_lens[i] = 8; i = i + 1; }
+            let mut dist_lens: [i32; 32] = [5; 32];
+            unsafe {
+                let lit_tbl: HuffTable = build_huff_table(&lit_lens[0], 288);
+                let dist_tbl: HuffTable = build_huff_table(&dist_lens[0], 32);
+                decode_huff_block(&bs, &lit_tbl, &dist_tbl, &out)?;
+            }
+        } else if (btype == 2) {
+            let hlit: i32 = bs.read_bits(5)? + 257;
+            let hdist: i32 = bs.read_bits(5)? + 1;
+            let hclen: i32 = bs.read_bits(4)? + 4;
+            let cl_order: [i32; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+            let mut cl_lens: [i32; 19] = [0; 19];
+            let mut i: i32 = 0;
+            while (i < hclen) {
+                cl_lens[cl_order[i]] = bs.read_bits(3)?;
+                i = i + 1;
+            }
+            let mut lengths: [i32; 320] = [0; 320];
+            unsafe {
+                let cl_tbl: HuffTable = build_huff_table(&cl_lens[0], 19);
+                let total: i32 = hlit + hdist;
+                i = 0;
+                while (i < total) {
+                    let sym: i32 = decode_huff(&bs, &cl_tbl)?;
+                    if (sym < 16) {
+                        lengths[i] = sym;
+                        i = i + 1;
+                    } else {
+                        let mut rep_val: i32 = 0;
+                        let mut rep_cnt: i32 = 0;
+                        if (sym == 16) {
+                            if (i == 0) { return Err(CodecError::CorruptedStream); }
+                            rep_val = lengths[i - 1];
+                            rep_cnt = 3 + bs.read_bits(2)?;
+                        } else if (sym == 17) {
+                            rep_val = 0;
+                            rep_cnt = 3 + bs.read_bits(3)?;
+                        } else {
+                            rep_val = 0;
+                            rep_cnt = 11 + bs.read_bits(7)?;
+                        }
+                        let mut r: i32 = 0;
+                        while (r < rep_cnt && i < total) {
+                            lengths[i] = rep_val;
+                            i = i + 1;
+                            r = r + 1;
+                        }
+                    }
+                }
+                let lit_tbl: HuffTable = build_huff_table(&lengths[0], hlit);
+                let dist_tbl: HuffTable = build_huff_table(&lengths[hlit], hdist);
+                decode_huff_block(&bs, &lit_tbl, &dist_tbl, &out)?;
+            }
+        } else {
+            return Err(CodecError::CorruptedStream);
+        }
+    }
+
+    return Ok(out);
+}
+
+fn zlib_decompress(src: &[u8]): Result<ByteVec, CodecError> {
+    let s: string = str_from_bytes(src);
+    let len: i64 = s.len();
+    if (len < 6) {
+        return Err(CodecError::InvalidHeader);
+    }
+    let ptr: *u8 = str_as_ptr(s);
+    unsafe {
+        let cmf: i32 = (*(ptr + 0)) as i32;
+        let flg: i32 = (*(ptr + 1)) as i32;
+        if ((cmf & 15) != 8 || ((cmf * 256 + flg) % 31) != 0) {
+            return Err(CodecError::InvalidHeader);
+        }
+        if ((flg & 32) != 0) {
+            return Err(CodecError::Unsupported);
+        }
+        let payload: &[u8] = str_as_bytes(str_from_raw(ptr + 2, len - 6));
+        let out: ByteVec = deflate_decompress(payload)?;
+        let expected_adler: u32 = adler32(out.as_bytes());
+        let b0: u32 = (*(ptr + (len - 4))) as u32;
+        let b1: u32 = (*(ptr + (len - 3))) as u32;
+        let b2: u32 = (*(ptr + (len - 2))) as u32;
+        let b3: u32 = (*(ptr + (len - 1))) as u32;
+        let actual_adler: u32 = (b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3;
+        if (expected_adler != actual_adler) {
+            return Err(CodecError::CorruptedStream);
+        }
+        return Ok(out);
+    }
+}
+
+fn deflate_compress_stored(src: &[u8]): ByteVec {
+    let s: string = str_from_bytes(src);
+    let len: i64 = s.len();
+    let ptr: *u8 = str_as_ptr(s);
+    let mut w: BytesWriter = bytes_writer_new();
+    let mut pos: i64 = 0;
+    if (len == 0) {
+        w.write_u8(1 as u8);
+        w.write_u16_le(0 as u16);
+        w.write_u16_le(65535 as u16);
+    } else {
+        unsafe {
+            while (pos < len) {
+                let mut chunk: i64 = len - pos;
+                if (chunk > 65535) { chunk = 65535; }
+                let mut is_final: i32 = 0;
+                if (pos + chunk >= len) { is_final = 1; }
+                w.write_u8(is_final as u8);
+                w.write_u16_le(chunk as u16);
+                w.write_u16_le(((chunk as i32) ^ 65535) as u16);
+                w.write_raw(ptr + pos, chunk);
+                pos = pos + chunk;
+            }
+        }
+    }
+    let mut bv: ByteVec = byte_vec_with_cap(w.len);
+    bv.append_raw(w.data, w.len);
+    return bv;
+}
+
+fn zlib_compress_stored(src: &[u8]): ByteVec {
+    let raw_def: ByteVec = deflate_compress_stored(src);
+    let chk: u32 = adler32(src);
+    let mut w: BytesWriter = bytes_writer_new();
+    w.write_u8(120 as u8);
+    w.write_u8(1 as u8);
+    w.write_raw(raw_def.data, raw_def.len);
+    w.write_u32_be(chk);
+    let mut bv: ByteVec = byte_vec_with_cap(w.len);
+    bv.append_raw(w.data, w.len);
+    return bv;
+}

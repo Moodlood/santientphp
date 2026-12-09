@@ -1,21 +1,700 @@
 <?php
 
-// SantientPHP Standard Library: JSON Parsing & Serializing
+// SantientPHP Standard Library: Full Recursive-Descent JSON Parser & Serializer
+
+import "std/collections.sph";
+
+enum JsonKind {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object
+}
+
+enum JsonError {
+    UnexpectedEof,
+    UnexpectedToken,
+    InvalidEscape,
+    InvalidNumber,
+    TrailingData,
+    MaxDepthExceeded,
+    TypeMismatch,
+    KeyNotFound,
+    OutOfBounds
+}
+
+struct JsonNode {
+    kind: JsonKind,
+    bool_val: bool,
+    num_val: f64,
+    str_off: i64,
+    str_len: i64,
+    first_child: i64,
+    child_count: i64,
+    key_off: i64,
+    key_len: i64,
+}
+
+fn json_make_node(kind: JsonKind): JsonNode {
+    return JsonNode {
+        kind: kind,
+        bool_val: false,
+        num_val: 0.0,
+        str_off: 0 as i64,
+        str_len: 0 as i64,
+        first_child: 0 as i64,
+        child_count: 0 as i64,
+        key_off: 0 as i64,
+        key_len: 0 as i64,
+    };
+}
+
+class JsonDoc {
+    nodes: List<JsonNode>,
+    edges: List<i64>,
+    edge_keys_off: List<i64>,
+    edge_keys_len: List<i64>,
+    strings: ByteVec,
+    root_idx: i64,
+
+    fn root(): i64 {
+        return this.root_idx;
+    }
+
+    fn node_count(): i64 {
+        return this.nodes.len();
+    }
+
+    fn kind(idx: i64): JsonKind {
+        if (idx < 0 || idx >= this.nodes.len()) {
+            return JsonKind::Null;
+        }
+        let n: JsonNode = this.nodes.get(idx);
+        return n.kind;
+    }
+
+    fn is_null(idx: i64): bool {
+        return this.kind(idx) == JsonKind::Null;
+    }
+
+    fn as_bool(idx: i64): Result<bool, JsonError> {
+        if (idx < 0 || idx >= this.nodes.len()) {
+            return Err(JsonError::OutOfBounds);
+        }
+        let n: JsonNode = this.nodes.get(idx);
+        if (n.kind != JsonKind::Bool) {
+            return Err(JsonError::TypeMismatch);
+        }
+        return Ok(n.bool_val);
+    }
+
+    fn as_number(idx: i64): Result<f64, JsonError> {
+        if (idx < 0 || idx >= this.nodes.len()) {
+            return Err(JsonError::OutOfBounds);
+        }
+        let n: JsonNode = this.nodes.get(idx);
+        if (n.kind != JsonKind::Number) {
+            return Err(JsonError::TypeMismatch);
+        }
+        return Ok(n.num_val);
+    }
+
+    fn as_i64(idx: i64): Result<i64, JsonError> {
+        let v: f64 = this.as_number(idx)?;
+        return Ok(v as i64);
+    }
+
+    fn as_str(idx: i64): Result<string, JsonError> {
+        if (idx < 0 || idx >= this.nodes.len()) {
+            return Err(JsonError::OutOfBounds);
+        }
+        let n: JsonNode = this.nodes.get(idx);
+        if (n.kind != JsonKind::String) {
+            return Err(JsonError::TypeMismatch);
+        }
+        if (n.str_len <= 0) {
+            return Ok("");
+        }
+        unsafe {
+            return Ok(str_from_raw(this.strings.as_ptr() + n.str_off, n.str_len));
+        }
+    }
+
+    fn len(idx: i64): i64 {
+        if (idx < 0 || idx >= this.nodes.len()) {
+            return 0;
+        }
+        let n: JsonNode = this.nodes.get(idx);
+        if (n.kind != JsonKind::Array && n.kind != JsonKind::Object) {
+            return 0;
+        }
+        return n.child_count;
+    }
+
+    fn at(arr_idx: i64, pos: i64): Result<i64, JsonError> {
+        if (arr_idx < 0 || arr_idx >= this.nodes.len()) {
+            return Err(JsonError::OutOfBounds);
+        }
+        let n: JsonNode = this.nodes.get(arr_idx);
+        if (n.kind != JsonKind::Array && n.kind != JsonKind::Object) {
+            return Err(JsonError::TypeMismatch);
+        }
+        if (pos < 0 || pos >= n.child_count) {
+            return Err(JsonError::OutOfBounds);
+        }
+        return Ok(this.edges.get(n.first_child + pos));
+    }
+
+    fn key_at(obj_idx: i64, pos: i64): Result<string, JsonError> {
+        if (obj_idx < 0 || obj_idx >= this.nodes.len()) {
+            return Err(JsonError::OutOfBounds);
+        }
+        let n: JsonNode = this.nodes.get(obj_idx);
+        if (n.kind != JsonKind::Object) {
+            return Err(JsonError::TypeMismatch);
+        }
+        if (pos < 0 || pos >= n.child_count) {
+            return Err(JsonError::OutOfBounds);
+        }
+        let e_idx: i64 = n.first_child + pos;
+        let k_off: i64 = this.edge_keys_off.get(e_idx);
+        let k_len: i64 = this.edge_keys_len.get(e_idx);
+        if (k_len <= 0) {
+            return Ok("");
+        }
+        unsafe {
+            return Ok(str_from_raw(this.strings.as_ptr() + k_off, k_len));
+        }
+    }
+
+    fn get(obj_idx: i64, key: string): Result<i64, JsonError> {
+        if (obj_idx < 0 || obj_idx >= this.nodes.len()) {
+            return Err(JsonError::OutOfBounds);
+        }
+        let n: JsonNode = this.nodes.get(obj_idx);
+        if (n.kind != JsonKind::Object) {
+            return Err(JsonError::TypeMismatch);
+        }
+        let kp: *u8 = str_as_ptr(key);
+        let kl: i64 = key.len();
+        unsafe {
+            let sptr: *u8 = this.strings.as_ptr();
+            let mut i: i64 = 0;
+            while (i < n.child_count) {
+                let e_idx: i64 = n.first_child + i;
+                let k_off: i64 = this.edge_keys_off.get(e_idx);
+                let k_len: i64 = this.edge_keys_len.get(e_idx);
+                if (k_len == kl) {
+                    let mut eq: bool = true;
+                    let mut j: i64 = 0;
+                    while (j < kl) {
+                        if (*(sptr + (k_off + j)) != *(kp + j)) {
+                            eq = false;
+                            break;
+                        }
+                        j = j + 1;
+                    }
+                    if (eq) {
+                        return Ok(this.edges.get(e_idx));
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        return Err(JsonError::KeyNotFound);
+    }
+
+    fn write_escaped(out: *StringBuf, off: i64, slen: i64): void {
+        unsafe {
+            (*out).push_byte(34 as u8);
+            let base: *u8 = this.strings.as_ptr() + off;
+            let mut i: i64 = 0;
+            while (i < slen) {
+                let b: i32 = (*(base + i)) as i32;
+                if (b == 34) {
+                    (*out).push_str("\\\"");
+                } else if (b == 92) {
+                    (*out).push_str("\\\\");
+                } else if (b == 10) {
+                    (*out).push_str("\\n");
+                } else if (b == 13) {
+                    (*out).push_str("\\r");
+                } else if (b == 9) {
+                    (*out).push_str("\\t");
+                } else if (b == 8) {
+                    (*out).push_str("\\b");
+                } else if (b == 12) {
+                    (*out).push_str("\\f");
+                } else {
+                    (*out).push_byte(b as u8);
+                }
+                i = i + 1;
+            }
+            (*out).push_byte(34 as u8);
+        }
+    }
+
+    fn stringify_into(idx: i64, out: *StringBuf): void {
+        unsafe {
+            if (idx < 0 || idx >= this.nodes.len()) {
+                (*out).push_str("null");
+                return;
+            }
+            let n: JsonNode = this.nodes.get(idx);
+            if (n.kind == JsonKind::Null) {
+                (*out).push_str("null");
+            } else if (n.kind == JsonKind::Bool) {
+                (*out).push_bool(n.bool_val);
+            } else if (n.kind == JsonKind::Number) {
+                let as_int: i64 = n.num_val as i64;
+                if ((as_int as f64) == n.num_val) {
+                    (*out).push_i64(as_int);
+                } else {
+                    (*out).push_f64(n.num_val);
+                }
+            } else if (n.kind == JsonKind::String) {
+                this.write_escaped(out, n.str_off, n.str_len);
+            } else if (n.kind == JsonKind::Array) {
+                (*out).push_byte(91 as u8);
+                let mut i: i64 = 0;
+                while (i < n.child_count) {
+                    if (i > 0) { (*out).push_byte(44 as u8); }
+                    let child_idx: i64 = this.edges.get(n.first_child + i);
+                    this.stringify_into(child_idx, out);
+                    i = i + 1;
+                }
+                (*out).push_byte(93 as u8);
+            } else {
+                (*out).push_byte(123 as u8);
+                let mut i: i64 = 0;
+                while (i < n.child_count) {
+                    if (i > 0) { (*out).push_byte(44 as u8); }
+                    let e_idx: i64 = n.first_child + i;
+                    let k_off: i64 = this.edge_keys_off.get(e_idx);
+                    let k_len: i64 = this.edge_keys_len.get(e_idx);
+                    this.write_escaped(out, k_off, k_len);
+                    (*out).push_byte(58 as u8);
+                    let child_idx: i64 = this.edges.get(e_idx);
+                    this.stringify_into(child_idx, out);
+                    i = i + 1;
+                }
+                (*out).push_byte(125 as u8);
+            }
+        }
+    }
+
+    fn stringify(): StringBuf {
+        let mut out: StringBuf = StringBuf::new();
+        unsafe {
+            this.stringify_into(this.root_idx, &out);
+        }
+        return out;
+    }
+}
+
+class JsonParserState {
+    ptr: *u8,
+    len: i64,
+    pos: i64,
+    nodes: *List<JsonNode>,
+    edges: *List<i64>,
+    edge_keys_off: *List<i64>,
+    edge_keys_len: *List<i64>,
+    strings: *ByteVec,
+
+    fn skip_ws(): void {
+        unsafe {
+            while (this.pos < this.len) {
+                let c: i32 = (*(this.ptr + this.pos)) as i32;
+                if (c == 32 || c == 9 || c == 10 || c == 13) {
+                    this.pos = this.pos + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn peek(): i32 {
+        if (this.pos >= this.len) { return -1; }
+        unsafe {
+            return (*(this.ptr + this.pos)) as i32;
+        }
+    }
+
+    fn push_node(n: JsonNode): i64 {
+        unsafe {
+            let idx: i64 = (*this.nodes).len();
+            (*this.nodes).push(n);
+            return idx;
+        }
+    }
+
+    fn match_kw(kptr: *u8, klen: i64): bool {
+        if (this.pos + klen > this.len) { return false; }
+        unsafe {
+            let mut i: i64 = 0;
+            while (i < klen) {
+                if (*(this.ptr + (this.pos + i)) != *(kptr + i)) {
+                    return false;
+                }
+                i = i + 1;
+            }
+        }
+        this.pos = this.pos + klen;
+        return true;
+    }
+
+    fn parse_hex_digit(c: i32): i32 {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 65 && c <= 70) { return 10 + (c - 65); }
+        if (c >= 97 && c <= 102) { return 10 + (c - 97); }
+        return -1;
+    }
+
+    fn parse_string_range(out_off: *i64, out_len: *i64): Result<bool, JsonError> {
+        if (this.peek() != 34) {
+            return Err(JsonError::UnexpectedToken);
+        }
+        this.pos = this.pos + 1;
+        unsafe {
+            let start_off: i64 = (*this.strings).len();
+            while (this.pos < this.len) {
+                let c: i32 = (*(this.ptr + this.pos)) as i32;
+                this.pos = this.pos + 1;
+                if (c == 34) {
+                    *out_off = start_off;
+                    *out_len = (*this.strings).len() - start_off;
+                    return Ok(true);
+                }
+                if (c < 32) {
+                    return Err(JsonError::InvalidEscape);
+                }
+                if (c == 92) {
+                    if (this.pos >= this.len) {
+                        return Err(JsonError::UnexpectedEof);
+                    }
+                    let esc: i32 = (*(this.ptr + this.pos)) as i32;
+                    this.pos = this.pos + 1;
+                    if (esc == 34) { (*this.strings).push(34 as u8); }
+                    else if (esc == 92) { (*this.strings).push(92 as u8); }
+                    else if (esc == 47) { (*this.strings).push(47 as u8); }
+                    else if (esc == 98) { (*this.strings).push(8 as u8); }
+                    else if (esc == 102) { (*this.strings).push(12 as u8); }
+                    else if (esc == 110) { (*this.strings).push(10 as u8); }
+                    else if (esc == 114) { (*this.strings).push(13 as u8); }
+                    else if (esc == 116) { (*this.strings).push(9 as u8); }
+                    else if (esc == 117) {
+                        if (this.pos + 4 > this.len) {
+                            return Err(JsonError::UnexpectedEof);
+                        }
+                        let d0: i32 = this.parse_hex_digit((*(this.ptr + this.pos)) as i32);
+                        let d1: i32 = this.parse_hex_digit((*(this.ptr + (this.pos + 1))) as i32);
+                        let d2: i32 = this.parse_hex_digit((*(this.ptr + (this.pos + 2))) as i32);
+                        let d3: i32 = this.parse_hex_digit((*(this.ptr + (this.pos + 3))) as i32);
+                        if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0) {
+                            return Err(JsonError::InvalidEscape);
+                        }
+                        this.pos = this.pos + 4;
+                        let cp: i32 = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+                        if (cp < 128) {
+                            (*this.strings).push(cp as u8);
+                        } else if (cp < 2048) {
+                            (*this.strings).push((192 | (cp >> 6)) as u8);
+                            (*this.strings).push((128 | (cp & 63)) as u8);
+                        } else {
+                            (*this.strings).push((224 | (cp >> 12)) as u8);
+                            (*this.strings).push((128 | ((cp >> 6) & 63)) as u8);
+                            (*this.strings).push((128 | (cp & 63)) as u8);
+                        }
+                    } else {
+                        return Err(JsonError::InvalidEscape);
+                    }
+                } else {
+                    (*this.strings).push(c as u8);
+                }
+            }
+        }
+        return Err(JsonError::UnexpectedEof);
+    }
+
+    fn parse_number(): Result<i64, JsonError> {
+        let mut neg: bool = false;
+        if (this.peek() == 45) {
+            neg = true;
+            this.pos = this.pos + 1;
+        }
+        let first: i32 = this.peek();
+        if (first < 48 || first > 57) {
+            return Err(JsonError::InvalidNumber);
+        }
+        let mut val: f64 = 0.0;
+        unsafe {
+            if (first == 48) {
+                this.pos = this.pos + 1;
+                let next: i32 = this.peek();
+                if (next >= 48 && next <= 57) {
+                    return Err(JsonError::InvalidNumber);
+                }
+            } else {
+                while (this.pos < this.len) {
+                    let d: i32 = (*(this.ptr + this.pos)) as i32;
+                    if (d >= 48 && d <= 57) {
+                        val = val * 10.0 + ((d - 48) as f64);
+                        this.pos = this.pos + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            if (this.peek() == 46) {
+                this.pos = this.pos + 1;
+                let f0: i32 = this.peek();
+                if (f0 < 48 || f0 > 57) {
+                    return Err(JsonError::InvalidNumber);
+                }
+                let mut scale: f64 = 0.1;
+                while (this.pos < this.len) {
+                    let d: i32 = (*(this.ptr + this.pos)) as i32;
+                    if (d >= 48 && d <= 57) {
+                        val = val + ((d - 48) as f64) * scale;
+                        scale = scale * 0.1;
+                        this.pos = this.pos + 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let e_ch: i32 = this.peek();
+            if (e_ch == 101 || e_ch == 69) {
+                this.pos = this.pos + 1;
+                let mut exp_neg: bool = false;
+                let sign_c: i32 = this.peek();
+                if (sign_c == 45) {
+                    exp_neg = true;
+                    this.pos = this.pos + 1;
+                } else if (sign_c == 43) {
+                    this.pos = this.pos + 1;
+                }
+                let e0: i32 = this.peek();
+                if (e0 < 48 || e0 > 57) {
+                    return Err(JsonError::InvalidNumber);
+                }
+                let mut exp_val: i32 = 0;
+                while (this.pos < this.len) {
+                    let d: i32 = (*(this.ptr + this.pos)) as i32;
+                    if (d >= 48 && d <= 57) {
+                        exp_val = exp_val * 10 + (d - 48);
+                        this.pos = this.pos + 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut i: i32 = 0;
+                while (i < exp_val && i < 308) {
+                    if (exp_neg) {
+                        val = val / 10.0;
+                    } else {
+                        val = val * 10.0;
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+
+        if (neg) {
+            val = 0.0 - val;
+        }
+        let mut n: JsonNode = json_make_node(JsonKind::Number);
+        n.num_val = val;
+        return Ok(this.push_node(n));
+    }
+
+    fn parse_value(depth: i32): Result<i64, JsonError> {
+        if (depth > 256) {
+            return Err(JsonError::MaxDepthExceeded);
+        }
+        this.skip_ws();
+        let c: i32 = this.peek();
+        if (c < 0) {
+            return Err(JsonError::UnexpectedEof);
+        }
+        if (c == 110) {
+            if (!this.match_kw(str_as_ptr("null"), 4)) {
+                return Err(JsonError::UnexpectedToken);
+            }
+            return Ok(this.push_node(json_make_node(JsonKind::Null)));
+        }
+        if (c == 116) {
+            if (!this.match_kw(str_as_ptr("true"), 4)) {
+                return Err(JsonError::UnexpectedToken);
+            }
+            let mut n: JsonNode = json_make_node(JsonKind::Bool);
+            n.bool_val = true;
+            return Ok(this.push_node(n));
+        }
+        if (c == 102) {
+            if (!this.match_kw(str_as_ptr("false"), 5)) {
+                return Err(JsonError::UnexpectedToken);
+            }
+            let mut n: JsonNode = json_make_node(JsonKind::Bool);
+            n.bool_val = false;
+            return Ok(this.push_node(n));
+        }
+        if (c == 34) {
+            let mut off: i64 = 0;
+            let mut slen: i64 = 0;
+            unsafe {
+                this.parse_string_range(&off, &slen)?;
+            }
+            let mut n: JsonNode = json_make_node(JsonKind::String);
+            n.str_off = off;
+            n.str_len = slen;
+            return Ok(this.push_node(n));
+        }
+        if (c == 91) {
+            this.pos = this.pos + 1;
+            this.skip_ws();
+            let mut kids: List<i64> = list_new<i64>();
+            if (this.peek() != 93) {
+                while (true) {
+                    let elem: i64 = this.parse_value(depth + 1)?;
+                    kids.push(elem);
+                    this.skip_ws();
+                    let next: i32 = this.peek();
+                    if (next == 44) {
+                        this.pos = this.pos + 1;
+                    } else if (next == 93) {
+                        break;
+                    } else if (next < 0) {
+                        return Err(JsonError::UnexpectedEof);
+                    } else {
+                        return Err(JsonError::UnexpectedToken);
+                    }
+                }
+            }
+            this.pos = this.pos + 1;
+            let cnt: i64 = kids.len();
+            let mut start: i64 = 0;
+            unsafe {
+                start = (*this.edges).len();
+                let mut i: i64 = 0;
+                while (i < cnt) {
+                    (*this.edges).push(kids.get(i));
+                    (*this.edge_keys_off).push(0 as i64);
+                    (*this.edge_keys_len).push(0 as i64);
+                    i = i + 1;
+                }
+            }
+            let mut n: JsonNode = json_make_node(JsonKind::Array);
+            n.first_child = start;
+            n.child_count = cnt;
+            return Ok(this.push_node(n));
+        }
+        if (c == 123) {
+            this.pos = this.pos + 1;
+            this.skip_ws();
+            let mut kids: List<i64> = list_new<i64>();
+            let mut koffs: List<i64> = list_new<i64>();
+            let mut klens: List<i64> = list_new<i64>();
+            if (this.peek() != 125) {
+                while (true) {
+                    this.skip_ws();
+                    let mut koff: i64 = 0;
+                    let mut klen: i64 = 0;
+                    unsafe {
+                        this.parse_string_range(&koff, &klen)?;
+                    }
+                    this.skip_ws();
+                    if (this.peek() != 58) {
+                        return Err(JsonError::UnexpectedToken);
+                    }
+                    this.pos = this.pos + 1;
+                    let val_idx: i64 = this.parse_value(depth + 1)?;
+                    kids.push(val_idx);
+                    koffs.push(koff);
+                    klens.push(klen);
+                    this.skip_ws();
+                    let next: i32 = this.peek();
+                    if (next == 44) {
+                        this.pos = this.pos + 1;
+                    } else if (next == 125) {
+                        break;
+                    } else if (next < 0) {
+                        return Err(JsonError::UnexpectedEof);
+                    } else {
+                        return Err(JsonError::UnexpectedToken);
+                    }
+                }
+            }
+            this.pos = this.pos + 1;
+            let cnt: i64 = kids.len();
+            let mut start: i64 = 0;
+            unsafe {
+                start = (*this.edges).len();
+                let mut i: i64 = 0;
+                while (i < cnt) {
+                    (*this.edges).push(kids.get(i));
+                    (*this.edge_keys_off).push(koffs.get(i));
+                    (*this.edge_keys_len).push(klens.get(i));
+                    i = i + 1;
+                }
+            }
+            let mut n: JsonNode = json_make_node(JsonKind::Object);
+            n.first_child = start;
+            n.child_count = cnt;
+            return Ok(this.push_node(n));
+        }
+        if (c == 45 || (c >= 48 && c <= 57)) {
+            return this.parse_number();
+        }
+        return Err(JsonError::UnexpectedToken);
+    }
+}
+
+fn json_parse(src: string): Result<JsonDoc, JsonError> {
+    let mut nodes: List<JsonNode> = list_new<JsonNode>();
+    let mut edges: List<i64> = list_new<i64>();
+    let mut edge_keys_off: List<i64> = list_new<i64>();
+    let mut edge_keys_len: List<i64> = list_new<i64>();
+    let mut strings: ByteVec = byte_vec_with_cap(64);
+    let mut root_idx: i64 = -1;
+    unsafe {
+        let mut p: JsonParserState = JsonParserState {
+            ptr: str_as_ptr(src),
+            len: src.len(),
+            pos: 0 as i64,
+            nodes: &nodes,
+            edges: &edges,
+            edge_keys_off: &edge_keys_off,
+            edge_keys_len: &edge_keys_len,
+            strings: &strings,
+        };
+        root_idx = p.parse_value(0)?;
+        p.skip_ws();
+        if (p.pos != p.len) {
+            return Err(JsonError::TrailingData);
+        }
+    }
+    return Ok(JsonDoc {
+        nodes: nodes,
+        edges: edges,
+        edge_keys_off: edge_keys_off,
+        edge_keys_len: edge_keys_len,
+        strings: strings,
+        root_idx: root_idx,
+    });
+}
 
 fn json_validate(json: string): bool {
-    let len = strlen(json);
-    if (len < 2) {
-        return false;
-    }
-    let first = substr(json, 0, 1);
-    let last = substr(json, len - 1, 1);
-    if (first == "{" && last == "}") {
-        return true;
-    }
-    if (first == "[" && last == "]") {
-        return true;
-    }
-    return false;
+    return match (json_parse(json)) {
+        Ok(_doc) => true,
+        Err(_e) => false,
+    };
 }
 
 fn json_escape(s: string): string {
@@ -44,4 +723,3 @@ fn json_wrap_object(content: string): string {
 fn json_wrap_array(content: string): string {
     return "[" . content . "]";
 }
-

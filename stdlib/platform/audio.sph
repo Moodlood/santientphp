@@ -1,0 +1,41 @@
+<?php
+
+// SantientPHP Platform Module: Generic PCM Audio Stream & 4-Voice Synthesizer
+
+extern "C" fn sph_audio_open(sample_rate: i32, channels: i32, cb: *void, user_data: *void): i32;
+extern "C" fn sph_audio_push_samples(samples: *u8, frame_count: i32): i32;
+extern "C" fn sph_audio_close(): void;
+extern "C" fn sph_audio_trigger_tone(
+    voice: i32,
+    waveform: i32,
+    freq: f32,
+    target_freq: f32,
+    slide_rate: f32,
+    volume: f32,
+    decay_rate: f32,
+    duty: f32
+): i32;
+extern "C" fn sph_audio_set_volume(vol: f32): void;
+extern "C" fn sph_audio_toggle_mute(): void;
+
+fn audio_open_pcm(sample_rate: i32, channels: i32): bool {
+    unsafe {
+        return sph_audio_open(sample_rate, channels, 0 as *void, 0 as *void) != 0;
+    }
+}
+
+fn audio_push_pcm(samples: *u8, frame_count: i32): i32 {
+    return sph_audio_push_samples(samples, frame_count);
+}
+
+fn audio_close_pcm(): void {
+    sph_audio_close();
+}
+
+fn audio_set_volume(vol: f32): void {
+    sph_audio_set_volume(vol);
+}
+
+fn audio_toggle_mute(): void {
+    sph_audio_toggle_mute();
+}

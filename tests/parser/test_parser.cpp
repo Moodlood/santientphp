@@ -1354,6 +1354,41 @@ TEST_CASE("Parser parses try, catch, finally, throw, and reference parameters") 
     CHECK(tryStmt->hasFinally());
 }
 
+TEST_CASE("Phase 4 Parser: function attributes #[test], #[should_panic], #[ignore], #[inline], #[export]") {
+    sph::SourceManager sm;
+    std::string code =
+        "<?php\n"
+        "#[test]\n"
+        "#[should_panic]\n"
+        "fn test_panics(): void {}\n"
+        "#[test]\n"
+        "#[ignore]\n"
+        "fn test_skipped(): void {}\n"
+        "#[inline]\n"
+        "#[export]\n"
+        "fn helper_fast(x: i32): i32 { return x + 1; }\n";
+
+    uint32_t fileId = sm.addSource("fn_attrs_parse.sph", code);
+    sph::DiagnosticEmitter emitter(sm);
+    sph::Parser parser(fileId, sm, &emitter);
+
+    auto program = parser.parseProgram();
+    CHECK(!emitter.hasErrors());
+    CHECK(program != nullptr);
+    if (!program) return;
+
+    CHECK_EQ(program->getFunctions().size(), 3u);
+    CHECK(program->getFunctions()[0]->isTest());
+    CHECK(program->getFunctions()[0]->shouldPanic());
+    CHECK(!program->getFunctions()[0]->isIgnored());
+    CHECK(program->getFunctions()[1]->isTest());
+    CHECK(program->getFunctions()[1]->isIgnored());
+    CHECK(program->getFunctions()[2]->isInline());
+    CHECK(program->getFunctions()[2]->isExport());
+    CHECK(!program->getFunctions()[2]->isTest());
+}
+
+
 
 
 

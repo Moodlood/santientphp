@@ -17,6 +17,7 @@ public:
           m_parameters(std::move(params)) {}
 
     [[nodiscard]] const std::string& getName() const noexcept { return m_name; }
+    void setName(std::string name) noexcept { m_name = std::move(name); }
     [[nodiscard]] const std::shared_ptr<Type>& getReturnType() const noexcept { return m_returnType; }
     [[nodiscard]] const std::vector<std::shared_ptr<IRParameter>>& getParameters() const noexcept {
         return m_parameters;

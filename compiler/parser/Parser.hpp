@@ -38,6 +38,7 @@ private:
     std::unique_ptr<ImportDecl> parseImport();
     std::unique_ptr<FunctionDecl> parseFunction();
     std::unique_ptr<FunctionDecl> parseExternFunction();
+    void parseAttributes(StructAttribute& structAttr, FunctionAttribute& fnAttr);
     StructAttribute parseStructAttributes();
     std::unique_ptr<StructDecl> parseStruct(StructAttribute attr = {});
     std::unique_ptr<EnumDecl> parseEnum();

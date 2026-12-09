@@ -17,6 +17,7 @@ void sph_println_f32(float val);
 void sph_println_f64(double val);
 void sph_println_bool(int32_t val);
 void sph_println_string(const char* val);
+void sph_println_str_slice(const char* ptr, int64_t len);
 
 // ============================================================================
 // Raw Memory Allocator & Memory Tracking
@@ -91,6 +92,42 @@ char* sph_string_concat(const char* a, const char* b);
 char* sph_string_append(char* s, const char* suffix);
 int32_t sph_string_eq(const char* a, const char* b);
 char* sph_string_slice(const char* s, int64_t start, int64_t len);
+int32_t sph_string_slice_eq(const char* a, int64_t alen, const char* b, int64_t blen);
+char* sph_string_slice_concat(const char* a, int64_t alen, const char* b, int64_t blen);
+char* sph_string_append_len(char* s, int64_t slen, const char* suffix, int64_t suffix_len);
+
+// ============================================================================
+// Owned String Buffer (StringBuf) & Stack Formatter Primitives (FmtBuf)
+// ============================================================================
+
+typedef struct {
+    char* ptr;
+    int64_t len;
+    int64_t cap;
+} sph_string_buf;
+
+void sph_string_buf_init(sph_string_buf* buf);
+void sph_string_buf_init_with_cap(sph_string_buf* buf, int64_t cap);
+void sph_string_buf_from_str(sph_string_buf* buf, const char* s, int64_t len);
+void sph_string_buf_push_str(sph_string_buf* buf, const char* s, int64_t len);
+void sph_string_buf_push_byte(sph_string_buf* buf, uint8_t b);
+void sph_string_buf_push_char(sph_string_buf* buf, int32_t c);
+void sph_string_buf_push_i32(sph_string_buf* buf, int32_t v);
+void sph_string_buf_push_i64(sph_string_buf* buf, int64_t v);
+void sph_string_buf_push_f64(sph_string_buf* buf, double v);
+void sph_string_buf_push_bool(sph_string_buf* buf, int32_t v);
+void sph_string_buf_clear(sph_string_buf* buf);
+void sph_string_buf_clone(sph_string_buf* out, const sph_string_buf* src);
+void sph_string_buf_drop(sph_string_buf* buf);
+const char* sph_string_buf_cstr(const sph_string_buf* buf);
+
+int64_t sph_fmt_append_bytes(uint8_t* buf, int64_t cap, int64_t len, const char* src, int64_t src_len);
+int64_t sph_fmt_append_cstr(uint8_t* buf, int64_t cap, int64_t len, const char* cstr);
+int64_t sph_fmt_append_byte(uint8_t* buf, int64_t cap, int64_t len, uint8_t b);
+int64_t sph_fmt_append_i32(uint8_t* buf, int64_t cap, int64_t len, int32_t v);
+int64_t sph_fmt_append_i64(uint8_t* buf, int64_t cap, int64_t len, int64_t v);
+int64_t sph_fmt_append_f64(uint8_t* buf, int64_t cap, int64_t len, double v);
+int64_t sph_fmt_append_bool(uint8_t* buf, int64_t cap, int64_t len, int32_t v);
 
 // ============================================================================
 // Dynamic Vector Collection (Vec<T>)
@@ -147,6 +184,13 @@ char* sph_http_post(const char* url, const char* body);
 // ============================================================================
 
 void sph_panic(const char* msg);
+void sph_print_backtrace(void);
+void sph_trap_bounds(const char* file, int32_t line, int64_t index, int64_t len);
+void sph_trap_null(const char* file, int32_t line);
+void sph_install_crash_handler(void);
+int32_t sph_test_exec(const char* name, void (*fn)(void), int32_t should_panic);
+const char* sph_test_last_panic(void);
+void sph_test_summary(int32_t total, int32_t passed, int32_t failed, int32_t ignored);
 
 typedef struct {
     int32_t is_err;

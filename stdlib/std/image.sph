@@ -1,0 +1,609 @@
+<?php
+
+// SantientPHP Standard Library: Image Decoders & Encoders (PNG, BMP, TGA)
+
+import "std/collections.sph";
+import "std/binary.sph";
+import "std/codec_deflate.sph";
+
+fn img_abs_i32(x: i32): i32 {
+    if (x < 0) { return 0 - x; }
+    return x;
+}
+
+fn img_paeth(a: i32, b: i32, c: i32): i32 {
+    let p: i32 = a + b - c;
+    let pa: i32 = img_abs_i32(p - a);
+    let pb: i32 = img_abs_i32(p - b);
+    let pc: i32 = img_abs_i32(p - c);
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+fn img_crc32_raw(ptr: *u8, len: i64): u32 {
+    let mut c: u32 = 4294967295 as u32;
+    let poly: u32 = 3988292384 as u32;
+    let mut i: i64 = 0;
+    unsafe {
+        while (i < len) {
+            c = c ^ ((*(ptr + i)) as u32);
+            let mut bit: i32 = 0;
+            while (bit < 8) {
+                if ((c & (1 as u32)) != (0 as u32)) {
+                    c = (c >> (1 as u32)) ^ poly;
+                } else {
+                    c = c >> (1 as u32);
+                }
+                bit = bit + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return c ^ (4294967295 as u32);
+}
+
+fn img_write_png_chunk(w: *BytesWriter, t0: i32, t1: i32, t2: i32, t3: i32, payload_ptr: *u8, payload_len: i64): void {
+    unsafe {
+        (*w).write_u32_be(payload_len as u32);
+        let type_start: i64 = (*w).len();
+        (*w).write_u8(t0 as u8);
+        (*w).write_u8(t1 as u8);
+        (*w).write_u8(t2 as u8);
+        (*w).write_u8(t3 as u8);
+        if (payload_len > 0) {
+            (*w).write_raw(payload_ptr, payload_len);
+        }
+        let crc: u32 = img_crc32_raw((*w).as_ptr() + type_start, 4 + payload_len);
+        (*w).write_u32_be(crc);
+    }
+}
+
+class ImageRgba {
+    width: i32,
+    height: i32,
+    pixels: ByteVec,
+
+    fn pixel_count(): i64 {
+        return (this.width as i64) * (this.height as i64);
+    }
+
+    fn byte_len(): i64 {
+        return this.pixels.len();
+    }
+
+    fn as_ptr(): *u8 {
+        return this.pixels.as_ptr();
+    }
+
+    fn as_bytes(): &[u8] {
+        return this.pixels.as_bytes();
+    }
+
+    fn get_rgba(x: i32, y: i32): u32 {
+        if (x < 0 || y < 0 || x >= this.width || y >= this.height) {
+            return 0 as u32;
+        }
+        let off: i64 = (((y as i64) * (this.width as i64)) + (x as i64)) * 4;
+        let r: u32 = (this.pixels.get(off)) as u32;
+        let g: u32 = (this.pixels.get(off + 1)) as u32;
+        let b: u32 = (this.pixels.get(off + 2)) as u32;
+        let a: u32 = (this.pixels.get(off + 3)) as u32;
+        return (r << (24 as u32)) | (g << (16 as u32)) | (b << (8 as u32)) | a;
+    }
+
+    fn set_rgba(x: i32, y: i32, r: u8, g: u8, b: u8, a: u8): void {
+        if (x < 0 || y < 0 || x >= this.width || y >= this.height) {
+            return;
+        }
+        let off: i64 = (((y as i64) * (this.width as i64)) + (x as i64)) * 4;
+        this.pixels.set(off, r);
+        this.pixels.set(off + 1, g);
+        this.pixels.set(off + 2, b);
+        this.pixels.set(off + 3, a);
+    }
+
+    fn to_bmp(): Result<ByteVec, CodecError> {
+        return bmp_encode_rgba(this.width, this.height, this.pixels.as_bytes());
+    }
+
+    fn to_tga(): Result<ByteVec, CodecError> {
+        return tga_encode_rgba(this.width, this.height, this.pixels.as_bytes());
+    }
+
+    fn to_png(): Result<ByteVec, CodecError> {
+        return png_encode_rgba(this.width, this.height, this.pixels.as_bytes());
+    }
+}
+
+fn image_new(width: i32, height: i32): ImageRgba {
+    let mut w: i32 = 0;
+    if (width > 0) { w = width; }
+    let mut h: i32 = 0;
+    if (height > 0) { h = height; }
+    let total: i64 = (w as i64) * (h as i64) * 4;
+    let mut cap_init: i64 = 64;
+    if (total > 0) { cap_init = total; }
+    let mut px: ByteVec = byte_vec_with_cap(cap_init);
+    let mut i: i64 = 0;
+    while (i < total) {
+        px.push(0 as u8);
+        i = i + 1;
+    }
+    return ImageRgba {
+        width: w,
+        height: h,
+        pixels: px,
+    };
+}
+
+fn bmp_decode(src: &[u8]): Result<ImageRgba, CodecError> {
+    let s: string = str_from_bytes(src);
+    let ptr: *u8 = str_as_ptr(s);
+    let len: i64 = s.len();
+    if (len < 54) {
+        return Err(CodecError::InvalidHeader);
+    }
+    let mut r: BytesReader = bytes_reader_from_raw(ptr, len);
+    let b0: u8 = r.read_u8()?;
+    let b1: u8 = r.read_u8()?;
+    if ((b0 as i32) != 66 || (b1 as i32) != 77) {
+        return Err(CodecError::InvalidFormat);
+    }
+    let _file_size: u32 = r.read_u32_le()?;
+    let _reserved: u32 = r.read_u32_le()?;
+    let px_offset: i64 = (r.read_u32_le()?) as i64;
+    let dib_size: u32 = r.read_u32_le()?;
+    if ((dib_size as i64) < 40) {
+        return Err(CodecError::Unsupported);
+    }
+    let width: i32 = r.read_i32_le()?;
+    let raw_height: i32 = r.read_i32_le()?;
+    let planes: u16 = r.read_u16_le()?;
+    let bpp: u16 = r.read_u16_le()?;
+    let compression: u32 = r.read_u32_le()?;
+
+    if (width <= 0 || raw_height == 0 || (planes as i32) != 1 || (compression as i32) != 0) {
+        return Err(CodecError::Unsupported);
+    }
+    let bpp_i: i32 = bpp as i32;
+    if (bpp_i != 24 && bpp_i != 32) {
+        return Err(CodecError::Unsupported);
+    }
+
+    let top_down: bool = raw_height < 0;
+    let height: i32 = img_abs_i32(raw_height);
+    let bytes_pp: i64 = (bpp_i / 8) as i64;
+    let row_stride: i64 = (((width as i64) * bytes_pp + 3) / 4) * 4;
+    let needed: i64 = px_offset + row_stride * (height as i64);
+    if (px_offset < 54 || needed > len) {
+        return Err(CodecError::UnexpectedEof);
+    }
+
+    let mut img: ImageRgba = image_new(width, height);
+    unsafe {
+        let mut y: i32 = 0;
+        while (y < height) {
+            let mut src_row: i64 = (height - 1 - y) as i64;
+            if (top_down) { src_row = y as i64; }
+            let row_off: i64 = px_offset + src_row * row_stride;
+            let mut x: i32 = 0;
+            while (x < width) {
+                let p_off: i64 = row_off + (x as i64) * bytes_pp;
+                let bv: u8 = *(ptr + p_off);
+                let gv: u8 = *(ptr + (p_off + 1));
+                let rv: u8 = *(ptr + (p_off + 2));
+                let mut av: u8 = 255 as u8;
+                if (bpp_i == 32) { av = *(ptr + (p_off + 3)); }
+                img.set_rgba(x, y, rv, gv, bv, av);
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    return Ok(img);
+}
+
+fn bmp_encode_rgba(width: i32, height: i32, rgba: &[u8]): Result<ByteVec, CodecError> {
+    if (width <= 0 || height <= 0) {
+        return Err(CodecError::InvalidHeader);
+    }
+    let expected: i64 = (width as i64) * (height as i64) * 4;
+    let s: string = str_from_bytes(rgba);
+    let src_ptr: *u8 = str_as_ptr(s);
+    if (s.len() < expected) {
+        return Err(CodecError::UnexpectedEof);
+    }
+
+    let pixel_bytes: i64 = expected;
+    let file_size: i64 = 54 + pixel_bytes;
+    let mut w: BytesWriter = bytes_writer_new();
+    w.write_u8(66 as u8);
+    w.write_u8(77 as u8);
+    w.write_u32_le(file_size as u32);
+    w.write_u32_le(0 as u32);
+    w.write_u32_le(54 as u32);
+
+    w.write_u32_le(40 as u32);
+    w.write_u32_le(width as u32);
+    w.write_u32_le(height as u32);
+    w.write_u16_le(1 as u16);
+    w.write_u16_le(32 as u16);
+    w.write_u32_le(0 as u32);
+    w.write_u32_le(pixel_bytes as u32);
+    w.write_u32_le(2835 as u32);
+    w.write_u32_le(2835 as u32);
+    w.write_u32_le(0 as u32);
+    w.write_u32_le(0 as u32);
+
+    unsafe {
+        let mut y: i32 = height - 1;
+        while (y >= 0) {
+            let mut x: i32 = 0;
+            while (x < width) {
+                let off: i64 = (((y as i64) * (width as i64)) + (x as i64)) * 4;
+                let rv: u8 = *(src_ptr + off);
+                let gv: u8 = *(src_ptr + (off + 1));
+                let bv: u8 = *(src_ptr + (off + 2));
+                let av: u8 = *(src_ptr + (off + 3));
+                w.write_u8(bv);
+                w.write_u8(gv);
+                w.write_u8(rv);
+                w.write_u8(av);
+                x = x + 1;
+            }
+            y = y - 1;
+        }
+    }
+
+    let mut out: ByteVec = byte_vec_with_cap(w.len());
+    out.append_raw(w.as_ptr(), w.len());
+    return Ok(out);
+}
+
+fn tga_decode(src: &[u8]): Result<ImageRgba, CodecError> {
+    let s: string = str_from_bytes(src);
+    let ptr: *u8 = str_as_ptr(s);
+    let len: i64 = s.len();
+    if (len < 18) {
+        return Err(CodecError::InvalidHeader);
+    }
+    let mut r: BytesReader = bytes_reader_from_raw(ptr, len);
+    let id_len: i64 = (r.read_u8()?) as i64;
+    let color_map_type: i32 = (r.read_u8()?) as i32;
+    let image_type: i32 = (r.read_u8()?) as i32;
+    r.skip(5)?;
+    let _x_orig: u16 = r.read_u16_le()?;
+    let _y_orig: u16 = r.read_u16_le()?;
+    let width: i32 = (r.read_u16_le()?) as i32;
+    let height: i32 = (r.read_u16_le()?) as i32;
+    let bpp: i32 = (r.read_u8()?) as i32;
+    let descriptor: i32 = (r.read_u8()?) as i32;
+
+    if (color_map_type != 0 || width <= 0 || height <= 0) {
+        return Err(CodecError::Unsupported);
+    }
+    if (image_type != 2 && image_type != 10) {
+        return Err(CodecError::Unsupported);
+    }
+    if (bpp != 24 && bpp != 32) {
+        return Err(CodecError::Unsupported);
+    }
+    if (id_len > 0) {
+        r.skip(id_len)?;
+    }
+
+    let top_down: bool = (descriptor & 32) != 0;
+    let total_px: i64 = (width as i64) * (height as i64);
+    let mut img: ImageRgba = image_new(width, height);
+    let mut idx: i64 = 0;
+
+    if (image_type == 2) {
+        while (idx < total_px) {
+            let bv: u8 = r.read_u8()?;
+            let gv: u8 = r.read_u8()?;
+            let rv: u8 = r.read_u8()?;
+            let mut av: u8 = 255 as u8;
+            if (bpp == 32) { av = r.read_u8()?; }
+            let x: i32 = (idx % (width as i64)) as i32;
+            let raw_y: i32 = (idx / (width as i64)) as i32;
+            let mut y: i32 = height - 1 - raw_y;
+            if (top_down) { y = raw_y; }
+            img.set_rgba(x, y, rv, gv, bv, av);
+            idx = idx + 1;
+        }
+    } else {
+        while (idx < total_px) {
+            let pkt: i32 = (r.read_u8()?) as i32;
+            let count: i64 = ((pkt & 127) + 1) as i64;
+            if ((pkt & 128) != 0) {
+                let bv: u8 = r.read_u8()?;
+                let gv: u8 = r.read_u8()?;
+                let rv: u8 = r.read_u8()?;
+                let mut av: u8 = 255 as u8;
+                if (bpp == 32) { av = r.read_u8()?; }
+                let mut k: i64 = 0;
+                while (k < count && idx < total_px) {
+                    let x: i32 = (idx % (width as i64)) as i32;
+                    let raw_y: i32 = (idx / (width as i64)) as i32;
+                    let mut y: i32 = height - 1 - raw_y;
+                    if (top_down) { y = raw_y; }
+                    img.set_rgba(x, y, rv, gv, bv, av);
+                    idx = idx + 1;
+                    k = k + 1;
+                }
+            } else {
+                let mut k: i64 = 0;
+                while (k < count && idx < total_px) {
+                    let bv: u8 = r.read_u8()?;
+                    let gv: u8 = r.read_u8()?;
+                    let rv: u8 = r.read_u8()?;
+                    let mut av: u8 = 255 as u8;
+                    if (bpp == 32) { av = r.read_u8()?; }
+                    let x: i32 = (idx % (width as i64)) as i32;
+                    let raw_y: i32 = (idx / (width as i64)) as i32;
+                    let mut y: i32 = height - 1 - raw_y;
+                    if (top_down) { y = raw_y; }
+                    img.set_rgba(x, y, rv, gv, bv, av);
+                    idx = idx + 1;
+                    k = k + 1;
+                }
+            }
+        }
+    }
+    return Ok(img);
+}
+
+fn tga_encode_rgba(width: i32, height: i32, rgba: &[u8]): Result<ByteVec, CodecError> {
+    if (width <= 0 || height <= 0 || width > 65535 || height > 65535) {
+        return Err(CodecError::InvalidHeader);
+    }
+    let expected: i64 = (width as i64) * (height as i64) * 4;
+    let s: string = str_from_bytes(rgba);
+    let src_ptr: *u8 = str_as_ptr(s);
+    if (s.len() < expected) {
+        return Err(CodecError::UnexpectedEof);
+    }
+
+    let mut w: BytesWriter = bytes_writer_new();
+    w.write_u8(0 as u8);
+    w.write_u8(0 as u8);
+    w.write_u8(2 as u8);
+    w.write_u16_le(0 as u16);
+    w.write_u16_le(0 as u16);
+    w.write_u8(0 as u8);
+    w.write_u16_le(0 as u16);
+    w.write_u16_le(0 as u16);
+    w.write_u16_le(width as u16);
+    w.write_u16_le(height as u16);
+    w.write_u8(32 as u8);
+    w.write_u8(32 as u8);
+
+    let total_px: i64 = (width as i64) * (height as i64);
+    unsafe {
+        let mut i: i64 = 0;
+        while (i < total_px) {
+            let off: i64 = i * 4;
+            w.write_u8(*(src_ptr + (off + 2)));
+            w.write_u8(*(src_ptr + (off + 1)));
+            w.write_u8(*(src_ptr + off));
+            w.write_u8(*(src_ptr + (off + 3)));
+            i = i + 1;
+        }
+    }
+
+    let mut out: ByteVec = byte_vec_with_cap(w.len());
+    out.append_raw(w.as_ptr(), w.len());
+    return Ok(out);
+}
+
+fn png_decode(src: &[u8]): Result<ImageRgba, CodecError> {
+    let s: string = str_from_bytes(src);
+    let ptr: *u8 = str_as_ptr(s);
+    let len: i64 = s.len();
+    if (len < 33) {
+        return Err(CodecError::InvalidHeader);
+    }
+
+    let mut r: BytesReader = bytes_reader_from_raw(ptr, len);
+    if ((r.read_u8()? as i32) != 137 || (r.read_u8()? as i32) != 80 || (r.read_u8()? as i32) != 78 || (r.read_u8()? as i32) != 71 ||
+        (r.read_u8()? as i32) != 13 || (r.read_u8()? as i32) != 10 || (r.read_u8()? as i32) != 26 || (r.read_u8()? as i32) != 10) {
+        return Err(CodecError::InvalidFormat);
+    }
+
+    let mut have_ihdr: bool = false;
+    let mut width: i32 = 0;
+    let mut height: i32 = 0;
+    let mut bit_depth: i32 = 0;
+    let mut color_type: i32 = 0;
+
+    let mut idat: ByteVec = byte_vec_with_cap(256);
+    let mut plte: ByteVec = byte_vec_with_cap(768);
+    let mut trns: ByteVec = byte_vec_with_cap(256);
+
+    let mut done: bool = false;
+    unsafe {
+        while (!done && r.remaining() >= 12) {
+            let clen: i64 = (r.read_u32_be()?) as i64;
+            if (clen < 0 || r.remaining() < 4 + clen + 4) {
+                return Err(CodecError::UnexpectedEof);
+            }
+            let type_off: i64 = r.position();
+            let t0: i32 = (r.read_u8()?) as i32;
+            let t1: i32 = (r.read_u8()?) as i32;
+            let t2: i32 = (r.read_u8()?) as i32;
+            let t3: i32 = (r.read_u8()?) as i32;
+            let data_off: i64 = r.position();
+
+            let expected_crc: u32 = img_crc32_raw(ptr + type_off, 4 + clen);
+            r.seek(data_off + clen)?;
+            let stored_crc: u32 = r.read_u32_be()?;
+            if (expected_crc != stored_crc) {
+                return Err(CodecError::CorruptedStream);
+            }
+
+            if (t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82) {
+                if (clen != 13) {
+                    return Err(CodecError::InvalidHeader);
+                }
+                let mut ih: BytesReader = bytes_reader_from_raw(ptr + data_off, clen);
+                width = (ih.read_u32_be()?) as i32;
+                height = (ih.read_u32_be()?) as i32;
+                bit_depth = (ih.read_u8()?) as i32;
+                color_type = (ih.read_u8()?) as i32;
+                let comp: i32 = (ih.read_u8()?) as i32;
+                let filt: i32 = (ih.read_u8()?) as i32;
+                let interlace: i32 = (ih.read_u8()?) as i32;
+                if (width <= 0 || height <= 0 || bit_depth != 8 || comp != 0 || filt != 0 || interlace != 0) {
+                    return Err(CodecError::Unsupported);
+                }
+                if (color_type != 0 && color_type != 2 && color_type != 3 && color_type != 4 && color_type != 6) {
+                    return Err(CodecError::Unsupported);
+                }
+                have_ihdr = true;
+            } else if (t0 == 80 && t1 == 76 && t2 == 84 && t3 == 69) {
+                plte.clear();
+                plte.append_raw(ptr + data_off, clen);
+            } else if (t0 == 116 && t1 == 82 && t2 == 78 && t3 == 83) {
+                trns.clear();
+                trns.append_raw(ptr + data_off, clen);
+            } else if (t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84) {
+                idat.append_raw(ptr + data_off, clen);
+            } else if (t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68) {
+                done = true;
+            }
+        }
+    }
+
+    if (!have_ihdr || !done) {
+        return Err(CodecError::InvalidHeader);
+    }
+
+    let mut bpp: i64 = 1;
+    if (color_type == 6) { bpp = 4; }
+    else if (color_type == 2) { bpp = 3; }
+    else if (color_type == 4) { bpp = 2; }
+    let scan_bytes: i64 = (width as i64) * bpp;
+    let raw: ByteVec = zlib_decompress(idat.as_bytes())?;
+    let expected_raw: i64 = (height as i64) * (1 + scan_bytes);
+    if (raw.len() < expected_raw) {
+        return Err(CodecError::CorruptedStream);
+    }
+
+    let mut unfilt: ByteVec = byte_vec_with_cap((height as i64) * scan_bytes);
+    let mut y: i32 = 0;
+    while (y < height) {
+        let in_row: i64 = (y as i64) * (1 + scan_bytes);
+        let ftype: i32 = (raw.get(in_row)) as i32;
+        let out_row: i64 = (y as i64) * scan_bytes;
+        let mut x: i64 = 0;
+        while (x < scan_bytes) {
+            let cur: i32 = (raw.get(in_row + 1 + x)) as i32;
+            let mut left: i32 = 0;
+            if (x >= bpp) { left = (unfilt.get(out_row + x - bpp)) as i32; }
+            let mut up: i32 = 0;
+            if (y > 0) { up = (unfilt.get(out_row - scan_bytes + x)) as i32; }
+            let mut up_left: i32 = 0;
+            if (y > 0 && x >= bpp) { up_left = (unfilt.get(out_row - scan_bytes + x - bpp)) as i32; }
+            let mut val: i32 = cur;
+            if (ftype == 1) {
+                val = (cur + left) & 255;
+            } else if (ftype == 2) {
+                val = (cur + up) & 255;
+            } else if (ftype == 3) {
+                val = (cur + ((left + up) / 2)) & 255;
+            } else if (ftype == 4) {
+                val = (cur + img_paeth(left, up, up_left)) & 255;
+            } else if (ftype != 0) {
+                return Err(CodecError::CorruptedStream);
+            }
+            unfilt.push(val as u8);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+
+    let mut img: ImageRgba = image_new(width, height);
+    let mut py: i32 = 0;
+    while (py < height) {
+        let row_base: i64 = (py as i64) * scan_bytes;
+        let mut px_i: i32 = 0;
+        while (px_i < width) {
+            let s_off: i64 = row_base + (px_i as i64) * bpp;
+            if (color_type == 6) {
+                img.set_rgba(px_i, py, unfilt.get(s_off), unfilt.get(s_off + 1), unfilt.get(s_off + 2), unfilt.get(s_off + 3));
+            } else if (color_type == 2) {
+                img.set_rgba(px_i, py, unfilt.get(s_off), unfilt.get(s_off + 1), unfilt.get(s_off + 2), 255 as u8);
+            } else if (color_type == 4) {
+                let g: u8 = unfilt.get(s_off);
+                let a: u8 = unfilt.get(s_off + 1);
+                img.set_rgba(px_i, py, g, g, g, a);
+            } else if (color_type == 0) {
+                let g: u8 = unfilt.get(s_off);
+                img.set_rgba(px_i, py, g, g, g, 255 as u8);
+            } else {
+                let pal_idx: i64 = (unfilt.get(s_off)) as i64;
+                let pal_off: i64 = pal_idx * 3;
+                if (pal_off + 2 >= plte.len()) {
+                    return Err(CodecError::CorruptedStream);
+                }
+                let mut av: u8 = 255 as u8;
+                if (pal_idx < trns.len()) { av = trns.get(pal_idx); }
+                img.set_rgba(px_i, py, plte.get(pal_off), plte.get(pal_off + 1), plte.get(pal_off + 2), av);
+            }
+            px_i = px_i + 1;
+        }
+        py = py + 1;
+    }
+    return Ok(img);
+}
+
+fn png_encode_rgba(width: i32, height: i32, rgba: &[u8]): Result<ByteVec, CodecError> {
+    if (width <= 0 || height <= 0) {
+        return Err(CodecError::InvalidHeader);
+    }
+    let expected: i64 = (width as i64) * (height as i64) * 4;
+    let s: string = str_from_bytes(rgba);
+    let src_ptr: *u8 = str_as_ptr(s);
+    if (s.len() < expected) {
+        return Err(CodecError::UnexpectedEof);
+    }
+
+    let mut w: BytesWriter = bytes_writer_new();
+    w.write_u8(137 as u8);
+    w.write_u8(80 as u8);
+    w.write_u8(78 as u8);
+    w.write_u8(71 as u8);
+    w.write_u8(13 as u8);
+    w.write_u8(10 as u8);
+    w.write_u8(26 as u8);
+    w.write_u8(10 as u8);
+
+    let mut ihdr: BytesWriter = bytes_writer_new();
+    ihdr.write_u32_be(width as u32);
+    ihdr.write_u32_be(height as u32);
+    ihdr.write_u8(8 as u8);
+    ihdr.write_u8(6 as u8);
+    ihdr.write_u8(0 as u8);
+    ihdr.write_u8(0 as u8);
+    ihdr.write_u8(0 as u8);
+
+    let stride: i64 = (width as i64) * 4;
+    let mut scan: ByteVec = byte_vec_with_cap((height as i64) * (1 + stride));
+    unsafe {
+        img_write_png_chunk(&w, 73, 72, 68, 82, ihdr.as_ptr(), ihdr.len());
+        let mut y: i32 = 0;
+        while (y < height) {
+            scan.push(0 as u8);
+            scan.append_raw(src_ptr + ((y as i64) * stride), stride);
+            y = y + 1;
+        }
+        let z: ByteVec = zlib_compress_stored(scan.as_bytes());
+        img_write_png_chunk(&w, 73, 68, 65, 84, z.as_ptr(), z.len());
+        img_write_png_chunk(&w, 73, 69, 78, 68, src_ptr, 0);
+    }
+
+    let mut out: ByteVec = byte_vec_with_cap(w.len());
+    out.append_raw(w.as_ptr(), w.len());
+    return Ok(out);
+}

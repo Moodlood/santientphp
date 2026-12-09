@@ -29,6 +29,7 @@ void LinearScanAllocator::computeLiveIntervals() {
     m_intervalMap.clear();
     m_coalescePrefs.clear();
     m_interference.clear();
+    m_liveAcrossCall.clear();
 
     const auto& blocks = m_fn.getBlocks();
     if (blocks.empty()) return;
@@ -231,6 +232,24 @@ void LinearScanAllocator::computeLiveIntervals() {
                 blockPhis.push_back(inst);
                 continue;
             }
+            auto op = inst->getOpcode();
+            bool isCallLike = (op == IROpcode::Call || op == IROpcode::RcAlloc ||
+                               op == IROpcode::RcRetain || op == IROpcode::RcRelease ||
+                               op == IROpcode::ArcAlloc || op == IROpcode::ArcRetain ||
+                               op == IROpcode::ArcRelease || op == IROpcode::SetJmp);
+            if (isCallLike) {
+                bool isSelfTco = (op == IROpcode::Call &&
+                    static_cast<const CallInst*>(inst)->isTailCall() &&
+                    !static_cast<const CallInst*>(inst)->isIndirect() &&
+                    static_cast<const CallInst*>(inst)->getCallee() == m_fn.getName());
+                if (!isSelfTco) {
+                    for (const auto* l : live) {
+                        if (l != inst) {
+                            m_liveAcrossCall.insert(l);
+                        }
+                    }
+                }
+            }
             if (!inst->getType()->isVoid() &&
                 inst->getOpcode() != IROpcode::Store &&
                 inst->getOpcode() != IROpcode::Ret &&
@@ -306,7 +325,7 @@ void LinearScanAllocator::runLinearScan() {
         calleeSavedRegs.push_back("rsi");
         calleeSavedRegs.push_back("rdi");
     }
-    const std::vector<std::string> callerSavedRegs = {"r8", "r9", "r10", "r11"};
+    const std::vector<std::string> callerSavedRegs = {"r8", "r9"};
 
     auto isCalleeSavedReg = [&](const std::string& reg) {
         return std::find(calleeSavedRegs.begin(), calleeSavedRegs.end(), reg) != calleeSavedRegs.end();
@@ -367,6 +386,7 @@ void LinearScanAllocator::runLinearScan() {
     }
 
     auto spansCall = [&](const LiveInterval& li) -> bool {
+        if (m_liveAcrossCall.count(li.value) > 0) return true;
         for (int cp : callPoints) {
             if (li.value->isParameter()) {
                 if (cp >= 0 && cp < li.end) return true;

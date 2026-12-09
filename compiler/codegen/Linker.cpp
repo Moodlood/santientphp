@@ -147,7 +147,8 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
                            const std::filesystem::path& resourceObjPath,
                            const std::vector<std::string>& extraLibs,
                            const std::vector<std::filesystem::path>& libSearchPaths,
-                           bool linkNetwork) const {
+                           bool linkNetwork,
+                           const std::string& sanitizeFlags) const {
     std::string tool;
     if (target.isHost()) {
         static std::string cachedHostTool;
@@ -199,10 +200,13 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
 #endif
     }
 #ifdef SPH_SANITIZE_LINK_FLAGS
-    if (target.isHost()) {
+    if (target.isHost() && sanitizeFlags.empty()) {
         cmd << SPH_SANITIZE_LINK_FLAGS << " ";
     }
 #endif
+    if (target.isHost() && !sanitizeFlags.empty()) {
+        cmd << "-fsanitize=" << sanitizeFlags << " ";
+    }
     for (const auto& searchPath : libSearchPaths) {
         cmd << "-L\"" << searchPath.string() << "\" ";
     }
@@ -213,7 +217,8 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
             cmd << "\"" << rtLib.string() << "\" ";
         }
     }
-    if (isGui && !guiLibPath.empty() && std::filesystem::exists(guiLibPath)) {
+    const bool hasGuiLib = !guiLibPath.empty() && std::filesystem::exists(guiLibPath);
+    if (hasGuiLib) {
         cmd << "\"" << guiLibPath.string() << "\" ";
     }
     if (!resourceObjPath.empty() && std::filesystem::exists(resourceObjPath)) {
@@ -221,22 +226,25 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
     }
 #if defined(_WIN32)
     if (isGui) {
-        cmd << "-mwindows -static-libgcc -lcomctl32 -lgdi32 -luser32 -lopengl32 -lole32 -luuid -lwinmm ";
+        cmd << "-mwindows ";
+    }
+    if (isGui || hasGuiLib) {
+        cmd << "-static-libgcc -lcomctl32 -lcomdlg32 -lgdi32 -luser32 -lopengl32 -lole32 -luuid -lwinmm -ldbghelp ";
         if (linkNetwork) {
             cmd << "-lws2_32 ";
         }
     } else if (linkNetwork) {
-        cmd << "-static-libgcc -lws2_32 ";
+        cmd << "-static-libgcc -lws2_32 -ldbghelp ";
     } else {
-        cmd << "-static-libgcc ";
+        cmd << "-static-libgcc -ldbghelp ";
     }
 #else
 #ifdef SPH_SANITIZE_LINK_FLAGS
     const bool skipNoPie = target.isHost() && std::string(SPH_SANITIZE_LINK_FLAGS).find("thread") != std::string::npos;
 #else
-    const bool skipNoPie = false;
+    const bool skipNoPie = !sanitizeFlags.empty();
 #endif
-    if (isGui) {
+    if (isGui || hasGuiLib) {
         if (target.getOS() == TargetOS::MacOS) {
             cmd << "-lpthread -ldl -lm ";
         } else {

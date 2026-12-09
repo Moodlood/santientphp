@@ -37,7 +37,8 @@ public:
                                      const std::filesystem::path& resourceObjPath = "",
                                      const std::vector<std::string>& extraLibs = {},
                                      const std::vector<std::filesystem::path>& libSearchPaths = {},
-                                     bool linkNetwork = true) const;
+                                     bool linkNetwork = true,
+                                     const std::string& sanitizeFlags = "") const;
 
     [[nodiscard]] std::optional<std::string> findCrossToolchain(const Target& target) const;
 };

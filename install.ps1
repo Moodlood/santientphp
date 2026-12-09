@@ -492,7 +492,13 @@ if (-not $NoAssociation) {
     if (Test-Path $iconPath) {
         $iconKey = "$progKey\DefaultIcon"
         if (-not (Test-Path $iconKey)) { New-Item -Path $iconKey -Force | Out-Null }
-        Set-ItemProperty -Path $iconKey -Name "(Default)" -Value "`"$iconPath`",0"
+        Set-ItemProperty -Path $iconKey -Name "(Default)" -Value "$iconPath,0"
+    }
+
+    # Clear any stale Explorer UserChoice override (e.g. Notepad/editor overriding the .sph icon)
+    $userChoiceKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.sph\UserChoice"
+    if (Test-Path $userChoiceKey) {
+        Remove-Item -Path $userChoiceKey -Force -ErrorAction SilentlyContinue
     }
 
     # Context Menu Actions:
@@ -513,6 +519,17 @@ if (-not $NoAssociation) {
     if (-not (Test-Path $fmtCmdKey)) { New-Item -Path $fmtCmdKey -Force | Out-Null }
     Set-ItemProperty -Path "$progKey\shell\format" -Name "(Default)" -Value "Format with SantientPHP Formatter"
     Set-ItemProperty -Path $fmtCmdKey -Name "(Default)" -Value "`"$installedSphc`" fmt `"%1`""
+
+    # Notify Windows Shell to refresh file association icons immediately
+    try {
+        Add-Type -Namespace Win32 -Name ShellNotify -MemberDefinition @"
+        [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+        public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+"@ -ErrorAction SilentlyContinue
+        [Win32.ShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+    } catch {
+        # Optional shell refresh
+    }
 
     Write-Success "Registered file association: .sph -> SantientPHP.Script."
 }

@@ -88,6 +88,7 @@ bool FunctionInliningPass::inlineFunctionCall(IRFunction& caller, size_t blockId
         valueMap[params[i].get()] = callInst->getArgs()[i];
     }
 
+    std::vector<std::shared_ptr<IRInstruction>> inlinedAllocas;
     std::vector<std::shared_ptr<IRInstruction>> inlinedInsts;
     std::shared_ptr<IRValue> returnValue = nullptr;
 
@@ -224,9 +225,14 @@ bool FunctionInliningPass::inlineFunctionCall(IRFunction& caller, size_t blockId
         }
 
         if (cloned) {
-            cloned->setParent(callerBlock.get());
             valueMap[cInst.get()] = cloned;
-            inlinedInsts.push_back(cloned);
+            if (cloned->getOpcode() == IROpcode::Alloca && !caller.getBlocks().empty()) {
+                cloned->setParent(caller.getBlocks().front().get());
+                inlinedAllocas.push_back(cloned);
+            } else {
+                cloned->setParent(callerBlock.get());
+                inlinedInsts.push_back(cloned);
+            }
         }
     }
 
@@ -239,6 +245,23 @@ bool FunctionInliningPass::inlineFunctionCall(IRFunction& caller, size_t blockId
                     replaceOperandInInstruction(*inst, target, returnValue);
                 }
             }
+        }
+    }
+
+    // Hoist inlined allocas to caller's entry block so Mem2Reg & LSRA handle loops safely
+    if (!inlinedAllocas.empty() && !caller.getBlocks().empty()) {
+        auto& entryBlock = caller.getBlocks().front();
+        auto& entryInsts = entryBlock->getInstructions();
+        size_t insertPos = 0;
+        while (insertPos < entryInsts.size() && entryInsts[insertPos]->getOpcode() == IROpcode::Alloca) {
+            ++insertPos;
+        }
+        bool sameBlock = (entryBlock.get() == callerBlock.get());
+        for (size_t k = 0; k < inlinedAllocas.size(); ++k) {
+            entryBlock->insertInstruction(insertPos + k, inlinedAllocas[k]);
+        }
+        if (sameBlock && insertPos <= instIdx) {
+            instIdx += inlinedAllocas.size();
         }
     }
 

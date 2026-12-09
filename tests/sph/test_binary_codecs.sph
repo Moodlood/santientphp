@@ -1,0 +1,82 @@
+<?php
+
+import "std/core.sph";
+import "std/collections.sph";
+import "std/binary.sph";
+import "std/codec_deflate.sph";
+
+extern "C" fn sph_current_bytes(): i64;
+
+#[test]
+fn test_binary_reader_writer_endian(): void {
+    let mut w: BytesWriter = bytes_writer_new();
+    w.write_u8(171 as u8);
+    w.write_u16_le(4660 as u16);
+    w.write_u16_be(22136 as u16);
+    w.write_u32_le(305419896 as u32);
+    w.write_u32_be(287454020 as u32);
+    w.write_str("SPH!");
+    assert(w.len() == 17, "writer byte count == 17");
+
+    let mut r: BytesReader = bytes_reader_from_bytes(w.as_bytes());
+    let b0: u8 = r.read_u8().unwrap();
+    let u16l: u16 = r.read_u16_le().unwrap();
+    let u16b: u16 = r.read_u16_be().unwrap();
+    let u32l: u32 = r.read_u32_le().unwrap();
+    let u32b: u32 = r.read_u32_be().unwrap();
+    let tag: string = r.read_str(4).unwrap();
+    assert((b0 as i32) == 171, "u8 matches");
+    assert((u16l as i32) == 4660, "u16_le matches");
+    assert((u16b as i32) == 22136, "u16_be matches");
+    assert(u32l == (305419896 as u32), "u32_le matches");
+    assert(u32b == (287454020 as u32), "u32_be matches");
+    assert(tag == "SPH!", "read_str matches");
+    assert(r.remaining() == 0, "EOF reached");
+
+    let eof_res: Result<u8, CodecError> = r.read_u8();
+    assert(eof_res.is_err(), "past-EOF returns Err");
+}
+
+#[test]
+fn test_crc32_adler32_and_zlib_roundtrip(): void {
+    let msg: string = "123456789";
+    let c: u32 = crc32(str_as_bytes(msg));
+    // Standard CRC-32 of "123456789" is 0xCBF43926 = 3421780262
+    assert(c == (3421780262 as u32), "CRC32 matches RFC test vector");
+
+    let payload: string = "Hello SantientPHP DEFLATE/Zlib roundtrip payload 1234567890!";
+    let z: ByteVec = zlib_compress_stored(str_as_bytes(payload));
+    let dec: ByteVec = zlib_decompress(z.as_bytes()).unwrap();
+    assert(dec.as_str() == payload, "zlib roundtrip preserves payload");
+}
+
+#[test]
+fn test_deflate_fixed_huffman_vector(): void {
+    // Fixed-Huffman compressed "Hello" (BTYPE=01): 0xF3 0x48 0xCD 0xC9 0xC9 0x07 0x00
+    let mut comp: ByteVec = byte_vec_new();
+    comp.push(243 as u8);
+    comp.push(72 as u8);
+    comp.push(205 as u8);
+    comp.push(201 as u8);
+    comp.push(201 as u8);
+    comp.push(7 as u8);
+    comp.push(0 as u8);
+    let out: ByteVec = deflate_decompress(comp.as_bytes()).unwrap();
+    assert(out.as_str() == "Hello", "fixed Huffman DEFLATE decodes Hello");
+}
+
+fn codecs_leak_scope(): void {
+    let p: string = "test payload";
+    let z: ByteVec = zlib_compress_stored(str_as_bytes(p));
+    let d: ByteVec = zlib_decompress(z.as_bytes()).unwrap();
+    assert(d.as_str() == p, "roundtrip ok");
+}
+
+#[test]
+fn test_binary_codecs_zero_leaks(): void {
+    let before: i64 = sph_current_bytes();
+    codecs_leak_scope();
+    let after: i64 = sph_current_bytes();
+    assert(after == before, "binary & deflate freed all heap allocations");
+}
+

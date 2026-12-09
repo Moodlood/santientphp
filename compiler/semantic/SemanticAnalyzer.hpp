@@ -57,6 +57,7 @@ public:
     void visit(MatchExpr& node) override;
     void visit(TryPropagateExpr& node) override;
     void visit(SizeofExpr& node) override;
+    void visit(ClosureExpr& node) override;
 
     void visit(VarDeclStmt& node) override;
     void visit(ReturnStmt& node) override;
@@ -90,7 +91,17 @@ private:
     std::string getMangledStructName(const std::string& baseName, const std::vector<std::string>& typeArgs);
     std::string getMangledFunctionName(const std::string& baseName, const std::vector<std::string>& typeArgs);
     std::shared_ptr<Type> instantiateGenericStruct(const std::string& baseName, const std::vector<std::string>& typeArgs, SourceSpan span);
+    std::shared_ptr<Type> instantiateGenericInterface(const std::string& baseName, const std::vector<std::string>& typeArgs, SourceSpan span);
+    std::shared_ptr<Type> instantiateGenericClass(const std::string& baseName, const std::vector<std::string>& typeArgs, SourceSpan span);
+    std::string instantiateGenericMethod(const std::string& className, std::shared_ptr<ClassType> classType, const FunctionDecl* methodDecl, const std::vector<std::string>& typeArgs, SourceSpan span);
     void instantiateGenericFunction(const std::string& baseName, const std::vector<std::string>& typeArgs, SourceSpan span);
+    bool inferTypeArgsFromParams(const std::vector<std::string>& typeParams, const std::vector<Parameter>& params, const std::vector<std::unique_ptr<ExprAST>>& args, std::vector<std::string>& outTypeArgs);
+
+    struct ClosureCaptureContext {
+        Scope* outerScope = nullptr;
+        std::vector<ClosureCapture> captures;
+        std::unordered_set<std::string> capturedNames;
+    };
 
     DiagnosticEmitter& m_diagnostics;
     Scope m_globalScope;
@@ -100,6 +111,7 @@ private:
     std::shared_ptr<Type> m_expectedType = nullptr;
     std::shared_ptr<ClassType> m_currentClass = nullptr;
     bool m_currentMethodMutatesThis = false;
+    bool m_deferSpecializationBodies = false;
     int m_unsafeDepth = 0;
     int m_loopDepth = 0;
     bool m_isDynamicMode = false;
@@ -107,9 +119,16 @@ private:
     ProgramAST* m_program = nullptr;
     std::unordered_map<std::string, const FunctionDecl*> m_functionDecls;
     std::unordered_map<std::string, const StructDecl*> m_genericStructs;
+    std::unordered_map<std::string, const InterfaceDecl*> m_genericInterfaces;
+    std::unordered_map<std::string, const ClassDecl*> m_genericClasses;
+    std::unordered_map<std::string, const ClassDecl*> m_classDecls;
     std::unordered_map<std::string, const FunctionDecl*> m_genericFunctions;
     std::unordered_set<std::string> m_specializedFunctions;
     std::unordered_set<std::string> m_specializedStructs;
+    std::unordered_set<std::string> m_specializedInterfaces;
+    std::unordered_set<std::string> m_specializedClasses;
+    std::vector<ClassDecl*> m_deferredSpecializedClasses;
+    std::vector<ClosureCaptureContext> m_closureStack;
 };
 
 } // namespace sph

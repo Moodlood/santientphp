@@ -8,7 +8,7 @@ This directory contains the official brand marks, document icons, vector graphic
 
 | File | Format | Dimensions | Usage |
 | :--- | :--- | :--- | :--- |
-| **`sph.svg`** | Scalable Vector | 256×256 base | Primary brand mark with cybernetic spark and shield |
+| **`sph.svg`** | Scalable Vector | 256×256 base | Primary SantientPHP (SPH) elephant brand mark |
 | **`sph-file.svg`** | Scalable Vector | 32×32 | Dark mode `.sph` source code document icon |
 | **`sph-file-light.svg`** | Scalable Vector | 32×32 | Light mode `.sph` source code document icon |
 | **`sph-manifest.svg`** | Scalable Vector | 32×32 | `sph.toml` project manifest file icon |

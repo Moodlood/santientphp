@@ -20,6 +20,7 @@
 #include "compiler/source/SourceManager.hpp"
 #include "compiler/target/Target.hpp"
 #include "compiler/Version.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -128,6 +129,11 @@ void printHelp() {
               << "  --compat-php            Enable PHP compatibility mode\n"
               << "  --gui                   Compile as native GUI application (Windows GUI subsystem)\n"
               << "  --subsystem=<subsys>    Set PE subsystem (windows, console)\n"
+              << "  --check-bounds          Enable runtime array/slice/string bounds and null traps\n"
+              << "  --no-bounds-check       Disable runtime bounds and null traps\n"
+              << "  --release               Optimize at -O2 and disable runtime bounds traps\n"
+              << "  --sanitize=<modes>      Forward sanitizer instrumentation flags (e.g. address,undefined)\n"
+              << "  --filter=<substr>       Filter #[test] tests by name substring (for 'test')\n"
               << "  -l<lib>                 Link external system library (e.g. -luser32 -lgdi32)\n"
               << "  -L<dir>                 Add directory to library search path\n"
               << "  -v, --version           Display version information\n"
@@ -292,7 +298,8 @@ std::filesystem::path compileWindowsGuiResource(const std::string& iconPath, con
 
 std::unique_ptr<sph::IRModule> compileToIR(const std::string& path, sph::SourceManager& sourceManager,
                                            sph::DiagnosticEmitter& emitter, bool forceDynamic = false,
-                                           sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0) {
+                                           sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0,
+                                           bool checkBounds = false) {
     auto fileIdOpt = sourceManager.loadFile(path);
     if (!fileIdOpt) {
         std::cerr << "error: could not open source file '" << path << "'\n";
@@ -321,6 +328,7 @@ std::unique_ptr<sph::IRModule> compileToIR(const std::string& path, sph::SourceM
     }
 
     sph::IRGenerator irGen;
+    irGen.setBoundsCheck(checkBounds);
     auto irModule = irGen.generate(*program, path, &sourceManager);
 
     sph::IRVerifier verifier;
@@ -412,10 +420,11 @@ int cmdCheck(const std::string& path, bool forceDynamic = false, sph::Optimizati
     return 0;
 }
 
-int cmdIr(const std::string& path, bool forceDynamic = false, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0) {
+int cmdIr(const std::string& path, bool forceDynamic = false, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0,
+          bool checkBounds = false) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
-    auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel);
+    auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds);
     if (!irModule) {
         return 1;
     }
@@ -534,10 +543,10 @@ static std::vector<std::filesystem::path> resolveModularRuntimeLibs(const Runtim
 int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDynamic = false,
                sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
                const sph::Target& target = sph::Target::getHostTarget(),
-               RuntimeDeps* outDeps = nullptr) {
+               RuntimeDeps* outDeps = nullptr, bool checkBounds = false) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
-    auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel);
+    auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds);
     if (!irModule) {
         return 1;
     }
@@ -570,10 +579,10 @@ int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDy
 
 int cmdEmitLlvm(const std::string& path, const std::string& outPath, bool forceDynamic = false,
                 sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
-                const sph::Target& target = sph::Target::getHostTarget()) {
+                const sph::Target& target = sph::Target::getHostTarget(), bool checkBounds = false) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
-    auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel);
+    auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds);
     if (!irModule) {
         return 1;
     }
@@ -629,7 +638,9 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
              const sph::Target& target = sph::Target::getHostTarget(),
              bool isGui = false, const std::string& iconPath = "",
              const std::vector<std::string>& extraLibs = {},
-             const std::vector<std::filesystem::path>& libSearchPaths = {}) {
+             const std::vector<std::filesystem::path>& libSearchPaths = {},
+             bool subsystemExplicit = false, bool checkBounds = false,
+             const std::string& sanitizeFlags = "") {
     std::filesystem::path srcPath(path);
     if (outExe.empty()) {
         outExe = srcPath.stem().string() + target.getExecutableExtension();
@@ -638,24 +649,27 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
     std::filesystem::path asmPath = srcPath.stem().string() + ".s";
 
     RuntimeDeps runtimeDeps;
-    int asmRes = cmdEmitAsm(path, asmPath.string(), forceDynamic, optLevel, debugInfo, target, &runtimeDeps);
+    int asmRes = cmdEmitAsm(path, asmPath.string(), forceDynamic, optLevel, debugInfo, target, &runtimeDeps, checkBounds);
     if (asmRes != 0) {
         return asmRes;
     }
 
     bool linkNet = false;
     auto runtimeLibs = resolveModularRuntimeLibs(runtimeDeps, linkNet);
-    bool useGui = isGui || runtimeDeps.needsGui;
-    std::filesystem::path guiLib = useGui ? findGuiRuntimeLibrary() : std::filesystem::path();
+    // Respect explicit --subsystem=console even if GUI/Win32 libraries are linked!
+    bool linkGui = isGui || runtimeDeps.needsGui;
+    bool guiSubsystem = subsystemExplicit ? isGui : (isGui || runtimeDeps.needsGui);
+    std::filesystem::path guiLib = linkGui ? findGuiRuntimeLibrary() : std::filesystem::path();
     std::filesystem::path resObj;
-    if (isGui && target.isWindows()) {
+    if (guiSubsystem && target.isWindows()) {
         resObj = compileWindowsGuiResource(iconPath, srcPath.stem().string());
     }
 
     sph::Linker linker;
     std::string errorMsg;
     std::string optFlag = (optLevel != sph::OptimizationLevel::O0) ? sph::optimizationLevelToString(optLevel) : "";
-    bool linkOk = linker.linkExecutable(asmPath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target, useGui, guiLib, resObj, extraLibs, libSearchPaths, linkNet);
+    bool linkOk = linker.linkExecutable(asmPath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target,
+                                        guiSubsystem, guiLib, resObj, extraLibs, libSearchPaths, linkNet, sanitizeFlags);
 
     if (!resObj.empty()) {
         std::error_code ec;
@@ -680,7 +694,7 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
     std::filesystem::remove(asmPath);
 
     std::cout << "Successfully compiled: " << outExe << " (target: " << target.getShortName()
-              << (isGui ? ", subsystem: windows" : "") << ")\n";
+              << (guiSubsystem ? ", subsystem: windows" : ", subsystem: console") << ")\n";
     return 0;
 }
 
@@ -689,7 +703,9 @@ int cmdRun(const std::string& path, bool forceDynamic = false,
            const sph::Target& target = sph::Target::getHostTarget(),
            bool isGui = false, const std::string& iconPath = "",
            const std::vector<std::string>& extraLibs = {},
-           const std::vector<std::filesystem::path>& libSearchPaths = {}) {
+           const std::vector<std::filesystem::path>& libSearchPaths = {},
+           bool subsystemExplicit = false, bool checkBounds = false,
+           const std::string& sanitizeFlags = "") {
     if (target.isCrossCompileFromHost()) {
         std::cerr << "error: 'run' command cannot execute binaries cross-compiled for target '"
                   << target.getCanonicalTriple() << "' on host system '"
@@ -702,7 +718,8 @@ int cmdRun(const std::string& path, bool forceDynamic = false,
     std::string ext = target.isWindows() ? "_run.exe" : "_run";
     std::string tempExe = (std::filesystem::temp_directory_path() / (srcPath.stem().string() + ext)).string();
 
-    int buildRes = cmdBuild(path, tempExe, forceDynamic, optLevel, debugInfo, target, isGui, iconPath, extraLibs, libSearchPaths);
+    int buildRes = cmdBuild(path, tempExe, forceDynamic, optLevel, debugInfo, target, isGui, iconPath,
+                            extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags);
     if (buildRes != 0) {
         return buildRes;
     }
@@ -718,12 +735,248 @@ int cmdRun(const std::string& path, bool forceDynamic = false,
     return exitCode;
 }
 
-int cmdTest(const std::string& path, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
-            const sph::Target& target = sph::Target::getHostTarget()) {
-    if (!path.empty()) {
-        std::cout << "Running test: " << path << "\n";
-        return cmdRun(path, false, optLevel, debugInfo, target);
+static int runSphTestFile(const std::string& filePath, const std::string& filter,
+                          sph::OptimizationLevel optLevel, bool debugInfo,
+                          const sph::Target& target, bool checkBounds,
+                          const std::string& sanitizeFlags) {
+    sph::SourceManager sourceManager;
+    sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
+    auto fileIdOpt = sourceManager.loadFile(filePath);
+    if (!fileIdOpt) {
+        std::cerr << "error: could not open test file '" << filePath << "'\n";
+        return 1;
     }
+
+    sph::Parser parser(*fileIdOpt, sourceManager, &emitter);
+    auto program = parser.parseProgram();
+    if (emitter.hasErrors() || !program) {
+        std::cerr << emitter.getErrorCount() << " syntax error(s) in " << filePath << "\n";
+        return 1;
+    }
+
+    struct DiscoveredTest {
+        std::string name;
+        bool shouldPanic = false;
+        bool ignored = false;
+    };
+    std::vector<DiscoveredTest> allTests;
+    for (const auto& fn : program->getFunctions()) {
+        if (fn && fn->isTest()) {
+            allTests.push_back({fn->getName(), fn->shouldPanic(), fn->isIgnored()});
+        }
+    }
+
+    if (allTests.empty()) {
+        if (!filter.empty() && filePath.find(filter) == std::string::npos) {
+            return 0;
+        }
+        std::cout << "Running test script: " << filePath << "\n";
+        return cmdRun(filePath, false, optLevel, debugInfo, target, false, "", {}, {}, true, checkBounds, sanitizeFlags);
+    }
+
+    sph::SemanticAnalyzer analyzer(emitter);
+    std::filesystem::path srcP(filePath);
+    auto manifestOpt = sph::Manifest::findInPath(srcP.has_parent_path() ? srcP.parent_path().string() : ".");
+    if (manifestOpt && manifestOpt->isDynamicMode()) {
+        analyzer.setDynamicMode(true);
+    }
+    if (!analyzer.analyze(*program) || emitter.hasErrors()) {
+        std::cerr << emitter.getErrorCount() << " semantic error(s) in " << filePath << "\n";
+        return 1;
+    }
+
+    sph::IRGenerator irGen;
+    irGen.setBoundsCheck(checkBounds);
+    auto irModule = irGen.generate(*program, filePath, &sourceManager);
+
+    for (auto& fn : irModule->getFunctions()) {
+        if (fn && fn->getName() == "main") {
+            fn->setName("__sph_user_main");
+        }
+    }
+
+    std::vector<DiscoveredTest> activeTests;
+    int32_t ignoredCount = 0;
+    for (const auto& t : allTests) {
+        if (!filter.empty() && t.name.find(filter) == std::string::npos) {
+            continue;
+        }
+        if (t.ignored) {
+            std::cout << "[IGNORED] " << t.name << "\n";
+            ignoredCount++;
+        } else {
+            activeTests.push_back(t);
+        }
+    }
+
+    if (activeTests.empty()) {
+        std::cout << filePath << ": 0 active tests (" << ignoredCount << " ignored)\n";
+        return 0;
+    }
+
+    std::cout << "\n=== Running " << activeTests.size() << " test(s) in " << filePath << " ===\n";
+
+    auto runnerMain = std::make_unique<sph::IRFunction>("main", sph::Type::getI32(), std::vector<std::shared_ptr<sph::IRParameter>>{});
+    auto* curBb = runnerMain->createBlock("entry");
+    curBb->addInstruction(std::make_shared<sph::CallInst>(
+        "sph_install_crash_handler", std::vector<std::shared_ptr<sph::IRValue>>{}, sph::Type::getVoid(), "%t_crash"));
+
+    auto passedSlot = std::make_shared<sph::AllocaInst>(sph::Type::getI32(), "%test_passed");
+    auto failedSlot = std::make_shared<sph::AllocaInst>(sph::Type::getI32(), "%test_failed");
+    curBb->addInstruction(passedSlot);
+    curBb->addInstruction(failedSlot);
+    curBb->addInstruction(std::make_shared<sph::StoreInst>(sph::ConstantInt::get(0, sph::Type::getI32()), passedSlot));
+    curBb->addInstruction(std::make_shared<sph::StoreInst>(sph::ConstantInt::get(0, sph::Type::getI32()), failedSlot));
+
+    for (size_t idx = 0; idx < activeTests.size(); ++idx) {
+        const auto& t = activeTests[idx];
+        std::string sIdx = std::to_string(idx);
+        auto fnGlobal = sph::ConstantGlobal::get(t.name, sph::PointerType::get(sph::Type::getVoid()));
+        auto okCall = std::make_shared<sph::CallInst>(
+            "sph_test_exec",
+            std::vector<std::shared_ptr<sph::IRValue>>{
+                sph::ConstantString::get(t.name),
+                fnGlobal,
+                sph::ConstantInt::get(t.shouldPanic ? 1 : 0, sph::Type::getI32())
+            },
+            sph::Type::getI32(),
+            "%ok_" + sIdx);
+        curBb->addInstruction(okCall);
+
+        auto isOk = std::make_shared<sph::BinaryInst>(
+            sph::IROpcode::NotEqual, okCall, sph::ConstantInt::get(0, sph::Type::getI32()), sph::Type::getBool(), "%is_ok_" + sIdx);
+        curBb->addInstruction(isOk);
+
+        auto* passBb = runnerMain->createBlock("test.pass." + sIdx);
+        auto* failBb = runnerMain->createBlock("test.fail." + sIdx);
+        auto* nextBb = runnerMain->createBlock("test.next." + sIdx);
+        curBb->addInstruction(std::make_shared<sph::CondBranchInst>(isOk, passBb, failBb));
+
+        auto pCur = std::make_shared<sph::LoadInst>(sph::Type::getI32(), passedSlot, "%p_cur_" + sIdx);
+        auto pNext = std::make_shared<sph::BinaryInst>(sph::IROpcode::Add, pCur, sph::ConstantInt::get(1, sph::Type::getI32()), sph::Type::getI32(), "%p_next_" + sIdx);
+        passBb->addInstruction(pCur);
+        passBb->addInstruction(pNext);
+        passBb->addInstruction(std::make_shared<sph::StoreInst>(pNext, passedSlot));
+        passBb->addInstruction(std::make_shared<sph::BranchInst>(nextBb));
+
+        auto fCur = std::make_shared<sph::LoadInst>(sph::Type::getI32(), failedSlot, "%f_cur_" + sIdx);
+        auto fNext = std::make_shared<sph::BinaryInst>(sph::IROpcode::Add, fCur, sph::ConstantInt::get(1, sph::Type::getI32()), sph::Type::getI32(), "%f_next_" + sIdx);
+        failBb->addInstruction(fCur);
+        failBb->addInstruction(fNext);
+        failBb->addInstruction(std::make_shared<sph::StoreInst>(fNext, failedSlot));
+        failBb->addInstruction(std::make_shared<sph::BranchInst>(nextBb));
+
+        curBb = nextBb;
+    }
+
+    auto totalPassed = std::make_shared<sph::LoadInst>(sph::Type::getI32(), passedSlot, "%tot_passed");
+    auto totalFailed = std::make_shared<sph::LoadInst>(sph::Type::getI32(), failedSlot, "%tot_failed");
+    curBb->addInstruction(totalPassed);
+    curBb->addInstruction(totalFailed);
+    curBb->addInstruction(std::make_shared<sph::CallInst>(
+        "sph_test_summary",
+        std::vector<std::shared_ptr<sph::IRValue>>{
+            sph::ConstantInt::get(static_cast<int64_t>(activeTests.size()), sph::Type::getI32()),
+            totalPassed,
+            totalFailed,
+            sph::ConstantInt::get(static_cast<int64_t>(ignoredCount), sph::Type::getI32())
+        },
+        sph::Type::getVoid(), "%t_summary"));
+
+    auto hasFail = std::make_shared<sph::BinaryInst>(
+        sph::IROpcode::NotEqual, totalFailed, sph::ConstantInt::get(0, sph::Type::getI32()), sph::Type::getBool(), "%has_fail");
+    auto exitCode = std::make_shared<sph::CastInst>(hasFail, sph::Type::getI32(), "%exit_code");
+    curBb->addInstruction(hasFail);
+    curBb->addInstruction(exitCode);
+    curBb->addInstruction(std::make_shared<sph::RetInst>(exitCode));
+
+    irModule->addFunction(std::move(runnerMain));
+
+    sph::IRVerifier verifier;
+    std::vector<std::string> verifierErrors;
+    if (!verifier.verify(*irModule, verifierErrors)) {
+        std::cerr << "IR verification failed for test harness (" << verifierErrors.size() << " errors)\n";
+        for (const auto& e : verifierErrors) std::cerr << "  " << e << "\n";
+        return 1;
+    }
+
+    if (optLevel != sph::OptimizationLevel::O0) {
+        auto pm = sph::PassManager::createForLevel(optLevel);
+        pm.run(*irModule);
+    }
+
+    RuntimeDeps deps = analyzeModuleRuntimeDeps(*irModule);
+    bool linkNet = false;
+    auto runtimeLibs = resolveModularRuntimeLibs(deps, linkNet);
+    std::filesystem::path guiLib = deps.needsGui ? findGuiRuntimeLibrary() : std::filesystem::path();
+
+    std::filesystem::path tempDir = std::filesystem::temp_directory_path();
+    std::string stem = srcP.stem().string();
+    std::filesystem::path asmPath = tempDir / (stem + "_sphtest.s");
+    std::filesystem::path exePath = tempDir / (stem + "_sphtest" + target.getExecutableExtension());
+
+    {
+        std::ofstream asmOut(asmPath);
+        sph::X86_64CodeGen codegen(asmOut);
+        codegen.setTarget(target);
+        codegen.setDebugInfo(debugInfo);
+        codegen.setOptimizationLevel(optLevel);
+        codegen.generate(*irModule);
+    }
+
+    sph::Linker linker;
+    std::string errMsg;
+    std::string optStr = (optLevel != sph::OptimizationLevel::O0) ? sph::optimizationLevelToString(optLevel) : "";
+    bool linked = linker.linkExecutable(asmPath, exePath, runtimeLibs, errMsg, optStr, debugInfo, target,
+                                        false, guiLib, "", {}, {}, linkNet, sanitizeFlags);
+    std::error_code ec;
+    std::filesystem::remove(asmPath, ec);
+    if (!linked) {
+        std::cerr << "error linking test runner: " << errMsg << "\n";
+        return 1;
+    }
+
+    std::string runCmd = "\"" + exePath.string() + "\"";
+    int rc = std::system(runCmd.c_str());
+#if !defined(_WIN32)
+    if (WIFEXITED(rc)) rc = WEXITSTATUS(rc);
+#endif
+    std::filesystem::remove(exePath, ec);
+    return rc;
+}
+
+int cmdTest(const std::string& path, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
+            const sph::Target& target = sph::Target::getHostTarget(),
+            const std::string& filter = "", bool checkBounds = false,
+            const std::string& sanitizeFlags = "") {
+    if (!path.empty()) {
+        if (std::filesystem::is_directory(path)) {
+            std::vector<std::filesystem::path> testFiles;
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(path)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".sph") {
+                    testFiles.push_back(entry.path());
+                }
+            }
+            std::sort(testFiles.begin(), testFiles.end());
+            if (testFiles.empty()) {
+                std::cout << "No .sph test files found in directory: " << path << "\n";
+                return 0;
+            }
+            int failures = 0;
+            for (const auto& tf : testFiles) {
+                if (runSphTestFile(tf.string(), filter, optLevel, debugInfo, target, checkBounds, sanitizeFlags) != 0) {
+                    failures++;
+                }
+            }
+            return failures == 0 ? 0 : 1;
+        }
+        return runSphTestFile(path, filter, optLevel, debugInfo, target, checkBounds, sanitizeFlags);
+    }
+
+    if (std::filesystem::exists("sph.toml") && std::filesystem::is_directory("tests")) {
+        return cmdTest("tests", optLevel, debugInfo, target, filter, checkBounds, sanitizeFlags);
+    }
+
     std::filesystem::path exeDir = getExecutableDir();
     std::vector<std::filesystem::path> testBins = {
         exeDir / "sph_tests.exe",
@@ -739,7 +992,7 @@ int cmdTest(const std::string& path, sph::OptimizationLevel optLevel = sph::Opti
             return std::system(cmd.c_str());
         }
     }
-    std::cout << "No test suite executable found. Specify a test file: sphc test <test_file.sph>\n";
+    std::cout << "No test suite executable found. Specify a test file or directory: sphc test <path>\n";
     return 1;
 }
 
@@ -1065,6 +1318,10 @@ int main(int argc, char* argv[]) {
     std::string docTitle;
     bool isGui = false;
     bool subsystemExplicit = false;
+    bool checkBounds = false;
+    bool boundsExplicit = false;
+    std::string sanitizeFlags;
+    std::string testFilter;
     std::string iconPath;
     std::vector<std::string> extraLibs;
     std::vector<std::filesystem::path> libSearchPaths;
@@ -1093,6 +1350,27 @@ int main(int argc, char* argv[]) {
         } else if (a == "--subsystem=console") {
             isGui = false;
             subsystemExplicit = true;
+        } else if (a == "--check-bounds") {
+            checkBounds = true;
+            boundsExplicit = true;
+        } else if (a == "--no-bounds-check") {
+            checkBounds = false;
+            boundsExplicit = true;
+        } else if (a == "--release") {
+            if (!optSpecified) {
+                optLevel = sph::OptimizationLevel::O2;
+                optSpecified = true;
+            }
+            if (!boundsExplicit) {
+                checkBounds = false;
+                boundsExplicit = true;
+            }
+        } else if (a.rfind("--sanitize=", 0) == 0) {
+            sanitizeFlags = std::string(a.substr(11));
+        } else if (a.rfind("--filter=", 0) == 0) {
+            testFilter = std::string(a.substr(9));
+        } else if (a == "--filter" && i + 1 < argc) {
+            testFilter = argv[++i];
         } else if (a.rfind("--format=", 0) == 0) {
             docFormat = std::string(a.substr(9));
         } else if (a.rfind("--title=", 0) == 0) {
@@ -1188,6 +1466,10 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (!boundsExplicit && debugInfo) {
+        checkBounds = true;
+    }
+
     if (srcFile.empty() && (arg1 == "check" || arg1 == "ir" || arg1 == "emit-asm" ||
                             arg1 == "emit-llvm" || arg1 == "build" || arg1 == "run" || arg1 == "fmt" ||
                             arg1 == "inspect")) {
@@ -1246,7 +1528,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: missing source file argument for 'ir'\n";
             return 1;
         }
-        return cmdIr(srcFile, forceDynamic, optLevel);
+        return cmdIr(srcFile, forceDynamic, optLevel, checkBounds);
     }
 
     if (arg1 == "emit-asm") {
@@ -1254,7 +1536,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: missing source file argument for 'emit-asm'\n";
             return 1;
         }
-        return cmdEmitAsm(srcFile, outPath, forceDynamic, optLevel, debugInfo, target);
+        return cmdEmitAsm(srcFile, outPath, forceDynamic, optLevel, debugInfo, target, nullptr, checkBounds);
     }
 
     if (arg1 == "emit-llvm") {
@@ -1262,7 +1544,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: missing source file argument for 'emit-llvm'\n";
             return 1;
         }
-        return cmdEmitLlvm(srcFile, outPath, forceDynamic, optLevel, debugInfo, target);
+        return cmdEmitLlvm(srcFile, outPath, forceDynamic, optLevel, debugInfo, target, checkBounds);
     }
 
     if (arg1 == "build") {
@@ -1270,7 +1552,8 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: missing source file argument for 'build'\n";
             return 1;
         }
-        return cmdBuild(srcFile, outPath, forceDynamic, optLevel, debugInfo, target, isGui, iconPath, extraLibs, libSearchPaths);
+        return cmdBuild(srcFile, outPath, forceDynamic, optLevel, debugInfo, target, isGui, iconPath,
+                        extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags);
     }
 
     if (arg1 == "run") {
@@ -1279,12 +1562,14 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         sph::Target runTarget = targetExplicit ? target : sph::Target::getHostTarget();
-        return cmdRun(srcFile, forceDynamic, optLevel, debugInfo, runTarget, isGui, iconPath, extraLibs, libSearchPaths);
+        return cmdRun(srcFile, forceDynamic, optLevel, debugInfo, runTarget, isGui, iconPath,
+                      extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags);
     }
 
     if (arg1 == "test") {
         sph::Target testTarget = targetExplicit ? target : sph::Target::getHostTarget();
-        return cmdTest(srcFile, optLevel, debugInfo, testTarget);
+        bool testBounds = boundsExplicit ? checkBounds : true;
+        return cmdTest(srcFile, optLevel, debugInfo, testTarget, testFilter, testBounds, sanitizeFlags);
     }
 
     if (arg1 == "clean") {

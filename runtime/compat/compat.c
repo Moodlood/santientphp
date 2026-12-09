@@ -193,6 +193,21 @@ void* sph_value_create_string(const char* val) {
     return (void*)v;
 }
 
+void* sph_value_create_string_len(const char* val, int64_t len) {
+    sph_value* v = sph_value_alloc(SPH_TYPE_STRING);
+    if (val && len > 0) {
+        v->data.s = (char*)malloc((size_t)len + 1);
+        if (v->data.s) {
+            memcpy(v->data.s, val, (size_t)len);
+            v->data.s[len] = '\0';
+        }
+    } else {
+        v->data.s = (char*)malloc(1);
+        if (v->data.s) v->data.s[0] = '\0';
+    }
+    return (void*)v;
+}
+
 // PHP-Style Associative Array (sph_array)
 typedef struct sph_array_entry {
     int32_t is_string_key;               // 0 = integer key, 1 = string key
@@ -1215,6 +1230,13 @@ void sph_echo_value(void* val_ptr) {
 void sph_echo_string(const char* str) {
     if (str) {
         printf("%s", str);
+        fflush(stdout);
+    }
+}
+
+void sph_echo_str_slice(const char* ptr, int64_t len) {
+    if (ptr && len > 0) {
+        fwrite(ptr, 1, (size_t)len, stdout);
         fflush(stdout);
     }
 }

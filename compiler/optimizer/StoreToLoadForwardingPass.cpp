@@ -6,6 +6,16 @@
 
 namespace sph {
 
+namespace {
+
+bool isForwardableScalar(const std::shared_ptr<Type>& t) {
+    return t && (t->isInteger() || t->isFloatingPoint() || t->isBoolean() ||
+                 t->isPointer() || t->isEnum() ||
+                 t->isRc() || t->isArc() || t->isBox() || t->isArena() || t->isDynamic());
+}
+
+} // namespace
+
 bool StoreToLoadForwardingPass::runOnFunction(IRFunction& function) {
     bool changed = false;
 
@@ -55,7 +65,8 @@ bool StoreToLoadForwardingPass::runOnFunction(IRFunction& function) {
             if (inst->getOpcode() == IROpcode::Store) {
                 auto store = std::static_pointer_cast<StoreInst>(inst);
                 auto ptr = store->getPointer();
-                if (dynamic_cast<const AllocaInst*>(ptr.get())) {
+                if (auto* alc = dynamic_cast<const AllocaInst*>(ptr.get());
+                    alc && isForwardableScalar(alc->getAllocatedType())) {
                     currentVal[ptr.get()] = store->getValue();
                 } else {
                     // Indirect store through a non-alloca pointer (e.g. raw pointer, GEP)
@@ -71,7 +82,8 @@ bool StoreToLoadForwardingPass::runOnFunction(IRFunction& function) {
             } else if (inst->getOpcode() == IROpcode::Load) {
                 auto load = std::static_pointer_cast<LoadInst>(inst);
                 auto ptr = load->getPointer();
-                if (dynamic_cast<const AllocaInst*>(ptr.get())) {
+                if (auto* alc = dynamic_cast<const AllocaInst*>(ptr.get());
+                    alc && isForwardableScalar(alc->getAllocatedType())) {
                     auto it = currentVal.find(ptr.get());
                     if (it != currentVal.end()) {
                         auto replacement = it->second;
@@ -137,16 +149,24 @@ bool StoreToLoadForwardingPass::runOnFunction(IRFunction& function) {
 
     std::unordered_map<const IRValue*, std::shared_ptr<IRValue>> singleStoreValues;
     for (const auto& [ptr, stores] : allocaStores) {
+        auto* alc = dynamic_cast<const AllocaInst*>(ptr);
+        if (!alc || !isForwardableScalar(alc->getAllocatedType())) continue;
         if (stores.size() == 1 && escapedAllocas.count(ptr) == 0) {
-            // Check if store is in the entry block
+            // Check if store is in the entry block and no load precedes it in entry
             bool inEntry = false;
+            bool loadBeforeStore = false;
             for (const auto& inst : entry->getInstructions()) {
                 if (inst.get() == stores[0].get()) {
                     inEntry = true;
                     break;
                 }
+                if (inst->getOpcode() == IROpcode::Load &&
+                    static_cast<const LoadInst*>(inst.get())->getPointer().get() == ptr) {
+                    loadBeforeStore = true;
+                    break;
+                }
             }
-            if (inEntry && stores[0]->getValue()) {
+            if (inEntry && !loadBeforeStore && stores[0]->getValue()) {
                 singleStoreValues[ptr] = stores[0]->getValue();
             }
         }

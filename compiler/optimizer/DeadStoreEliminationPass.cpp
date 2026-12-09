@@ -8,6 +8,55 @@
 
 namespace sph {
 
+namespace {
+
+const IRValue* unwrapBasePtr(const IRValue* val) {
+    const IRValue* base = val;
+    std::unordered_set<const IRValue*> visited;
+    while (base && base->isInstruction() && visited.insert(base).second) {
+        auto op = static_cast<const IRInstruction*>(base)->getOpcode();
+        if (op == IROpcode::GetFieldPtr) {
+            base = static_cast<const GetFieldPtrInst*>(base)->getBasePtr().get();
+        } else if (op == IROpcode::GetElementPtr) {
+            base = static_cast<const GetElementPtrInst*>(base)->getBasePtr().get();
+        } else if (op == IROpcode::AddressOf) {
+            base = static_cast<const AddressOfInst*>(base)->getTarget().get();
+        } else if (op == IROpcode::Cast) {
+            base = static_cast<const CastInst*>(base)->getOperand().get();
+        } else {
+            break;
+        }
+    }
+    return base;
+}
+
+void markPtrChain(const IRValue* val, std::unordered_set<const IRValue*>& out) {
+    const IRValue* cur = val;
+    while (cur && out.insert(cur).second) {
+        if (!cur->isInstruction()) break;
+        auto op = static_cast<const IRInstruction*>(cur)->getOpcode();
+        if (op == IROpcode::GetFieldPtr) {
+            cur = static_cast<const GetFieldPtrInst*>(cur)->getBasePtr().get();
+        } else if (op == IROpcode::GetElementPtr) {
+            cur = static_cast<const GetElementPtrInst*>(cur)->getBasePtr().get();
+        } else if (op == IROpcode::AddressOf) {
+            cur = static_cast<const AddressOfInst*>(cur)->getTarget().get();
+        } else if (op == IROpcode::Cast) {
+            cur = static_cast<const CastInst*>(cur)->getOperand().get();
+        } else if (op == IROpcode::Phi) {
+            auto* phi = static_cast<const PhiInst*>(cur);
+            for (const auto& inc : phi->getIncoming()) {
+                if (inc.second) markPtrChain(inc.second.get(), out);
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
+} // namespace
+
 bool DeadStoreEliminationPass::runOnFunction(IRFunction& fn) {
     bool changed = false;
 
@@ -24,64 +73,40 @@ bool DeadStoreEliminationPass::runOnFunction(IRFunction& fn) {
             }
             if (auto* load = dynamic_cast<const LoadInst*>(inst.get())) {
                 if (load->getPointer()) {
-                    readOrEscapedAllocas.insert(load->getPointer().get());
-                    const IRValue* base = load->getPointer().get();
-                    while (base && base->isInstruction()) {
-                        auto op = static_cast<const IRInstruction*>(base)->getOpcode();
-                        if (op == IROpcode::GetFieldPtr) {
-                            base = static_cast<const GetFieldPtrInst*>(base)->getBasePtr().get();
-                            if (base) readOrEscapedAllocas.insert(base);
-                        } else if (op == IROpcode::GetElementPtr) {
-                            base = static_cast<const GetElementPtrInst*>(base)->getBasePtr().get();
-                            if (base) readOrEscapedAllocas.insert(base);
-                        } else if (op == IROpcode::AddressOf) {
-                            base = static_cast<const AddressOfInst*>(base)->getTarget().get();
-                            if (base) readOrEscapedAllocas.insert(base);
-                        } else {
-                            break;
-                        }
-                    }
+                    markPtrChain(load->getPointer().get(), readOrEscapedAllocas);
                 }
             }
             if (auto* gfp = dynamic_cast<const GetFieldPtrInst*>(inst.get())) {
-                if (gfp->getBasePtr()) readOrEscapedAllocas.insert(gfp->getBasePtr().get());
+                if (gfp->getBasePtr()) markPtrChain(gfp->getBasePtr().get(), readOrEscapedAllocas);
             }
             if (auto* gep = dynamic_cast<const GetElementPtrInst*>(inst.get())) {
-                if (gep->getBasePtr()) readOrEscapedAllocas.insert(gep->getBasePtr().get());
+                if (gep->getBasePtr()) markPtrChain(gep->getBasePtr().get(), readOrEscapedAllocas);
             }
             if (auto* addrOf = dynamic_cast<const AddressOfInst*>(inst.get())) {
-                if (addrOf->getTarget()) readOrEscapedAllocas.insert(addrOf->getTarget().get());
+                if (addrOf->getTarget()) markPtrChain(addrOf->getTarget().get(), readOrEscapedAllocas);
+            }
+            if (auto* cast = dynamic_cast<const CastInst*>(inst.get())) {
+                if (cast->getOperand()) markPtrChain(cast->getOperand().get(), readOrEscapedAllocas);
+            }
+            if (auto* phi = dynamic_cast<const PhiInst*>(inst.get())) {
+                for (const auto& inc : phi->getIncoming()) {
+                    if (inc.second) markPtrChain(inc.second.get(), readOrEscapedAllocas);
+                }
             }
             if (auto* call = dynamic_cast<const CallInst*>(inst.get())) {
                 for (const auto& arg : call->getArgs()) {
                     if (arg) {
-                        readOrEscapedAllocas.insert(arg.get());
-                        const IRValue* base = arg.get();
-                        while (base && base->isInstruction()) {
-                            auto op = static_cast<const IRInstruction*>(base)->getOpcode();
-                            if (op == IROpcode::GetFieldPtr) {
-                                base = static_cast<const GetFieldPtrInst*>(base)->getBasePtr().get();
-                                if (base) readOrEscapedAllocas.insert(base);
-                            } else if (op == IROpcode::GetElementPtr) {
-                                base = static_cast<const GetElementPtrInst*>(base)->getBasePtr().get();
-                                if (base) readOrEscapedAllocas.insert(base);
-                            } else if (op == IROpcode::AddressOf) {
-                                base = static_cast<const AddressOfInst*>(base)->getTarget().get();
-                                if (base) readOrEscapedAllocas.insert(base);
-                            } else {
-                                break;
-                            }
-                        }
+                        markPtrChain(arg.get(), readOrEscapedAllocas);
                     }
                 }
             }
             if (auto* ret = dynamic_cast<const RetInst*>(inst.get())) {
                 if (ret->hasValue() && ret->getValue()) {
-                    readOrEscapedAllocas.insert(ret->getValue().get());
+                    markPtrChain(ret->getValue().get(), readOrEscapedAllocas);
                 }
             }
             if (auto* store = dynamic_cast<const StoreInst*>(inst.get())) {
-                if (store->getValue()) readOrEscapedAllocas.insert(store->getValue().get());
+                if (store->getValue()) markPtrChain(store->getValue().get(), readOrEscapedAllocas);
             }
         }
     }
@@ -109,19 +134,7 @@ bool DeadStoreEliminationPass::runOnFunction(IRFunction& fn) {
                 if (!ptr) continue;
 
                 // If pointer is an unread local alloca, store is dead
-                const IRValue* base = ptr;
-                while (base && base->isInstruction()) {
-                    auto op = static_cast<const IRInstruction*>(base)->getOpcode();
-                    if (op == IROpcode::GetFieldPtr) {
-                        base = static_cast<const GetFieldPtrInst*>(base)->getBasePtr().get();
-                    } else if (op == IROpcode::GetElementPtr) {
-                        base = static_cast<const GetElementPtrInst*>(base)->getBasePtr().get();
-                    } else if (op == IROpcode::AddressOf) {
-                        base = static_cast<const AddressOfInst*>(base)->getTarget().get();
-                    } else {
-                        break;
-                    }
-                }
+                const IRValue* base = unwrapBasePtr(ptr);
                 if (unreadAllocas.count(ptr) || (base && unreadAllocas.count(base))) {
                     deadStoreIndices.insert(i);
                     continue;
@@ -131,13 +144,41 @@ bool DeadStoreEliminationPass::runOnFunction(IRFunction& fn) {
                 auto it = activeStoreToPtr.find(ptr);
                 if (it != activeStoreToPtr.end()) {
                     deadStoreIndices.insert(it->second);
+                    activeStoreToPtr.erase(it);
+                }
+                // If storing to a derived pointer or base alloca, invalidate aliasing entries
+                // without killing them (e.g., partial field store doesn't kill whole struct zero-init,
+                // and storing to a non-alloca pointer might alias another non-alloca pointer).
+                for (auto sit = activeStoreToPtr.begin(); sit != activeStoreToPtr.end(); ) {
+                    const IRValue* sBase = unwrapBasePtr(sit->first);
+                    bool sameBase = (base && sBase && base == sBase);
+                    bool bothUnknown = (!dynamic_cast<const AllocaInst*>(base) && !dynamic_cast<const AllocaInst*>(sBase));
+                    if (sameBase || bothUnknown) {
+                        sit = activeStoreToPtr.erase(sit);
+                    } else {
+                        ++sit;
+                    }
                 }
                 activeStoreToPtr[ptr] = i;
             } else if (auto* load = dynamic_cast<LoadInst*>(inst)) {
                 if (load->getPointer()) {
-                    activeStoreToPtr.erase(load->getPointer().get());
+                    const IRValue* loadPtr = load->getPointer().get();
+                    const IRValue* loadBase = unwrapBasePtr(loadPtr);
+                    for (auto sit = activeStoreToPtr.begin(); sit != activeStoreToPtr.end(); ) {
+                        const IRValue* sBase = unwrapBasePtr(sit->first);
+                        bool samePtr = (sit->first == loadPtr);
+                        bool sameBase = (loadBase && sBase && loadBase == sBase);
+                        bool mayAliasUnknown = (!dynamic_cast<const AllocaInst*>(loadBase) || !dynamic_cast<const AllocaInst*>(sBase));
+                        if (samePtr || sameBase || mayAliasUnknown) {
+                            sit = activeStoreToPtr.erase(sit);
+                        } else {
+                            ++sit;
+                        }
+                    }
                 }
-            } else if (inst->getOpcode() == IROpcode::Call) {
+            } else if (inst->getOpcode() == IROpcode::Call ||
+                       inst->getOpcode() == IROpcode::RcRelease ||
+                       inst->getOpcode() == IROpcode::ArcRelease) {
                 activeStoreToPtr.clear();
             }
         }

@@ -91,6 +91,9 @@ public:
             return std::make_unique<MemberAccessExpr>(cloneExpr(e->getBase()), e->getMember(), e->getSpan());
         }
         if (const auto* e = dynamic_cast<const ArrayLiteralExpr*>(&expr)) {
+            if (e->hasRepeatCount() && !e->getElements().empty()) {
+                return std::make_unique<ArrayLiteralExpr>(cloneExpr(*e->getElements()[0].value), e->getRepeatCount(), e->getSpan());
+            }
             std::vector<ArrayLiteralExpr::Element> newElems;
             for (const auto& elem : e->getElements()) {
                 auto newKey = elem.key ? cloneExpr(*elem.key) : nullptr;
@@ -119,16 +122,104 @@ public:
             return std::make_unique<ThisExpr>(e->getSpan());
         }
         if (const auto* e = dynamic_cast<const MethodCallExpr*>(&expr)) {
+            std::vector<std::string> newTypeArgs;
+            for (const auto& t : e->getTypeArgs()) {
+                newTypeArgs.push_back(substituteType(t));
+            }
             std::vector<std::unique_ptr<ExprAST>> newArgs;
             for (const auto& a : e->getArgs()) {
                 newArgs.push_back(cloneExpr(*a));
             }
-            return std::make_unique<MethodCallExpr>(cloneExpr(e->getReceiver()), e->getMethodName(), std::move(newArgs), e->getSpan());
+            return std::make_unique<MethodCallExpr>(cloneExpr(e->getReceiver()), e->getMethodName(), std::move(newTypeArgs), std::move(newArgs), e->getSpan());
         }
         if (const auto* e = dynamic_cast<const CastExpr*>(&expr)) {
             return std::make_unique<CastExpr>(cloneExpr(e->getExpr()), substituteType(e->getTargetType()), e->getSpan());
         }
+        if (const auto* e = dynamic_cast<const TryPropagateExpr*>(&expr)) {
+            return std::make_unique<TryPropagateExpr>(cloneExpr(e->getExpr()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const SizeofExpr*>(&expr)) {
+            return std::make_unique<SizeofExpr>(substituteType(e->getTypeName()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const RcNewExpr*>(&expr)) {
+            return std::make_unique<RcNewExpr>(cloneExpr(e->getValue()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const RcCountExpr*>(&expr)) {
+            return std::make_unique<RcCountExpr>(cloneExpr(e->getPointer()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const ArcNewExpr*>(&expr)) {
+            return std::make_unique<ArcNewExpr>(cloneExpr(e->getValue()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const ArcCountExpr*>(&expr)) {
+            return std::make_unique<ArcCountExpr>(cloneExpr(e->getPointer()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const ArcCloneExpr*>(&expr)) {
+            return std::make_unique<ArcCloneExpr>(cloneExpr(e->getPointer()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const BoxNewExpr*>(&expr)) {
+            return std::make_unique<BoxNewExpr>(cloneExpr(e->getValue()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const ArenaNewExpr*>(&expr)) {
+            auto newCap = e->hasCapacity() ? cloneExpr(e->getCapacity()) : nullptr;
+            return std::make_unique<ArenaNewExpr>(std::move(newCap), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const ArenaAllocExpr*>(&expr)) {
+            return std::make_unique<ArenaAllocExpr>(cloneExpr(e->getArena()), cloneExpr(e->getValue()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const ArenaResetExpr*>(&expr)) {
+            return std::make_unique<ArenaResetExpr>(cloneExpr(e->getArena()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const ArenaDestroyExpr*>(&expr)) {
+            return std::make_unique<ArenaDestroyExpr>(cloneExpr(e->getArena()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const VecNewExpr*>(&expr)) {
+            auto newCap = e->hasCapacity() ? cloneExpr(e->getCapacity()) : nullptr;
+            return std::make_unique<VecNewExpr>(substituteType(e->getElemType()), std::move(newCap), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const NewExpr*>(&expr)) {
+            std::vector<std::unique_ptr<ExprAST>> newArgs;
+            for (const auto& a : e->getArgs()) {
+                newArgs.push_back(cloneExpr(*a));
+            }
+            return std::make_unique<NewExpr>(substituteType(e->getClassName()), std::move(newArgs), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const AwaitExpr*>(&expr)) {
+            return std::make_unique<AwaitExpr>(cloneExpr(e->getExpr()), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const ClosureExpr*>(&expr)) {
+            std::vector<Parameter> newParams;
+            for (const auto& p : e->getParams()) {
+                newParams.push_back(Parameter{p.name, substituteType(p.type), p.span, p.isByRef});
+            }
+            auto newBody = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(cloneStmt(e->getBody()).release()));
+            return std::make_unique<ClosureExpr>(std::move(newParams), substituteType(e->getReturnType()), std::move(newBody), e->getSpan());
+        }
+        if (const auto* e = dynamic_cast<const MatchExpr*>(&expr)) {
+            std::vector<MatchArm> newArms;
+            for (const auto& arm : e->getArms()) {
+                MatchArm na;
+                na.span = arm.span;
+                for (const auto& p : arm.patterns) {
+                    na.patterns.push_back(clonePattern(*p));
+                }
+                if (arm.guard) na.guard = cloneExpr(*arm.guard);
+                if (arm.body) na.body = cloneExpr(*arm.body);
+                newArms.push_back(std::move(na));
+            }
+            return std::make_unique<MatchExpr>(cloneExpr(e->getCondition()), std::move(newArms), e->getSpan());
+        }
         return nullptr;
+    }
+
+    std::unique_ptr<Pattern> clonePattern(const Pattern& pat) const {
+        auto np = std::make_unique<Pattern>(pat.kind, pat.span, pat.name);
+        np->rangeStart = pat.rangeStart;
+        np->rangeEnd = pat.rangeEnd;
+        if (pat.literal) np->literal = cloneExpr(*pat.literal);
+        for (const auto& sp : pat.subPatterns) {
+            np->subPatterns.push_back(clonePattern(*sp));
+        }
+        return np;
     }
 
     std::unique_ptr<StmtAST> cloneStmt(const StmtAST& stmt) const {

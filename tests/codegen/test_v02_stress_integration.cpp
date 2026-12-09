@@ -572,3 +572,34 @@ TEST_CASE("Stress 21: Differential PassManager verifyEachPass and -O0 vs -O3 par
 
     CHECK(compileAndRunSPH(code, {"1008"}, "21_diff_parity"));
 }
+
+TEST_CASE("Stress 22: Phase 1 Optimizer & ABI Regression Matrix (-O0 to -O3)") {
+    std::string code =
+        "<?php\n"
+        "struct Pair {\n"
+        "    x: i32,\n"
+        "    y: i32,\n"
+        "    tag: u8,\n"
+        "}\n"
+        "fn make_pair(a: i32, b: i32): Pair {\n"
+        "    return Pair { x: a, y: b, tag: 7 as u8 };\n"
+        "}\n"
+        "fn main(): i32 {\n"
+        "    mut p = make_pair(1, 2);\n"
+        "    mut k: i32 = 0;\n"
+        "    mut keep: bool = true;\n"
+        "    while (keep) {\n"
+        "        k = k + 1;\n"
+        "        if (k == 4) {\n"
+        "            keep = false;\n"
+        "        } else {\n"
+        "            p = make_pair(p.x + k, p.y + 1);\n"
+        "        }\n"
+        "    }\n"
+        "    println(p.x);\n"
+        "    println(p.y);\n"
+        "    println(p.tag as i32);\n"
+        "    return 0;\n"
+        "}\n";
+    CHECK(compileAndRunSPH(code, {"7", "5", "7"}, "22_phase1_matrix"));
+}

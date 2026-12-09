@@ -38,6 +38,7 @@ void* sph_value_create_bool(int32_t val);
 void* sph_value_create_int(int64_t val);
 void* sph_value_create_float(double val);
 void* sph_value_create_string(const char* val);
+void* sph_value_create_string_len(const char* val, int64_t len);
 void* sph_value_create_array(void* arr);
 void* sph_value_create_array_empty(void);
 void* sph_value_create_object(const char* class_name, void* native_instance);
@@ -107,6 +108,7 @@ int32_t sph_dynamic_ge(void* a_ptr, void* b_ptr);
 
 void sph_echo_value(void* val_ptr);
 void sph_echo_string(const char* str);
+void sph_echo_str_slice(const char* ptr, int64_t len);
 void sph_echo_i32(int32_t val);
 void sph_echo_i64(int64_t val);
 void sph_echo_f64(double val);

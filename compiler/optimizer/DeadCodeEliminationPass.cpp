@@ -99,6 +99,29 @@ bool DeadCodeEliminationPass::eliminateUnreachableBlocks(IRFunction& fn) {
     }
 
     auto& blocks = fn.getBlocks();
+    std::unordered_set<const IRBasicBlock*> deadBlocks;
+    for (const auto& b : blocks) {
+        if (reachable.find(b.get()) == reachable.end()) {
+            deadBlocks.insert(b.get());
+        }
+    }
+    if (deadBlocks.empty()) {
+        return false;
+    }
+
+    for (auto& b : blocks) {
+        if (deadBlocks.count(b.get())) continue;
+        for (auto& inst : b->getInstructions()) {
+            if (auto* phi = dynamic_cast<PhiInst*>(inst.get())) {
+                for (const IRBasicBlock* deadBb : deadBlocks) {
+                    phi->removeIncoming(deadBb);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     size_t oldSize = blocks.size();
     blocks.erase(
         std::remove_if(blocks.begin(), blocks.end(),

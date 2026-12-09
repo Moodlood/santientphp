@@ -19,6 +19,7 @@ public:
     [[nodiscard]] Symbol* lookup(const std::string& name);
 
     [[nodiscard]] const Symbol* lookupCurrent(const std::string& name) const;
+    [[nodiscard]] std::unordered_map<std::string, Symbol>& getSymbolsMutable() noexcept { return m_symbols; }
 
 private:
     Scope* m_parent;

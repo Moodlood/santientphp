@@ -44,6 +44,7 @@ private:
     std::unordered_map<const IRValue*, size_t> m_intervalMap;
     std::unordered_map<const IRValue*, std::vector<const IRValue*>> m_coalescePrefs;
     std::unordered_map<const IRValue*, std::unordered_set<const IRValue*>> m_interference;
+    std::unordered_set<const IRValue*> m_liveAcrossCall;
     std::unordered_map<const IRValue*, std::string> m_physRegs;
     std::unordered_set<const IRValue*> m_spilled;
     std::vector<std::string> m_usedCalleeSaved;

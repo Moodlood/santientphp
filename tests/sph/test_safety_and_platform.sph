@@ -1,0 +1,41 @@
+<?php
+
+import "std/core.sph";
+import "std/platform/win32.sph";
+import "std/platform/audio.sph";
+
+#[test]
+#[should_panic]
+fn test_array_bounds_trap_panics(): void {
+    let arr: [i32; 3] = [10, 20, 30];
+    let idx: i32 = 5;
+    let _x: i32 = arr[idx];
+}
+
+#[test]
+#[should_panic]
+fn test_null_deref_trap_panics(): void {
+    unsafe {
+        let p: *i32 = 0 as *i32;
+        let _v: i32 = *p;
+    }
+}
+
+#[test]
+#[should_panic]
+fn test_explicit_panic_caught(): void {
+    assert(false, "intentional assertion failure");
+}
+
+#[test]
+#[ignore]
+fn test_ignored_not_executed(): void {
+    assert(false, "ignored test must not fail suite");
+}
+
+#[test]
+fn test_platform_audio_volume_control(): void {
+    audio_set_volume(0.75 as f32);
+    audio_close_pcm();
+    assert(true, "platform audio control API linked cleanly");
+}

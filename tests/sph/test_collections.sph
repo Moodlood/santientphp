@@ -1,0 +1,97 @@
+<?php
+
+import "std/core.sph";
+import "std/collections.sph";
+
+extern "C" fn sph_current_bytes(): i64;
+
+#[test]
+fn test_byte_vec_ops(): void {
+    let mut b: ByteVec = byte_vec_with_cap(4);
+    b.push(65 as u8);
+    b.push(66 as u8);
+    b.push(67 as u8);
+    assert(b.len() == 3, "ByteVec len == 3");
+    assert((b.get(0) as i32) == 65, "byte 0 == 'A'");
+    assert((b.get(2) as i32) == 67, "byte 2 == 'C'");
+    b.set(1, 90 as u8);
+    assert(b.as_str() == "AZC", "as_str matches mutated contents");
+    b.append_str("!");
+    assert(b.len() == 4 && b.as_str() == "AZC!", "append_str works");
+}
+
+#[test]
+fn test_list_and_maps_sets(): void {
+    let mut nums: List<i32> = list_new<i32>();
+    let mut i: i32 = 0;
+    while (i < 50) {
+        nums.push(i * 2);
+        i = i + 1;
+    }
+    assert(nums.len() == 50, "List len == 50");
+    assert(nums.get(25) == 50, "List get(25) == 50");
+    assert(nums.pop() == 98, "List pop == 98");
+
+    let mut sm: StrMap<i32> = str_map_new<i32>();
+    sm.insert("alpha", 10);
+    sm.insert("beta", 20);
+    sm.insert("gamma", 30);
+    sm.insert("alpha", 11);
+    assert(sm.len() == 3, "StrMap len == 3 after overwrite");
+    assert(sm.contains("beta"), "StrMap contains beta");
+    assert(!sm.contains("delta"), "StrMap does not contain delta");
+    match (sm.get("alpha")) {
+        Some(v) => assert(v == 11, "alpha updated to 11"),
+        None => assert(false, "alpha missing")
+    };
+    assert(sm.remove("beta"), "remove beta succeeds");
+    assert(!sm.contains("beta") && sm.len() == 2, "beta removed");
+
+    let mut hm: HashMap<i64, i32> = hash_map_new<i64, i32>();
+    hm.insert(100, 1);
+    hm.insert(200, 2);
+    hm.insert(300, 3);
+    assert(hm.contains(200) && hm.len() == 3, "HashMap contains 200");
+    match (hm.get(300)) {
+        Some(v) => assert(v == 3, "HashMap get(300) == 3"),
+        None => assert(false, "300 missing")
+    };
+    assert(hm.remove(200) && !hm.contains(200), "HashMap remove 200");
+
+    let mut st: Set<i32> = set_new<i32>();
+    assert(st.insert(7), "insert 7");
+    assert(!st.insert(7), "duplicate insert 7 returns false");
+    assert(st.insert(9), "insert 9");
+    assert(st.contains(7) && st.contains(9) && st.len() == 2, "Set contains 7 and 9");
+    assert(st.remove(7) && !st.contains(7), "Set remove 7");
+
+    let mut ss: StrSet = str_set_new();
+    assert(ss.insert("one"), "StrSet insert one");
+    assert(!ss.insert("one"), "StrSet duplicate one");
+    assert(ss.insert("two"), "StrSet insert two");
+    assert(ss.contains("two") && ss.len() == 2, "StrSet len == 2");
+}
+
+fn collections_leak_scope(): void {
+    let mut bv: ByteVec = byte_vec_new();
+    bv.append_str("hello leak audit");
+    let mut lst: List<i32> = list_new<i32>();
+    lst.push(1);
+    lst.push(2);
+    let mut sm: StrMap<i32> = str_map_new<i32>();
+    sm.insert("k1", 42);
+    sm.insert("k2", 99);
+    let mut hm: HashMap<i32, i32> = hash_map_new<i32, i32>();
+    hm.insert(5, 50);
+    let mut ss: StrSet = str_set_new();
+    ss.insert("tag");
+}
+
+#[test]
+fn test_collections_zero_leaks(): void {
+    let before: i64 = sph_current_bytes();
+    collections_leak_scope();
+    let after: i64 = sph_current_bytes();
+    assert(after == before, "collections RAII freed all heap allocations");
+}
+

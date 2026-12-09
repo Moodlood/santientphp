@@ -9,13 +9,6 @@
 
 namespace sph {
 
-struct Parameter {
-    std::string name;
-    std::string type;
-    SourceSpan span;
-    bool isByRef = false;
-};
-
 struct StructField {
     std::string name;
     std::string type;
@@ -82,21 +75,37 @@ struct MethodSignature {
 
 class InterfaceDecl : public ASTNode {
 public:
+    InterfaceDecl(std::string name, std::vector<std::string> typeParams,
+                  std::vector<MethodSignature> methods, SourceSpan span)
+        : ASTNode(span), m_name(std::move(name)), m_typeParams(std::move(typeParams)),
+          m_methods(std::move(methods)) {}
+
     InterfaceDecl(std::string name, std::vector<MethodSignature> methods, SourceSpan span)
         : ASTNode(span), m_name(std::move(name)), m_methods(std::move(methods)) {}
 
     [[nodiscard]] const std::string& getName() const noexcept { return m_name; }
+    [[nodiscard]] const std::vector<std::string>& getTypeParams() const noexcept { return m_typeParams; }
+    [[nodiscard]] bool isGeneric() const noexcept { return !m_typeParams.empty(); }
     [[nodiscard]] const std::vector<MethodSignature>& getMethods() const noexcept { return m_methods; }
 
     void accept(ASTVisitor& visitor) override { visitor.visit(*this); }
 
 private:
     std::string m_name;
+    std::vector<std::string> m_typeParams;
     std::vector<MethodSignature> m_methods;
 };
 
 class ClassDecl : public ASTNode {
 public:
+    ClassDecl(std::string name, std::vector<std::string> typeParams,
+              std::vector<std::string> implementsInterfaces,
+              std::vector<ClassField> fields,
+              std::vector<std::unique_ptr<FunctionDecl>> methods, SourceSpan span)
+        : ASTNode(span), m_name(std::move(name)), m_typeParams(std::move(typeParams)),
+          m_implements(std::move(implementsInterfaces)),
+          m_fields(std::move(fields)), m_methods(std::move(methods)) {}
+
     ClassDecl(std::string name, std::vector<std::string> implementsInterfaces,
               std::vector<ClassField> fields,
               std::vector<std::unique_ptr<FunctionDecl>> methods, SourceSpan span)
@@ -109,6 +118,8 @@ public:
           m_methods(std::move(methods)) {}
 
     [[nodiscard]] const std::string& getName() const noexcept { return m_name; }
+    [[nodiscard]] const std::vector<std::string>& getTypeParams() const noexcept { return m_typeParams; }
+    [[nodiscard]] bool isGeneric() const noexcept { return !m_typeParams.empty(); }
     [[nodiscard]] const std::vector<std::string>& getImplements() const noexcept { return m_implements; }
     [[nodiscard]] const std::vector<ClassField>& getFields() const noexcept { return m_fields; }
     [[nodiscard]] const std::vector<std::unique_ptr<FunctionDecl>>& getMethods() const noexcept { return m_methods; }
@@ -118,6 +129,7 @@ public:
 
 private:
     std::string m_name;
+    std::vector<std::string> m_typeParams;
     std::vector<std::string> m_implements;
     std::vector<ClassField> m_fields;
     std::vector<std::unique_ptr<FunctionDecl>> m_methods;
@@ -160,6 +172,14 @@ private:
     bool m_isUnion = false;
 };
 
+struct FunctionAttribute {
+    bool isTest = false;
+    bool shouldPanic = false;
+    bool isIgnored = false;
+    bool isInline = false;
+    bool isExport = false;
+};
+
 class FunctionDecl : public ASTNode {
 public:
     FunctionDecl(std::string name, std::vector<std::string> typeParams,
@@ -186,6 +206,13 @@ public:
     [[nodiscard]] bool isExtern() const noexcept { return m_isExtern; }
     [[nodiscard]] bool isAsync() const noexcept { return m_isAsync; }
     void setAsync(bool isAsync) noexcept { m_isAsync = isAsync; }
+    [[nodiscard]] const FunctionAttribute& getAttribute() const noexcept { return m_attribute; }
+    void setAttribute(FunctionAttribute attr) noexcept { m_attribute = attr; }
+    [[nodiscard]] bool isTest() const noexcept { return m_attribute.isTest; }
+    [[nodiscard]] bool shouldPanic() const noexcept { return m_attribute.shouldPanic; }
+    [[nodiscard]] bool isIgnored() const noexcept { return m_attribute.isIgnored; }
+    [[nodiscard]] bool isInline() const noexcept { return m_attribute.isInline; }
+    [[nodiscard]] bool isExport() const noexcept { return m_attribute.isExport; }
     [[nodiscard]] const std::string& getAbi() const noexcept { return m_abi; }
     [[nodiscard]] bool hasBody() const noexcept { return m_body != nullptr; }
     [[nodiscard]] const std::vector<Parameter>& getParams() const noexcept { return m_params; }
@@ -202,6 +229,7 @@ private:
     std::vector<Parameter> m_params;
     std::string m_returnType;
     std::unique_ptr<BlockStmt> m_body;
+    FunctionAttribute m_attribute;
     bool m_isExtern = false;
     bool m_isAsync = false;
 };

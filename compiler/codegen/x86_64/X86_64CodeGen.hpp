@@ -53,10 +53,14 @@ private:
     [[nodiscard]] std::string argStackRef(int32_t rbpPlusOffset) const;
 
     // Helpers
+    [[nodiscard]] static bool isAggregateType(const std::shared_ptr<Type>& type) noexcept;
+    [[nodiscard]] static int32_t getAggregateByteSize(const std::shared_ptr<Type>& type) noexcept;
     int32_t getSlotOffset(const IRValue& val);
     void loadValueToReg(const IRValue& val, const std::string& reg);
     void storeRegToSlot(const std::string& reg, int32_t offset);
     void storeRegToValue(const std::string& reg, const IRValue& val);
+    void emitMemoryCopy(const std::string& dstReg, const std::string& srcReg, int32_t byteSize);
+    void emitCallArgs(const CallInst& callInst, bool isSret, int32_t dstOffset);
     bool tryDirectRegisterBinaryOp(const BinaryInst& binInst);
     void emitParallelPhiCopies(const IRBasicBlock& target, const IRBasicBlock& fromBlock);
     std::string getLabel(const IRBasicBlock& bb, const IRFunction& fn) const;

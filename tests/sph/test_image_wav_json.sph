@@ -1,0 +1,107 @@
+<?php
+
+import "std/core.sph";
+import "std/collections.sph";
+import "std/binary.sph";
+import "std/image.sph";
+import "std/wav.sph";
+import "std/json.sph";
+
+extern "C" fn sph_current_bytes(): i64;
+
+fn make_test_image(): ImageRgba {
+    let mut img: ImageRgba = image_new(3, 2);
+    img.set_rgba(0, 0, 255 as u8, 10 as u8, 20 as u8, 255 as u8);
+    img.set_rgba(1, 0, 0 as u8, 200 as u8, 40 as u8, 128 as u8);
+    img.set_rgba(2, 0, 30 as u8, 60 as u8, 240 as u8, 255 as u8);
+    img.set_rgba(0, 1, 90 as u8, 91 as u8, 92 as u8, 255 as u8);
+    img.set_rgba(1, 1, 11 as u8, 22 as u8, 33 as u8, 44 as u8);
+    img.set_rgba(2, 1, 250 as u8, 251 as u8, 252 as u8, 255 as u8);
+    return img;
+}
+
+#[test]
+fn test_bmp_tga_png_roundtrip(): void {
+    let img: ImageRgba = make_test_image();
+    let expected_px00: u32 = img.get_rgba(0, 0);
+    let expected_px11: u32 = img.get_rgba(1, 1);
+    let expected_px21: u32 = img.get_rgba(2, 1);
+
+    let bmp_bytes: ByteVec = img.to_bmp().unwrap();
+    let bmp_dec: ImageRgba = bmp_decode(bmp_bytes.as_bytes()).unwrap();
+    assert(bmp_dec.width == 3 && bmp_dec.height == 2, "BMP dims match");
+    assert(bmp_dec.get_rgba(0, 0) == expected_px00, "BMP px(0,0) matches");
+    assert(bmp_dec.get_rgba(1, 1) == expected_px11, "BMP px(1,1) matches");
+    assert(bmp_dec.get_rgba(2, 1) == expected_px21, "BMP px(2,1) matches");
+
+    let tga_bytes: ByteVec = img.to_tga().unwrap();
+    let tga_dec: ImageRgba = tga_decode(tga_bytes.as_bytes()).unwrap();
+    assert(tga_dec.width == 3 && tga_dec.height == 2, "TGA dims match");
+    assert(tga_dec.get_rgba(0, 0) == expected_px00, "TGA px(0,0) matches");
+    assert(tga_dec.get_rgba(1, 1) == expected_px11, "TGA px(1,1) matches");
+
+    let png_bytes: ByteVec = img.to_png().unwrap();
+    let png_dec: ImageRgba = png_decode(png_bytes.as_bytes()).unwrap();
+    assert(png_dec.width == 3 && png_dec.height == 2, "PNG dims match");
+    assert(png_dec.get_rgba(0, 0) == expected_px00, "PNG px(0,0) matches");
+    assert(png_dec.get_rgba(1, 1) == expected_px11, "PNG px(1,1) matches");
+    assert(png_dec.get_rgba(2, 1) == expected_px21, "PNG px(2,1) matches");
+}
+
+#[test]
+fn test_wav_roundtrip(): void {
+    let mut pcm: ByteVec = byte_vec_new();
+    // 4 mono 16-bit samples
+    pcm.push(0 as u8); pcm.push(1 as u8);
+    pcm.push(255 as u8); pcm.push(127 as u8);
+    pcm.push(1 as u8); pcm.push(128 as u8);
+    pcm.push(16 as u8); pcm.push(32 as u8);
+
+    let wav_bytes: ByteVec = wav_encode_pcm(44100, 1, 16, pcm.as_bytes()).unwrap();
+    let decoded: WavAudio = wav_decode(wav_bytes.as_bytes()).unwrap();
+    assert(decoded.sample_rate == 44100, "WAV sample_rate == 44100");
+    assert(decoded.channels == 1, "WAV channels == 1");
+    assert(decoded.bits_per_sample == 16, "WAV bps == 16");
+    assert(decoded.sample_count() == 4, "WAV sample_count == 4");
+}
+
+#[test]
+fn test_json_parser_and_stringify(): void {
+    let input: string = "{\"name\":\"SantientPHP\",\"ok\":true,\"nums\":[10,20.5,-3],\"meta\":{\"ver\":2,\"nil\":null}}";
+    let doc: JsonDoc = json_parse(input).unwrap();
+    let root: i64 = doc.root();
+    assert(doc.kind(root) == JsonKind::Object, "root is Object");
+
+    let name_idx: i64 = doc.get(root, "name").unwrap();
+    assert(doc.as_str(name_idx).unwrap() == "SantientPHP", "name matches");
+    assert(doc.as_bool(doc.get(root, "ok").unwrap()).unwrap(), "ok == true");
+
+    let arr_idx: i64 = doc.get(root, "nums").unwrap();
+    assert(doc.len(arr_idx) == 3, "nums len == 3");
+    assert(doc.as_i64(doc.at(arr_idx, 0).unwrap()).unwrap() == 10, "nums[0] == 10");
+    assert(doc.as_i64(doc.at(arr_idx, 2).unwrap()).unwrap() == -3, "nums[2] == -3");
+
+    let meta_idx: i64 = doc.get(root, "meta").unwrap();
+    assert(doc.as_i64(doc.get(meta_idx, "ver").unwrap()).unwrap() == 2, "meta.ver == 2");
+    assert(doc.is_null(doc.get(meta_idx, "nil").unwrap()), "meta.nil is null");
+
+    let sb: StringBuf = doc.stringify();
+    assert(json_validate(sb.as_str()), "roundtrip JSON validates");
+    assert(json_validate("{bad json") == false, "invalid JSON rejected");
+}
+
+fn codecs_media_leak_scope(): void {
+    let img: ImageRgba = make_test_image();
+    let png_b: ByteVec = img.to_png().unwrap();
+    let _dec: ImageRgba = png_decode(png_b.as_bytes()).unwrap();
+    let _jdoc: JsonDoc = json_parse("{\"a\":[1,2,3]}").unwrap();
+}
+
+#[test]
+fn test_image_json_zero_leaks(): void {
+    let before: i64 = sph_current_bytes();
+    codecs_media_leak_scope();
+    let after: i64 = sph_current_bytes();
+    assert(after == before, "image and json RAII freed all heap memory");
+}
+

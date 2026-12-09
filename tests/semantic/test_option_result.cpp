@@ -258,3 +258,59 @@ TEST_CASE("TryOperator: Rejects '?' on Result when enclosing function returns no
     CHECK(checkInvalid(code, "E0277"));
 }
 
+TEST_CASE("Phase2: Enum in struct field declared before enum") {
+    std::string code =
+        "<?php\n"
+        "struct EngineCfg {\n"
+        "    backend: RenderBackend,\n"
+        "    vsync: bool,\n"
+        "}\n"
+        "enum RenderBackend {\n"
+        "    Software = 0,\n"
+        "    OpenGL = 1,\n"
+        "}\n"
+        "fn make_cfg(): EngineCfg {\n"
+        "    return EngineCfg { backend: RenderBackend::OpenGL, vsync: true };\n"
+        "}\n";
+    CHECK(checkValid(code));
+}
+
+TEST_CASE("Phase2: Generic class, generic interface, generic method, and type inference") {
+    std::string code =
+        "<?php\n"
+        "interface Source<T> {\n"
+        "    fn read(): T;\n"
+        "}\n"
+        "class BoxSource<T> implements Source<T> {\n"
+        "    val: T,\n"
+        "    fn read(): T { return this.val; }\n"
+        "    fn echo_other<U>(x: U): U { return x; }\n"
+        "}\n"
+        "fn id<T>(x: T): T { return x; }\n"
+        "fn main(): i32 {\n"
+        "    let b = BoxSource<i32> { val: id(42) };\n"
+        "    let y = b.echo_other(99);\n"
+        "    return b.read() + y;\n"
+        "}\n";
+    CHECK(checkValid(code));
+}
+
+TEST_CASE("Phase2: Typed function pointers and Rust-style closures") {
+    std::string code =
+        "<?php\n"
+        "fn apply_fn(f: fn(i32, i32): i32, a: i32, b: i32): i32 {\n"
+        "    return f(a, b);\n"
+        "}\n"
+        "fn apply_closure(f: Fn(i32): i32, x: i32): i32 {\n"
+        "    return f(x);\n"
+        "}\n"
+        "fn main(): i32 {\n"
+        "    let mul: fn(i32, i32): i32 = |a: i32, b: i32|: i32 { return a * b; };\n"
+        "    let k: i32 = 10;\n"
+        "    let add_k = |x: i32|: i32 { return x + k; };\n"
+        "    return apply_fn(mul, 3, 4) + apply_closure(add_k, 5);\n"
+        "}\n";
+    CHECK(checkValid(code));
+}
+
+

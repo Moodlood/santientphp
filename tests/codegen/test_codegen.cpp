@@ -4,6 +4,7 @@
 #include "compiler/codegen/x86_64/X86_64CodeGen.hpp"
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
 #include "compiler/ir/IRGenerator.hpp"
+#include "compiler/ir/IRPrinter.hpp"
 #include "compiler/ir/IRVerifier.hpp"
 #include "compiler/optimizer/PassManager.hpp"
 #include "compiler/parser/Parser.hpp"
@@ -2697,6 +2698,51 @@ TEST_CASE("P2 Systems FFI: C Callback function pointer and address-of emission")
     std::string x86Asm = x86Out.str();
     CHECK(x86Asm.find("custom_wndproc") != std::string::npos);
     CHECK(x86Asm.find("lea") != std::string::npos);
+}
+
+TEST_CASE("Phase 4 Codegen: --check-bounds emits sph_trap_bounds and sph_trap_null + DWARF CFA") {
+    sph::SourceManager sm;
+    std::string code =
+        "<?php\n"
+        "fn test_safety(idx: i32, p: *i32): i32 {\n"
+        "    let arr: [i32; 4] = [1, 2, 3, 4];\n"
+        "    unsafe {\n"
+        "        return arr[idx] + *p;\n"
+        "    }\n"
+        "}\n"
+        "fn main(): i32 { return 0; }\n";
+
+    uint32_t fileId = sm.addSource("phase4_safety.sph", code);
+    sph::DiagnosticEmitter emitter(sm);
+    sph::Parser parser(fileId, sm, &emitter);
+    auto program = parser.parseProgram();
+    CHECK(!emitter.hasErrors());
+    CHECK(program != nullptr);
+
+    sph::SemanticAnalyzer analyzer(emitter);
+    CHECK(analyzer.analyze(*program));
+
+    sph::IRGenerator irGen;
+    irGen.setBoundsCheck(true);
+    auto irModule = irGen.generate(*program, "phase4_safety_mod", &sm);
+    CHECK(irModule != nullptr);
+
+    std::ostringstream irOut;
+    sph::IRPrinter irPrinter(irOut);
+    irPrinter.print(*irModule);
+    std::string irText = irOut.str();
+    CHECK(irText.find("@sph_trap_bounds") != std::string::npos);
+    CHECK(irText.find("@sph_trap_null") != std::string::npos);
+
+    std::ostringstream x86Out;
+    sph::X86_64CodeGen codegen(x86Out);
+    codegen.setDebugInfo(true);
+    codegen.generate(*irModule);
+    std::string x86Asm = x86Out.str();
+    CHECK(x86Asm.find("sph_trap_bounds") != std::string::npos);
+    CHECK(x86Asm.find("sph_trap_null") != std::string::npos);
+    CHECK(x86Asm.find(".cfi_startproc") != std::string::npos);
+    CHECK(x86Asm.find(".cfi_def_cfa_offset") != std::string::npos);
 }
 
 

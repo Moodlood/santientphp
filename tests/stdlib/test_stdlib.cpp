@@ -407,3 +407,38 @@ TEST_CASE("Stdlib P3: Embedded HTTP Server and WebSocket Upgrade") {
     sph::SemanticAnalyzer analyzer(emitter);
     CHECK(analyzer.analyze(*program));
 }
+
+TEST_CASE("Stdlib: import std/fmt.sph and verify zero-heap formatting & allocator stats") {
+    sph::SourceManager sm;
+    std::string code =
+        "<?php\n"
+        "import \"std/fmt.sph\";\n"
+        "\n"
+        "fn main(): i32 {\n"
+        "    let before_allocs: i64 = mem_alloc_count();\n"
+        "    let fb: FmtBuf = fmt_make();\n"
+        "    fb.push_str(\"score=\");\n"
+        "    fb.push_i32(123);\n"
+        "    let after_allocs: i64 = mem_alloc_count();\n"
+        "    let raw_s: string = str_from_raw(fb.as_ptr(), fb.len());\n"
+        "    let bytes: &[u8] = str_as_bytes(raw_s);\n"
+        "    let from_b: string = str_from_bytes(bytes);\n"
+        "    if (after_allocs != before_allocs) { return 1; }\n"
+        "    if (from_b != \"score=123\") { return 2; }\n"
+        "    return 0;\n"
+        "}\n";
+
+    uint32_t fileId = sm.addSource("test_fmt_sph.sph", code);
+    sph::DiagnosticEmitter emitter(sm);
+    sph::Parser parser(fileId, sm, &emitter);
+    auto program = parser.parseProgram();
+    CHECK(!emitter.hasErrors());
+    CHECK(program != nullptr);
+
+    sph::SemanticAnalyzer analyzer(emitter);
+    CHECK(analyzer.analyze(*program));
+
+    sph::IRGenerator irGen;
+    auto irModule = irGen.generate(*program, "test_fmt_module");
+    CHECK(irModule != nullptr);
+}

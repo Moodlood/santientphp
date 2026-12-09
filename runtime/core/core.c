@@ -7,6 +7,7 @@
 #include <string.h>
 #include <errno.h>
 #include <math.h>
+#include <setjmp.h>
 #if defined(_WIN32)
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -15,9 +16,14 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dbghelp.h>
 #else
 #include <pthread.h>
 #include <sys/time.h>
+#if !defined(__EMSCRIPTEN__)
+#include <execinfo.h>
+#include <signal.h>
+#endif
 #endif
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #if defined(_MSC_VER)
@@ -51,6 +57,13 @@ void sph_println_bool(int32_t val) {
 
 void sph_println_string(const char* val) {
     printf("%s\n", val ? val : "");
+}
+
+void sph_println_str_slice(const char* ptr, int64_t len) {
+    if (ptr && len > 0) {
+        fwrite(ptr, 1, (size_t)len, stdout);
+    }
+    putchar('\n');
 }
 
 // ============================================================================
@@ -892,6 +905,311 @@ int32_t sph_string_char_at(const char* s, int64_t index) {
     return (int32_t)(unsigned char)s[index];
 }
 
+int32_t sph_string_slice_eq(const char* a, int64_t alen, const char* b, int64_t blen) {
+    if (alen != blen) return 0;
+    if (alen <= 0) return 1;
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    return memcmp(a, b, (size_t)alen) == 0 ? 1 : 0;
+}
+
+char* sph_string_slice_concat(const char* a, int64_t alen, const char* b, int64_t blen) {
+    size_t la = (a && alen > 0) ? (size_t)alen : 0;
+    size_t lb = (b && blen > 0) ? (size_t)blen : 0;
+    char* res = (char*)malloc(la + lb + 1);
+    if (!res) return NULL;
+    if (la > 0) memcpy(res, a, la);
+    if (lb > 0) memcpy(res + la, b, lb);
+    res[la + lb] = '\0';
+    return res;
+}
+
+char* sph_string_append_len(char* s, int64_t slen, const char* suffix, int64_t suffix_len) {
+    size_t ls = (s && slen > 0) ? (size_t)slen : 0;
+    size_t lsf = (suffix && suffix_len > 0) ? (size_t)suffix_len : 0;
+    if (lsf == 0) return s ? s : (char*)"";
+    if (!s) return sph_string_slice_concat("", 0, suffix, suffix_len);
+
+    sph_slab_thread_cache* tc = sph_slab_get_or_init_cache();
+    if (tc && tc->str_mru.ptr == s) {
+        size_t len_s = tc->str_mru.len;
+        size_t cap_s = tc->str_mru.cap;
+        if (len_s == ls && len_s <= cap_s && s[len_s] == '\0') {
+            size_t needed = len_s + lsf + 1;
+            if (needed <= cap_s) {
+                memcpy(s + len_s, suffix, lsf);
+                s[len_s + lsf] = '\0';
+                tc->str_mru.len = len_s + lsf;
+                return s;
+            }
+            uintptr_t old_addr = (uintptr_t)s;
+            size_t old_idx = sph_str_cache_hash(s);
+            size_t new_cap = cap_s * 2;
+            if (new_cap < needed) new_cap = needed * 2;
+            char* new_ptr = (char*)realloc(s, new_cap);
+            if (!new_ptr) return s;
+            memcpy(new_ptr + len_s, suffix, lsf);
+            new_ptr[len_s + lsf] = '\0';
+            if ((uintptr_t)new_ptr != old_addr) {
+                sph_str_cache_remove_hash_tc(tc, old_addr, old_idx);
+            }
+            sph_str_cache_put_tc(tc, new_ptr, len_s + lsf, new_cap);
+            return new_ptr;
+        }
+    }
+
+    sph_str_cache_entry* entry_s = sph_str_cache_get_tc(tc, s);
+    if (entry_s && entry_s->len == ls && entry_s->len <= entry_s->cap && s[entry_s->len] == '\0') {
+        size_t needed = ls + lsf + 1;
+        if (needed <= entry_s->cap) {
+            memcpy(s + ls, suffix, lsf);
+            s[ls + lsf] = '\0';
+            entry_s->len = ls + lsf;
+            return s;
+        }
+        uintptr_t old_addr = (uintptr_t)s;
+        size_t old_idx = sph_str_cache_hash(s);
+        size_t new_cap = entry_s->cap * 2;
+        if (new_cap < needed) new_cap = needed < 64 ? 64 : needed * 2;
+        char* new_ptr = (char*)realloc(s, new_cap);
+        if (!new_ptr) return s;
+        memcpy(new_ptr + ls, suffix, lsf);
+        new_ptr[ls + lsf] = '\0';
+        if ((uintptr_t)new_ptr != old_addr) {
+            sph_str_cache_remove_hash_tc(tc, old_addr, old_idx);
+        }
+        sph_str_cache_put_tc(tc, new_ptr, ls + lsf, new_cap);
+        return new_ptr;
+    }
+
+    size_t needed = ls + lsf + 1;
+    size_t cap = needed < 64 ? 64 : needed * 2;
+    char* new_ptr = (char*)malloc(cap);
+    if (!new_ptr) return s;
+    if (ls > 0) memcpy(new_ptr, s, ls);
+    memcpy(new_ptr + ls, suffix, lsf);
+    new_ptr[ls + lsf] = '\0';
+    sph_str_cache_put_tc(tc, new_ptr, ls + lsf, cap);
+    return new_ptr;
+}
+
+static void sph_string_buf_reserve(sph_string_buf* buf, int64_t needed) {
+    if (!buf || needed <= buf->cap) return;
+    int64_t new_cap = buf->cap > 0 ? buf->cap * 2 : 32;
+    while (new_cap < needed) {
+        new_cap *= 2;
+    }
+    char* new_ptr = (char*)sph_alloc(new_cap);
+    if (!new_ptr) return;
+    if (buf->ptr && buf->len > 0) {
+        memcpy(new_ptr, buf->ptr, (size_t)buf->len);
+    }
+    new_ptr[buf->len] = '\0';
+    if (buf->ptr) {
+        sph_free(buf->ptr);
+    }
+    buf->ptr = new_ptr;
+    buf->cap = new_cap;
+}
+
+void sph_string_buf_init(sph_string_buf* buf) {
+    if (!buf) return;
+    buf->ptr = NULL;
+    buf->len = 0;
+    buf->cap = 0;
+}
+
+void sph_string_buf_init_with_cap(sph_string_buf* buf, int64_t cap) {
+    if (!buf) return;
+    buf->ptr = NULL;
+    buf->len = 0;
+    buf->cap = 0;
+    if (cap > 0) {
+        sph_string_buf_reserve(buf, cap + 1);
+    }
+}
+
+void sph_string_buf_from_str(sph_string_buf* buf, const char* s, int64_t len) {
+    if (!buf) return;
+    buf->ptr = NULL;
+    buf->len = 0;
+    buf->cap = 0;
+    if (s && len > 0) {
+        sph_string_buf_reserve(buf, len + 1);
+        if (buf->ptr) {
+            memcpy(buf->ptr, s, (size_t)len);
+            buf->ptr[len] = '\0';
+            buf->len = len;
+        }
+    }
+}
+
+void sph_string_buf_push_str(sph_string_buf* buf, const char* s, int64_t len) {
+    if (!buf || !s || len <= 0) return;
+    int64_t needed = buf->len + len + 1;
+    if (needed > buf->cap) {
+        int64_t new_cap = buf->cap > 0 ? buf->cap * 2 : 32;
+        while (new_cap < needed) new_cap *= 2;
+        char* new_ptr = (char*)sph_alloc(new_cap);
+        if (!new_ptr) return;
+        if (buf->ptr && buf->len > 0) {
+            memcpy(new_ptr, buf->ptr, (size_t)buf->len);
+        }
+        memcpy(new_ptr + buf->len, s, (size_t)len);
+        new_ptr[buf->len + len] = '\0';
+        if (buf->ptr) {
+            sph_free(buf->ptr);
+        }
+        buf->ptr = new_ptr;
+        buf->cap = new_cap;
+        buf->len += len;
+        return;
+    }
+    memmove(buf->ptr + buf->len, s, (size_t)len);
+    buf->len += len;
+    buf->ptr[buf->len] = '\0';
+}
+
+void sph_string_buf_push_byte(sph_string_buf* buf, uint8_t b) {
+    if (!buf) return;
+    sph_string_buf_reserve(buf, buf->len + 2);
+    if (!buf->ptr) return;
+    buf->ptr[buf->len++] = (char)b;
+    buf->ptr[buf->len] = '\0';
+}
+
+void sph_string_buf_push_char(sph_string_buf* buf, int32_t c) {
+    if (!buf) return;
+    if (c < 0x80) {
+        sph_string_buf_push_byte(buf, (uint8_t)c);
+    } else if (c < 0x800) {
+        uint8_t tmp[2] = {
+            (uint8_t)(0xC0 | ((c >> 6) & 0x1F)),
+            (uint8_t)(0x80 | (c & 0x3F))
+        };
+        sph_string_buf_push_str(buf, (const char*)tmp, 2);
+    } else if (c < 0x10000) {
+        uint8_t tmp[3] = {
+            (uint8_t)(0xE0 | ((c >> 12) & 0x0F)),
+            (uint8_t)(0x80 | ((c >> 6) & 0x3F)),
+            (uint8_t)(0x80 | (c & 0x3F))
+        };
+        sph_string_buf_push_str(buf, (const char*)tmp, 3);
+    } else {
+        uint8_t tmp[4] = {
+            (uint8_t)(0xF0 | ((c >> 18) & 0x07)),
+            (uint8_t)(0x80 | ((c >> 12) & 0x3F)),
+            (uint8_t)(0x80 | ((c >> 6) & 0x3F)),
+            (uint8_t)(0x80 | (c & 0x3F))
+        };
+        sph_string_buf_push_str(buf, (const char*)tmp, 4);
+    }
+}
+
+void sph_string_buf_push_i32(sph_string_buf* buf, int32_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%d", (int)v);
+    if (n > 0) sph_string_buf_push_str(buf, tmp, (int64_t)n);
+}
+
+void sph_string_buf_push_i64(sph_string_buf* buf, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    if (n > 0) sph_string_buf_push_str(buf, tmp, (int64_t)n);
+}
+
+void sph_string_buf_push_f64(sph_string_buf* buf, double v) {
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%.6g", v);
+    if (n > 0) sph_string_buf_push_str(buf, tmp, (int64_t)n);
+}
+
+void sph_string_buf_push_bool(sph_string_buf* buf, int32_t v) {
+    if (v) {
+        sph_string_buf_push_str(buf, "true", 4);
+    } else {
+        sph_string_buf_push_str(buf, "false", 5);
+    }
+}
+
+void sph_string_buf_clear(sph_string_buf* buf) {
+    if (!buf) return;
+    buf->len = 0;
+    if (buf->ptr) buf->ptr[0] = '\0';
+}
+
+void sph_string_buf_clone(sph_string_buf* out, const sph_string_buf* src) {
+    if (!out) return;
+    if (!src) {
+        sph_string_buf_init(out);
+        return;
+    }
+    sph_string_buf_from_str(out, src->ptr, src->len);
+}
+
+void sph_string_buf_drop(sph_string_buf* buf) {
+    if (!buf) return;
+    if (buf->ptr) {
+        sph_free(buf->ptr);
+        buf->ptr = NULL;
+    }
+    buf->len = 0;
+    buf->cap = 0;
+}
+
+const char* sph_string_buf_cstr(const sph_string_buf* buf) {
+    if (!buf || !buf->ptr) return "";
+    return buf->ptr;
+}
+
+int64_t sph_fmt_append_bytes(uint8_t* buf, int64_t cap, int64_t len, const char* src, int64_t src_len) {
+    if (!buf || cap <= 0) return 0;
+    if (len < 0) len = 0;
+    if (len >= cap) len = cap - 1;
+    if (src && src_len > 0) {
+        int64_t avail = (cap - 1) - len;
+        int64_t copy_n = src_len < avail ? src_len : avail;
+        if (copy_n > 0) {
+            memcpy(buf + len, src, (size_t)copy_n);
+            len += copy_n;
+        }
+    }
+    buf[len] = '\0';
+    return len;
+}
+
+int64_t sph_fmt_append_cstr(uint8_t* buf, int64_t cap, int64_t len, const char* cstr) {
+    if (!cstr) return sph_fmt_append_bytes(buf, cap, len, NULL, 0);
+    return sph_fmt_append_bytes(buf, cap, len, cstr, (int64_t)strlen(cstr));
+}
+
+int64_t sph_fmt_append_byte(uint8_t* buf, int64_t cap, int64_t len, uint8_t b) {
+    return sph_fmt_append_bytes(buf, cap, len, (const char*)&b, 1);
+}
+
+int64_t sph_fmt_append_i32(uint8_t* buf, int64_t cap, int64_t len, int32_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%d", (int)v);
+    return sph_fmt_append_bytes(buf, cap, len, tmp, n > 0 ? (int64_t)n : 0);
+}
+
+int64_t sph_fmt_append_i64(uint8_t* buf, int64_t cap, int64_t len, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    return sph_fmt_append_bytes(buf, cap, len, tmp, n > 0 ? (int64_t)n : 0);
+}
+
+int64_t sph_fmt_append_f64(uint8_t* buf, int64_t cap, int64_t len, double v) {
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%.6g", v);
+    return sph_fmt_append_bytes(buf, cap, len, tmp, n > 0 ? (int64_t)n : 0);
+}
+
+int64_t sph_fmt_append_bool(uint8_t* buf, int64_t cap, int64_t len, int32_t v) {
+    return v ? sph_fmt_append_bytes(buf, cap, len, "true", 4)
+             : sph_fmt_append_bytes(buf, cap, len, "false", 5);
+}
+
 // Dynamic Vector Collection (Vec<T>)
 void* sph_vec_create(int64_t elem_size, int64_t initial_cap) {
     if (elem_size <= 0) elem_size = 8;
@@ -1174,15 +1492,154 @@ char* sph_crypto_sha256(const char* input) {
     return out;
 }
 
-// Panic & Error Handling Primitives (Result<T, E>)
-void sph_panic(const char* msg) {
-    if (msg) {
-        fprintf(stderr, "panic: %s\n", msg);
-    } else {
-        fprintf(stderr, "panic: unknown error\n");
+// ============================================================================
+// Panic, Native Stack Traces, Bounds/Null Traps, & Recoverable Test Harness
+// ============================================================================
+
+static jmp_buf g_test_recover_jmp;
+static volatile int g_test_recover_active = 0;
+static volatile int g_test_expect_panic = 0;
+static char g_test_last_panic_msg[512] = {0};
+
+void sph_print_backtrace(void) {
+#if defined(_WIN32)
+    HANDLE proc = GetCurrentProcess();
+    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
+    SymInitialize(proc, NULL, TRUE);
+
+    void* frames[32];
+    WORD count = CaptureStackBackTrace(1, 32, frames, NULL);
+    fprintf(stderr, "Stack backtrace (%u frames):\n", (unsigned)count);
+
+    char symBuf[sizeof(SYMBOL_INFO) + 256];
+    PSYMBOL_INFO sym = (PSYMBOL_INFO)symBuf;
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 255;
+
+    IMAGEHLP_LINE64 lineInfo;
+    DWORD displacement = 0;
+    lineInfo.SizeOfStruct = sizeof(IMAGEHLP_LINE64);
+
+    for (WORD i = 0; i < count; ++i) {
+        DWORD64 addr = (DWORD64)(uintptr_t)frames[i];
+        DWORD64 symDisp = 0;
+        if (SymFromAddr(proc, addr, &symDisp, sym)) {
+            if (SymGetLineFromAddr64(proc, addr, &displacement, &lineInfo)) {
+                fprintf(stderr, "  #%2u: 0x%llx in %s (%s:%lu)\n",
+                        (unsigned)i, (unsigned long long)addr, sym->Name,
+                        lineInfo.FileName ? lineInfo.FileName : "?", (unsigned long)lineInfo.LineNumber);
+            } else {
+                fprintf(stderr, "  #%2u: 0x%llx in %s + 0x%llx\n",
+                        (unsigned)i, (unsigned long long)addr, sym->Name, (unsigned long long)symDisp);
+            }
+        } else {
+            fprintf(stderr, "  #%2u: 0x%llx\n", (unsigned)i, (unsigned long long)addr);
+        }
     }
+#elif !defined(__EMSCRIPTEN__)
+    void* frames[32];
+    int count = backtrace(frames, 32);
+    char** syms = backtrace_symbols(frames, count);
+    fprintf(stderr, "Stack backtrace (%d frames):\n", count);
+    for (int i = 1; i < count; ++i) {
+        fprintf(stderr, "  #%2d: %s\n", i - 1, syms && syms[i] ? syms[i] : "?");
+    }
+    if (syms) free(syms);
+#endif
+    fflush(stderr);
+}
+
+#if defined(_WIN32)
+static LONG WINAPI sph_unhandled_exception_filter(EXCEPTION_POINTERS* ex) {
+    DWORD code = (ex && ex->ExceptionRecord) ? ex->ExceptionRecord->ExceptionCode : 0;
+    fprintf(stderr, "\nfatal crash: unhandled SEH exception 0x%08lX\n", (unsigned long)code);
+    sph_print_backtrace();
+    fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#elif !defined(__EMSCRIPTEN__)
+static void sph_posix_crash_handler(int sig) {
+    fprintf(stderr, "\nfatal crash: signal %d\n", sig);
+    sph_print_backtrace();
+    fflush(stderr);
+    _exit(128 + sig);
+}
+#endif
+
+void sph_install_crash_handler(void) {
+#if defined(_WIN32)
+    SetUnhandledExceptionFilter(sph_unhandled_exception_filter);
+#elif !defined(__EMSCRIPTEN__)
+    signal(SIGSEGV, sph_posix_crash_handler);
+    signal(SIGABRT, sph_posix_crash_handler);
+#endif
+}
+
+void sph_panic(const char* msg) {
+    const char* text = msg ? msg : "unknown error";
+    if (g_test_recover_active) {
+        snprintf(g_test_last_panic_msg, sizeof(g_test_last_panic_msg), "%s", text);
+        if (!g_test_expect_panic) {
+            fprintf(stderr, "panic: %s\n", text);
+            fflush(stderr);
+        }
+        longjmp(g_test_recover_jmp, 1);
+    }
+    fprintf(stderr, "panic: %s\n", text);
+    sph_print_backtrace();
     fflush(stderr);
     abort();
+}
+
+void sph_trap_bounds(const char* file, int32_t line, int64_t index, int64_t len) {
+    char msg[512];
+    snprintf(msg, sizeof(msg), "index out of bounds: index %lld out of range for length %lld at %s:%d",
+             (long long)index, (long long)len, file ? file : "<unknown>", (int)line);
+    sph_panic(msg);
+}
+
+void sph_trap_null(const char* file, int32_t line) {
+    char msg[512];
+    snprintf(msg, sizeof(msg), "null pointer dereference at %s:%d",
+             file ? file : "<unknown>", (int)line);
+    sph_panic(msg);
+}
+
+const char* sph_test_last_panic(void) {
+    return g_test_last_panic_msg;
+}
+
+int32_t sph_test_exec(const char* name, void (*fn)(void), int32_t should_panic) {
+    g_test_last_panic_msg[0] = '\0';
+    g_test_expect_panic = should_panic ? 1 : 0;
+    g_test_recover_active = 1;
+    int64_t t0 = sph_time_millis();
+    int jumped = setjmp(g_test_recover_jmp);
+    if (jumped == 0) {
+        if (fn) fn();
+    }
+    int64_t elapsed = sph_time_millis() - t0;
+    g_test_recover_active = 0;
+    g_test_expect_panic = 0;
+
+    int passed = should_panic ? (jumped != 0) : (jumped == 0);
+    if (passed) {
+        printf("[PASS] %s (%lld ms)\n", name ? name : "<test>", (long long)elapsed);
+    } else if (should_panic && jumped == 0) {
+        printf("[FAIL] %s (%lld ms) - expected panic, but completed normally\n",
+               name ? name : "<test>", (long long)elapsed);
+    } else {
+        printf("[FAIL] %s (%lld ms) - panicked: %s\n",
+               name ? name : "<test>", (long long)elapsed, g_test_last_panic_msg);
+    }
+    fflush(stdout);
+    return passed ? 1 : 0;
+}
+
+void sph_test_summary(int32_t total, int32_t passed, int32_t failed, int32_t ignored) {
+    printf("test result: %s. %d passed; %d failed; %d ignored (total %d)\n",
+           failed == 0 ? "ok" : "FAILED", passed, failed, ignored, total);
+    fflush(stdout);
 }
 
 void* sph_result_create_ok(int64_t size, const void* val_ptr) {

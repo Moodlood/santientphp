@@ -351,7 +351,7 @@ add_executable(sph_tests
 
 target_link_libraries(sph_tests PRIVATE sphc_core sph_runtime sph_runtime_gui)
 if(WIN32)
-    target_link_libraries(sph_tests PRIVATE comctl32 gdi32 user32 opengl32 ole32 winmm ws2_32 winhttp)
+    target_link_libraries(sph_tests PRIVATE comctl32 gdi32 user32 opengl32 ole32 winmm ws2_32 winhttp dbghelp)
 endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(sph_tests PRIVATE Threads::Threads ${CMAKE_DL_LIBS})

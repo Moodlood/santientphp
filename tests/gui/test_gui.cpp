@@ -11,7 +11,9 @@
 #include "compiler/source/SourceManager.hpp"
 #include "runtime/gui/gui.h"
 
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 
 // ============================================================================
@@ -449,6 +451,80 @@ TEST_CASE("GUI: Cross-platform button_is_pushed FFI signature and widget primiti
         sph_gui_window_destroy(win);
         sph_gui_pump_events();
     }
+}
+
+TEST_CASE("Phase 4 GUI: Generic PCM Audio & Linker Console Subsystem with GUI libs") {
+    sph_audio_set_volume(0.8f);
+    sph_audio_toggle_mute();
+    sph_audio_toggle_mute();
+    int16_t dummy[8] = {0, 100, -100, 200, -200, 50, -50, 0};
+    int32_t pushed = sph_audio_push_samples(dummy, 4);
+    CHECK(pushed >= 0);
+    sph_audio_close();
+
+    // Link a minimal GUI-importing program with isGui=false (--subsystem=console) vs isGui=true
+    sph::SourceManager sm;
+    std::string code =
+        "<?php\n"
+        "import \"std/platform/audio.sph\";\n"
+        "fn main(): i32 {\n"
+        "    audio_set_volume(0.5 as f32);\n"
+        "    return 0;\n"
+        "}\n";
+    uint32_t fileId = sm.addSource("test_console_gui.sph", code);
+    sph::DiagnosticEmitter emitter(sm);
+    sph::Parser parser(fileId, sm, &emitter);
+    auto program = parser.parseProgram();
+    CHECK(program != nullptr);
+    sph::SemanticAnalyzer analyzer(emitter);
+    CHECK(analyzer.analyze(*program));
+    sph::IRGenerator irGen;
+    auto irModule = irGen.generate(*program, "test_console_gui_mod");
+    CHECK(irModule != nullptr);
+
+    std::filesystem::path asmPath = "test_console_gui_tmp.s";
+    std::filesystem::path conExe = "test_console_gui_con.exe";
+    std::filesystem::path winExe = "test_console_gui_win.exe";
+    std::filesystem::path coreLib = "build/lib/libsph_core.a";
+    if (!std::filesystem::exists(coreLib) && std::filesystem::exists("lib/libsph_core.a")) {
+        coreLib = "lib/libsph_core.a";
+    }
+    std::filesystem::path guiLib = "build/lib/libsph_gui.a";
+    if (!std::filesystem::exists(guiLib) && std::filesystem::exists("lib/libsph_gui.a")) {
+        guiLib = "lib/libsph_gui.a";
+    }
+    {
+        std::ofstream f(asmPath);
+        sph::X86_64CodeGen cg(f);
+        cg.generate(*irModule);
+    }
+
+    sph::Linker linker;
+    std::string err;
+    CHECK(linker.linkExecutable(asmPath, conExe, coreLib, err, "", false, sph::Target::getHostTarget(), false, guiLib));
+    CHECK(linker.linkExecutable(asmPath, winExe, coreLib, err, "", false, sph::Target::getHostTarget(), true, guiLib));
+
+#if defined(_WIN32)
+    auto readPeSubsystem = [](const std::filesystem::path& exePath) -> uint16_t {
+        std::ifstream f(exePath, std::ios::binary);
+        if (!f) return 0;
+        std::vector<uint8_t> buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (buf.size() < 0x40 + 24 + 70) return 0;
+        uint32_t peOff = 0;
+        std::memcpy(&peOff, &buf[0x3C], 4);
+        if (peOff + 24 + 70 > buf.size()) return 0;
+        uint16_t subsys = 0;
+        std::memcpy(&subsys, &buf[peOff + 24 + 68], 2);
+        return subsys;
+    };
+    CHECK_EQ(readPeSubsystem(conExe), 3u); // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    CHECK_EQ(readPeSubsystem(winExe), 2u); // IMAGE_SUBSYSTEM_WINDOWS_GUI
+#endif
+
+    std::error_code ec;
+    std::filesystem::remove(asmPath, ec);
+    std::filesystem::remove(conExe, ec);
+    std::filesystem::remove(winExe, ec);
 }
 
 

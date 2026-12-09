@@ -62,7 +62,7 @@ bool Mem2RegPass::runOnFunction(IRFunction& function) {
     auto isPromotableType = [](const std::shared_ptr<Type>& allocType) {
         return allocType && (allocType->isInteger() || allocType->isFloatingPoint() ||
                              allocType->isBoolean() || allocType->isPointer() ||
-                             allocType->isBox() || allocType->isString());
+                             allocType->isBox());
     };
 
     // Hoist non-escaped promotable AllocaInsts emitted inside non-entry blocks (e.g. loop bodies)

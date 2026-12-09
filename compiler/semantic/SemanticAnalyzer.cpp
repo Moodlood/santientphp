@@ -249,6 +249,66 @@ std::shared_ptr<Type> SemanticAnalyzer::resolveType(const std::string& name) {
         return nullptr;
     }
 
+    // Check if function pointer or closure type: e.g. fn(i32, i32): i32 or Fn(i32): i32
+    if ((name.rfind("fn(", 0) == 0 || name.rfind("Fn(", 0) == 0)) {
+        bool isClosureTy = (name[0] == 'F');
+        int depth = 0;
+        size_t closeParen = std::string::npos;
+        for (size_t i = 2; i < name.size(); ++i) {
+            if (name[i] == '(' || name[i] == '<' || name[i] == '[') depth++;
+            else if (name[i] == ')' || name[i] == '>' || name[i] == ']') {
+                depth--;
+                if (depth == 0 && name[i] == ')') {
+                    closeParen = i;
+                    break;
+                }
+            }
+        }
+        if (closeParen != std::string::npos) {
+            std::string paramsStr = name.substr(3, closeParen - 3);
+            std::vector<std::shared_ptr<Type>> paramTypes;
+            if (!paramsStr.empty()) {
+                int pDepth = 0;
+                size_t last = 0;
+                for (size_t i = 0; i < paramsStr.size(); ++i) {
+                    if (paramsStr[i] == '<' || paramsStr[i] == '[' || paramsStr[i] == '(') pDepth++;
+                    else if (paramsStr[i] == '>' || paramsStr[i] == ']' || paramsStr[i] == ')') pDepth--;
+                    else if (paramsStr[i] == ',' && pDepth == 0) {
+                        std::string p = paramsStr.substr(last, i - last);
+                        while (!p.empty() && (p.front() == ' ' || p.front() == '\t')) p.erase(0, 1);
+                        while (!p.empty() && (p.back() == ' ' || p.back() == '\t')) p.pop_back();
+                        auto pt = resolveType(p);
+                        if (!pt) return nullptr;
+                        paramTypes.push_back(pt);
+                        last = i + 1;
+                    }
+                }
+                std::string lastP = paramsStr.substr(last);
+                while (!lastP.empty() && (lastP.front() == ' ' || lastP.front() == '\t')) lastP.erase(0, 1);
+                while (!lastP.empty() && (lastP.back() == ' ' || lastP.back() == '\t')) lastP.pop_back();
+                if (!lastP.empty()) {
+                    auto pt = resolveType(lastP);
+                    if (!pt) return nullptr;
+                    paramTypes.push_back(pt);
+                }
+            }
+            std::shared_ptr<Type> retType = Type::getVoid();
+            if (closeParen + 1 < name.size()) {
+                std::string rest = name.substr(closeParen + 1);
+                while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.erase(0, 1);
+                if (!rest.empty() && rest[0] == ':') {
+                    rest = rest.substr(1);
+                    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.erase(0, 1);
+                    while (!rest.empty() && (rest.back() == ' ' || rest.back() == '\t')) rest.pop_back();
+                    retType = resolveType(rest);
+                    if (!retType) return nullptr;
+                }
+            }
+            auto fnT = FunctionType::get(retType, std::move(paramTypes));
+            return isClosureTy ? std::shared_ptr<Type>(ClosureType::get(fnT)) : std::shared_ptr<Type>(fnT);
+        }
+    }
+
     // Check if generic type: e.g. Pair<i32, i32>
     auto anglePos = name.find('<');
     if (anglePos != std::string::npos && name.back() == '>') {
@@ -261,8 +321,8 @@ std::shared_ptr<Type> SemanticAnalyzer::resolveType(const std::string& name) {
         int depth = 0;
         size_t lastStart = 0;
         for (size_t i = 0; i < argsStr.size(); ++i) {
-            if (argsStr[i] == '<' || argsStr[i] == '[') depth++;
-            else if (argsStr[i] == '>' || argsStr[i] == ']') depth--;
+            if (argsStr[i] == '<' || argsStr[i] == '[' || argsStr[i] == '(') depth++;
+            else if (argsStr[i] == '>' || argsStr[i] == ']' || argsStr[i] == ')') depth--;
             else if (argsStr[i] == ',' && depth == 0) {
                 std::string arg = argsStr.substr(lastStart, i - lastStart);
                 while (!arg.empty() && (arg.front() == ' ' || arg.front() == '\t')) arg.erase(0, 1);
@@ -278,6 +338,12 @@ std::shared_ptr<Type> SemanticAnalyzer::resolveType(const std::string& name) {
 
         if (m_genericStructs.count(baseName)) {
             return instantiateGenericStruct(baseName, typeArgs, SourceSpan());
+        }
+        if (m_genericInterfaces.count(baseName)) {
+            return instantiateGenericInterface(baseName, typeArgs, SourceSpan());
+        }
+        if (m_genericClasses.count(baseName)) {
+            return instantiateGenericClass(baseName, typeArgs, SourceSpan());
         }
     }
 
@@ -310,6 +376,10 @@ bool SemanticAnalyzer::isAssignable(const Type& from, const Type& to) const {
         const auto& classType = static_cast<const ClassType&>(from);
         const auto& ifaceType = static_cast<const InterfaceType&>(to);
         return classType.implementsInterface(ifaceType.getName());
+    }
+    if (to.isClosure() && from.isFunction()) {
+        const auto& cTo = static_cast<const ClosureType&>(to);
+        return cTo.getFunctionType() && cTo.getFunctionType()->isEqual(from);
     }
     return false;
 }
@@ -451,13 +521,337 @@ void SemanticAnalyzer::instantiateGenericFunction(
     m_currentMethodMutatesThis = savedMut;
 }
 
+std::shared_ptr<Type> SemanticAnalyzer::instantiateGenericInterface(
+    const std::string& baseName, const std::vector<std::string>& typeArgs, SourceSpan span) {
+    auto it = m_genericInterfaces.find(baseName);
+    if (it == m_genericInterfaces.end()) {
+        error(span, "unknown generic interface '" + baseName + "'");
+        return nullptr;
+    }
+    const InterfaceDecl* templateDecl = it->second;
+    if (typeArgs.size() != templateDecl->getTypeParams().size()) {
+        error(span, "generic interface '" + baseName + "' expects " +
+              std::to_string(templateDecl->getTypeParams().size()) + " type argument(s), found " +
+              std::to_string(typeArgs.size()));
+        return nullptr;
+    }
+
+    std::string mangledName = getMangledStructName(baseName, typeArgs);
+    if (const Symbol* sym = m_globalScope.lookup(mangledName)) {
+        if (sym->type && sym->type->isInterface()) {
+            return sym->type;
+        }
+    }
+
+    std::unordered_map<std::string, std::string> substs;
+    for (size_t i = 0; i < typeArgs.size(); ++i) {
+        substs[templateDecl->getTypeParams()[i]] = typeArgs[i];
+    }
+    ASTCloner cloner(substs);
+
+    std::vector<InterfaceMethodInfo> methods;
+    std::vector<MethodSignature> specSigs;
+    for (const auto& sig : templateDecl->getMethods()) {
+        std::string substRet = cloner.substituteType(sig.returnType);
+        auto retType = resolveType(substRet);
+        if (!retType) retType = Type::getError();
+
+        std::vector<std::shared_ptr<Type>> paramTypes;
+        std::vector<Parameter> specParams;
+        for (const auto& p : sig.params) {
+            std::string substP = cloner.substituteType(p.type);
+            auto pType = resolveType(substP);
+            if (!pType) pType = Type::getError();
+            paramTypes.push_back(pType);
+            specParams.push_back(Parameter{p.name, std::move(substP), p.span, p.isByRef});
+        }
+        methods.push_back(InterfaceMethodInfo{sig.name, retType, std::move(paramTypes)});
+        specSigs.push_back(MethodSignature{sig.name, std::move(specParams), std::move(substRet), sig.span});
+    }
+
+    auto ifaceType = InterfaceType::get(mangledName, std::move(methods));
+    m_globalScope.define(Symbol::makeInterface(mangledName, ifaceType, templateDecl->getSpan()));
+
+    if (m_program && !m_specializedInterfaces.count(mangledName)) {
+        m_specializedInterfaces.insert(mangledName);
+        m_program->getInterfaces().push_back(
+            std::make_unique<InterfaceDecl>(mangledName, std::move(specSigs), templateDecl->getSpan()));
+    }
+    return ifaceType;
+}
+
+std::shared_ptr<Type> SemanticAnalyzer::instantiateGenericClass(
+    const std::string& baseName, const std::vector<std::string>& typeArgs, SourceSpan span) {
+    auto it = m_genericClasses.find(baseName);
+    if (it == m_genericClasses.end()) {
+        error(span, "unknown generic class '" + baseName + "'");
+        return nullptr;
+    }
+    const ClassDecl* templateDecl = it->second;
+    if (typeArgs.size() != templateDecl->getTypeParams().size()) {
+        error(span, "generic class '" + baseName + "' expects " +
+              std::to_string(templateDecl->getTypeParams().size()) + " type argument(s), found " +
+              std::to_string(typeArgs.size()));
+        return nullptr;
+    }
+
+    std::string mangledName = getMangledStructName(baseName, typeArgs);
+    if (const Symbol* sym = m_globalScope.lookup(mangledName)) {
+        if (sym->type && sym->type->isClass()) {
+            return sym->type;
+        }
+    }
+
+    std::unordered_map<std::string, std::string> substs;
+    for (size_t i = 0; i < typeArgs.size(); ++i) {
+        substs[templateDecl->getTypeParams()[i]] = typeArgs[i];
+    }
+    ASTCloner cloner(substs);
+
+    // Pre-register placeholder for recursive class types
+    auto placeholder = ClassType::get(mangledName, {});
+    m_globalScope.define(Symbol::makeClass(mangledName, placeholder, templateDecl->getSpan()));
+
+    std::vector<StructMember> members;
+    std::vector<ClassField> specFields;
+    for (const auto& f : templateDecl->getFields()) {
+        std::string substF = cloner.substituteType(f.type);
+        auto fType = resolveType(substF);
+        if (!fType) fType = Type::getError();
+        members.push_back(StructMember{f.name, fType, 0});
+        specFields.push_back(ClassField{f.name, std::move(substF), f.span});
+    }
+
+    auto classType = ClassType::get(mangledName, std::move(members));
+    std::vector<std::string> specImplements;
+    for (const auto& ifaceName : templateDecl->getImplements()) {
+        std::string substIface = cloner.substituteType(ifaceName);
+        auto ifaceType = resolveType(substIface);
+        if (ifaceType && ifaceType->isInterface()) {
+            std::string resolvedIfaceName = std::static_pointer_cast<InterfaceType>(ifaceType)->getName();
+            classType->addImplements(resolvedIfaceName);
+            specImplements.push_back(resolvedIfaceName);
+        }
+    }
+
+    std::vector<std::unique_ptr<FunctionDecl>> specMethods;
+    for (const auto& m : templateDecl->getMethods()) {
+        std::string mName = (m->getName() == baseName) ? mangledName : m->getName();
+        std::string substRet = cloner.substituteType(m->getReturnType());
+        auto retType = resolveType(substRet);
+        if (!retType) retType = Type::getError();
+
+        std::vector<Parameter> specParams;
+        std::vector<std::shared_ptr<Type>> paramTypes;
+        for (const auto& p : m->getParams()) {
+            std::string substP = cloner.substituteType(p.type);
+            auto pType = resolveType(substP);
+            if (!pType) pType = Type::getError();
+            paramTypes.push_back(pType);
+            specParams.push_back(Parameter{p.name, std::move(substP), p.span, p.isByRef});
+        }
+        if (!m->isGeneric()) {
+            classType->addMethod(mName, retType, std::move(paramTypes), false);
+        }
+        auto clonedBody = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(cloner.cloneStmt(m->getBody()).release()));
+        specMethods.push_back(std::make_unique<FunctionDecl>(
+            std::move(mName), m->getTypeParams(), std::move(specParams), std::move(substRet),
+            std::move(clonedBody), m->getSpan()));
+    }
+
+    if (auto* sym = m_globalScope.lookup(mangledName)) {
+        sym->type = classType;
+    }
+
+    if (m_program && !m_specializedClasses.count(mangledName)) {
+        m_specializedClasses.insert(mangledName);
+        auto specClass = std::make_unique<ClassDecl>(
+            mangledName, std::vector<std::string>{}, std::move(specImplements),
+            std::move(specFields), std::move(specMethods), templateDecl->getSpan());
+        ClassDecl* rawPtr = specClass.get();
+        m_classDecls[mangledName] = rawPtr;
+        m_program->getClasses().push_back(std::move(specClass));
+
+        if (m_deferSpecializationBodies) {
+            m_deferredSpecializedClasses.push_back(rawPtr);
+        } else {
+            auto* savedScope = m_currentScope;
+            const FunctionDecl* savedFn = m_currentFunction;
+            auto savedRetType = m_currentFunctionReturnType;
+            auto savedClass = m_currentClass;
+            bool savedMut = m_currentMethodMutatesThis;
+
+            rawPtr->accept(*this);
+
+            m_currentScope = savedScope;
+            m_currentFunction = savedFn;
+            m_currentFunctionReturnType = savedRetType;
+            m_currentClass = savedClass;
+            m_currentMethodMutatesThis = savedMut;
+        }
+    }
+    return classType;
+}
+
+std::string SemanticAnalyzer::instantiateGenericMethod(
+    const std::string& className, std::shared_ptr<ClassType> classType,
+    const FunctionDecl* methodDecl, const std::vector<std::string>& typeArgs, SourceSpan span) {
+    if (!methodDecl || !classType) return "";
+    if (typeArgs.size() != methodDecl->getTypeParams().size()) {
+        error(span, "generic method '" + methodDecl->getName() + "' expects " +
+              std::to_string(methodDecl->getTypeParams().size()) + " type argument(s), found " +
+              std::to_string(typeArgs.size()));
+        return methodDecl->getName();
+    }
+    std::string mangledMethod = getMangledFunctionName(methodDecl->getName(), typeArgs);
+    if (classType->findMethod(mangledMethod)) {
+        return mangledMethod;
+    }
+
+    std::unordered_map<std::string, std::string> substs;
+    for (size_t i = 0; i < typeArgs.size(); ++i) {
+        substs[methodDecl->getTypeParams()[i]] = typeArgs[i];
+    }
+    ASTCloner cloner(substs);
+
+    std::vector<Parameter> specParams;
+    std::vector<std::shared_ptr<Type>> paramTypes;
+    for (const auto& p : methodDecl->getParams()) {
+        std::string substP = cloner.substituteType(p.type);
+        auto pType = resolveType(substP);
+        if (!pType) pType = Type::getError();
+        paramTypes.push_back(pType);
+        specParams.push_back(Parameter{p.name, std::move(substP), p.span, p.isByRef});
+    }
+    std::string substRet = cloner.substituteType(methodDecl->getReturnType());
+    auto retType = resolveType(substRet);
+    if (!retType) retType = Type::getError();
+
+    classType->addMethod(mangledMethod, retType, paramTypes, false);
+    auto clonedBody = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(cloner.cloneStmt(methodDecl->getBody()).release()));
+    auto specMethod = std::make_unique<FunctionDecl>(
+        mangledMethod, std::vector<std::string>{}, std::move(specParams),
+        std::move(substRet), std::move(clonedBody), methodDecl->getSpan());
+
+    FunctionDecl* mPtr = specMethod.get();
+    auto clsIt = m_classDecls.find(className);
+    if (clsIt != m_classDecls.end()) {
+        const_cast<ClassDecl*>(clsIt->second)->getMethods().push_back(std::move(specMethod));
+    }
+
+    auto* savedScope = m_currentScope;
+    const FunctionDecl* savedFn = m_currentFunction;
+    auto savedRetType = m_currentFunctionReturnType;
+    auto savedClass = m_currentClass;
+    bool savedMut = m_currentMethodMutatesThis;
+
+    m_currentClass = classType;
+    m_currentMethodMutatesThis = false;
+    m_currentFunction = mPtr;
+    m_currentFunctionReturnType = retType;
+
+    Scope methodScope(&m_globalScope);
+    m_currentScope = &methodScope;
+    methodScope.define(Symbol::makeVariable("this", classType, true, mPtr->getSpan()));
+    methodScope.define(Symbol::makeVariable("$this", classType, true, mPtr->getSpan()));
+    for (size_t i = 0; i < mPtr->getParams().size(); ++i) {
+        methodScope.define(Symbol::makeVariable(mPtr->getParams()[i].name, paramTypes[i], false, mPtr->getParams()[i].span));
+    }
+    mPtr->getBody().accept(*this);
+    if (auto* mi = const_cast<ClassMethodInfo*>(classType->findMethod(mangledMethod))) {
+        mi->isMutating = m_currentMethodMutatesThis;
+    }
+
+    m_currentScope = savedScope;
+    m_currentFunction = savedFn;
+    m_currentFunctionReturnType = savedRetType;
+    m_currentClass = savedClass;
+    m_currentMethodMutatesThis = savedMut;
+    return mangledMethod;
+}
+
+static void matchTypePattern(const std::string& pattern, const std::shared_ptr<Type>& actual,
+                             const std::unordered_set<std::string>& tpSet,
+                             std::unordered_map<std::string, std::string>& inferred) {
+    if (!actual || actual->isError()) return;
+    std::string p = pattern;
+    while (!p.empty() && (p.front() == ' ' || p.front() == '\t')) p.erase(0, 1);
+    while (!p.empty() && (p.back() == ' ' || p.back() == '\t')) p.pop_back();
+    if (tpSet.count(p)) {
+        if (!inferred.count(p)) inferred[p] = actual->toString();
+        return;
+    }
+    if (p.size() >= 2 && p[0] == '*' && actual->isPointer()) {
+        matchTypePattern(p.substr(1), std::static_pointer_cast<PointerType>(actual)->getPointeeType(), tpSet, inferred);
+        return;
+    }
+    if (p.size() >= 4 && p.substr(0, 2) == "&[" && p.back() == ']' && actual->isSlice()) {
+        matchTypePattern(p.substr(2, p.size() - 3), std::static_pointer_cast<SliceType>(actual)->getElementType(), tpSet, inferred);
+        return;
+    }
+    if (p.size() >= 5 && p[0] == '[' && p.back() == ']' && actual->isArray()) {
+        auto semi = p.find(';');
+        if (semi != std::string::npos) {
+            matchTypePattern(p.substr(1, semi - 1), std::static_pointer_cast<ArrayType>(actual)->getElementType(), tpSet, inferred);
+        }
+        return;
+    }
+    if (p.rfind("Vec<", 0) == 0 && p.back() == '>' && actual->isVector()) {
+        matchTypePattern(p.substr(4, p.size() - 5), std::static_pointer_cast<VectorType>(actual)->getElementType(), tpSet, inferred);
+        return;
+    }
+    if (p.rfind("Option<", 0) == 0 && p.back() == '>' && actual->isOption()) {
+        matchTypePattern(p.substr(7, p.size() - 8), std::static_pointer_cast<OptionType>(actual)->getValueType(), tpSet, inferred);
+        return;
+    }
+    if (p.rfind("Box<", 0) == 0 && p.back() == '>' && actual->isBox()) {
+        matchTypePattern(p.substr(4, p.size() - 5), std::static_pointer_cast<BoxType>(actual)->getInnerType(), tpSet, inferred);
+        return;
+    }
+    if (p.rfind("Rc<", 0) == 0 && p.back() == '>' && actual->isRc()) {
+        matchTypePattern(p.substr(3, p.size() - 4), std::static_pointer_cast<RcType>(actual)->getInnerType(), tpSet, inferred);
+        return;
+    }
+    if (p.rfind("Arc<", 0) == 0 && p.back() == '>' && actual->isArc()) {
+        matchTypePattern(p.substr(4, p.size() - 5), std::static_pointer_cast<ArcType>(actual)->getInnerType(), tpSet, inferred);
+        return;
+    }
+}
+
+bool SemanticAnalyzer::inferTypeArgsFromParams(
+    const std::vector<std::string>& typeParams, const std::vector<Parameter>& params,
+    const std::vector<std::unique_ptr<ExprAST>>& args, std::vector<std::string>& outTypeArgs) {
+    if (typeParams.empty()) return true;
+    std::unordered_set<std::string> tpSet(typeParams.begin(), typeParams.end());
+    std::unordered_map<std::string, std::string> inferred;
+    size_t n = std::min(params.size(), args.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (args[i] && args[i]->getInferredType()) {
+            matchTypePattern(params[i].type, args[i]->getInferredType(), tpSet, inferred);
+        }
+    }
+    outTypeArgs.clear();
+    for (const auto& tp : typeParams) {
+        auto it = inferred.find(tp);
+        if (it == inferred.end()) return false;
+        outTypeArgs.push_back(it->second);
+    }
+    return true;
+}
+
 bool SemanticAnalyzer::analyze(ProgramAST& program) {
     m_program = &program;
     m_genericStructs.clear();
+    m_genericInterfaces.clear();
+    m_genericClasses.clear();
+    m_classDecls.clear();
     m_genericFunctions.clear();
     m_specializedFunctions.clear();
     m_specializedStructs.clear();
+    m_specializedInterfaces.clear();
+    m_specializedClasses.clear();
     m_functionDecls.clear();
+    m_closureStack.clear();
 
     if (!m_globalScope.lookupCurrent("PDO")) {
         std::vector<EnumVariantInfo> pdoVariants = {
@@ -556,21 +950,64 @@ bool SemanticAnalyzer::analyze(ProgramAST& program) {
         m_globalScope.define(Symbol::makeClass("i64x2", Type::getI64x2(), SourceSpan()));
     }
 
-    // Pass 0a: Forward-declare all non-generic struct types so recursive types (e.g. Option<Rc<T>>, Option<Box<T>>) can resolve
+    if (!m_globalScope.lookupCurrent("Drop")) {
+        auto dropIface = InterfaceType::get("Drop", {{"drop", Type::getVoid(), {}}});
+        m_globalScope.define(Symbol::makeInterface("Drop", dropIface, SourceSpan()));
+    }
+
+    // Pass 0: Register all enum types first so structs, unions, interfaces, and classes can use enums
+    m_deferSpecializationBodies = true;
+    m_deferredSpecializedClasses.clear();
+    for (auto& en : program.getEnums()) {
+        if (m_globalScope.lookupCurrent(en->getName())) {
+            error(en->getSpan(), "duplicate definition of '" + en->getName() + "'");
+            continue;
+        }
+
+        std::vector<EnumVariantInfo> variants;
+        std::unordered_set<std::string> variantNames;
+        int64_t nextVal = 0;
+
+        for (const auto& v : en->getVariants()) {
+            if (variantNames.count(v.name)) {
+                error(v.span, "duplicate variant '" + v.name + "' in enum '" + en->getName() + "'");
+                continue;
+            }
+            variantNames.insert(v.name);
+
+            int64_t actualVal = v.explicitValue.value_or(nextVal);
+            variants.push_back(EnumVariantInfo{v.name, actualVal});
+            nextVal = actualVal + 1;
+        }
+
+        auto enumType = EnumType::get(en->getName(), std::move(variants));
+        Symbol sym = Symbol::makeEnum(en->getName(), enumType, en->getSpan());
+        m_globalScope.define(std::move(sym));
+    }
+
+    // Pass 0a: Forward-declare all non-generic struct and class types so recursive/mutual fields resolve
     for (auto& st : program.getStructs()) {
         if (!st->isGeneric() && !m_globalScope.lookupCurrent(st->getName())) {
             auto placeholder = StructType::get(st->getName(), {});
             m_globalScope.define(Symbol::makeStruct(st->getName(), placeholder, st->getSpan()));
         }
     }
+    for (auto& cl : program.getClasses()) {
+        if (!cl->isGeneric() && !m_globalScope.lookupCurrent(cl->getName())) {
+            auto placeholder = ClassType::get(cl->getName(), {});
+            m_globalScope.define(Symbol::makeClass(cl->getName(), placeholder, cl->getSpan()));
+        }
+    }
 
     // Pass 0b: Register all struct members
     std::unordered_set<std::string> declaredStructs;
-    for (auto& st : program.getStructs()) {
+    for (size_t i = 0; i < program.getStructs().size(); ++i) {
+        StructDecl* st = program.getStructs()[i].get();
         if (st->isGeneric()) {
-            m_genericStructs[st->getName()] = st.get();
+            m_genericStructs[st->getName()] = st;
             continue;
         }
+        if (m_specializedStructs.count(st->getName())) continue;
 
         if (!declaredStructs.insert(st->getName()).second) {
             error(st->getSpan(), "duplicate definition of struct '" + st->getName() + "'");
@@ -609,36 +1046,14 @@ bool SemanticAnalyzer::analyze(ProgramAST& program) {
         }
     }
 
-    // Pass 0b: Register all enum types
-    for (auto& en : program.getEnums()) {
-        if (m_globalScope.lookupCurrent(en->getName())) {
-            error(en->getSpan(), "duplicate definition of '" + en->getName() + "'");
+    // Pass 0c: Register all interface types
+    for (size_t i = 0; i < program.getInterfaces().size(); ++i) {
+        InterfaceDecl* iface = program.getInterfaces()[i].get();
+        if (iface->isGeneric()) {
+            m_genericInterfaces[iface->getName()] = iface;
             continue;
         }
-
-        std::vector<EnumVariantInfo> variants;
-        std::unordered_set<std::string> variantNames;
-        int64_t nextVal = 0;
-
-        for (const auto& v : en->getVariants()) {
-            if (variantNames.count(v.name)) {
-                error(v.span, "duplicate variant '" + v.name + "' in enum '" + en->getName() + "'");
-                continue;
-            }
-            variantNames.insert(v.name);
-
-            int64_t actualVal = v.explicitValue.value_or(nextVal);
-            variants.push_back(EnumVariantInfo{v.name, actualVal});
-            nextVal = actualVal + 1;
-        }
-
-        auto enumType = EnumType::get(en->getName(), std::move(variants));
-        Symbol sym = Symbol::makeEnum(en->getName(), enumType, en->getSpan());
-        m_globalScope.define(std::move(sym));
-    }
-
-    // Pass 0c: Register all interface types
-    for (auto& iface : program.getInterfaces()) {
+        if (m_specializedInterfaces.count(iface->getName())) continue;
         if (m_globalScope.lookupCurrent(iface->getName())) {
             error(iface->getSpan(), "duplicate definition of '" + iface->getName() + "'");
             continue;
@@ -679,8 +1094,17 @@ bool SemanticAnalyzer::analyze(ProgramAST& program) {
     }
 
     // Pass 0d: Register all class types
-    for (auto& cl : program.getClasses()) {
-        if (m_globalScope.lookupCurrent(cl->getName())) {
+    std::unordered_set<std::string> declaredClasses;
+    for (size_t i = 0; i < program.getClasses().size(); ++i) {
+        ClassDecl* cl = program.getClasses()[i].get();
+        m_classDecls[cl->getName()] = cl;
+        if (cl->isGeneric()) {
+            m_genericClasses[cl->getName()] = cl;
+            continue;
+        }
+        if (m_specializedClasses.count(cl->getName())) continue;
+        if (!declaredClasses.insert(cl->getName()).second ||
+            (m_globalScope.lookupCurrent(cl->getName()) && !m_globalScope.lookupCurrent(cl->getName())->type->isClass())) {
             error(cl->getSpan(), "duplicate definition of class '" + cl->getName() + "'");
             continue;
         }
@@ -713,17 +1137,39 @@ bool SemanticAnalyzer::analyze(ProgramAST& program) {
                 classType->addImplements(ifaceName);
             }
         }
-        Symbol sym = Symbol::makeClass(cl->getName(), classType, cl->getSpan());
-        m_globalScope.define(std::move(sym));
+        if (auto* existingSym = m_globalScope.lookup(cl->getName())) {
+            existingSym->type = classType;
+        } else {
+            m_globalScope.define(Symbol::makeClass(cl->getName(), classType, cl->getSpan()));
+        }
+    }
+
+    // Recompute struct layouts after class definitions so structs containing classes get exact sizes/offsets
+    for (size_t i = 0; i < program.getStructs().size(); ++i) {
+        StructDecl* st = program.getStructs()[i].get();
+        if (st->isGeneric()) continue;
+        std::vector<StructMember> members;
+        for (const auto& field : st->getFields()) {
+            auto fType = resolveType(field.type);
+            members.push_back(StructMember{field.name, fType ? fType : Type::getError(), 0});
+        }
+        auto rebuilt = st->isUnion()
+            ? std::static_pointer_cast<StructType>(UnionType::get(st->getName(), std::move(members)))
+            : StructType::get(st->getName(), std::move(members), st->isPacked(), st->getAttribute().explicitAlignment);
+        if (auto* sym = m_globalScope.lookup(st->getName())) {
+            sym->type = rebuilt;
+        }
     }
 
     // Pass 1: Collect top-level function declarations
-    for (auto& fn : program.getFunctions()) {
-        m_functionDecls[fn->getName()] = fn.get();
+    for (size_t i = 0; i < program.getFunctions().size(); ++i) {
+        FunctionDecl* fn = program.getFunctions()[i].get();
+        m_functionDecls[fn->getName()] = fn;
         if (fn->isGeneric()) {
-            m_genericFunctions[fn->getName()] = fn.get();
+            m_genericFunctions[fn->getName()] = fn;
             continue;
         }
+        if (m_specializedFunctions.count(fn->getName())) continue;
 
         auto retType = resolveType(fn->getReturnType());
         if (!retType) {
@@ -750,6 +1196,14 @@ bool SemanticAnalyzer::analyze(ProgramAST& program) {
             error(fn->getSpan(), "return type '" + retType->toString() +
                   "' is not FFI-compatible; use primitive types, raw pointers '*T', 'ptr<T>', or 'void'");
         }
+        if (fn->isTest()) {
+            if (fn->isExtern()) {
+                error(fn->getSpan(), "#[test] cannot be applied to extern function '" + fn->getName() + "'");
+            }
+            if (!fn->getParams().empty()) {
+                error(fn->getSpan(), "#[test] function '" + fn->getName() + "' must take 0 parameters");
+            }
+        }
 
         auto fnType = FunctionType::get(retType, std::move(paramTypes));
         Symbol sym = Symbol::makeFunction(fn->getName(), fnType, fn->getSpan());
@@ -769,12 +1223,15 @@ bool SemanticAnalyzer::analyze(ProgramAST& program) {
     }
 
     // Pass 1b: Register class methods on each ClassType
-    for (auto& cl : program.getClasses()) {
+    for (size_t i = 0; i < program.getClasses().size(); ++i) {
+        auto& cl = program.getClasses()[i];
+        if (cl->isGeneric() || m_specializedClasses.count(cl->getName())) continue;
         const Symbol* sym = m_globalScope.lookupCurrent(cl->getName());
         if (!sym || !sym->type || !sym->type->isClass()) continue;
         auto classType = std::static_pointer_cast<ClassType>(sym->type);
 
         for (auto& method : cl->getMethods()) {
+            if (method->isGeneric()) continue;
             if (classType->findMethod(method->getName())) {
                 error(method->getSpan(), "duplicate method '" + method->getName() + "' in class '" + cl->getName() + "'");
                 continue;
@@ -801,7 +1258,9 @@ bool SemanticAnalyzer::analyze(ProgramAST& program) {
     }
 
     // Pass 1c: Verify interface conformance for classes
-    for (auto& cl : program.getClasses()) {
+    for (size_t i = 0; i < program.getClasses().size(); ++i) {
+        auto& cl = program.getClasses()[i];
+        if (cl->isGeneric() || m_specializedClasses.count(cl->getName())) continue;
         const Symbol* sym = m_globalScope.lookupCurrent(cl->getName());
         if (!sym || !sym->type || !sym->type->isClass()) continue;
         auto classType = std::static_pointer_cast<ClassType>(sym->type);
@@ -846,7 +1305,17 @@ bool SemanticAnalyzer::analyze(ProgramAST& program) {
     }
 
     // Pass 2: Analyze class methods first (to compute mutability), then function bodies
-    for (auto& cl : program.getClasses()) {
+    m_deferSpecializationBodies = false;
+    while (!m_deferredSpecializedClasses.empty()) {
+        std::vector<ClassDecl*> batch;
+        batch.swap(m_deferredSpecializedClasses);
+        for (ClassDecl* rawPtr : batch) {
+            rawPtr->accept(*this);
+        }
+    }
+    for (size_t i = 0; i < program.getClasses().size(); ++i) {
+        auto& cl = program.getClasses()[i];
+        if (cl->isGeneric() || m_specializedClasses.count(cl->getName())) continue;
         cl->accept(*this);
     }
     for (size_t i = 0; i < program.getFunctions().size(); ++i) {
@@ -890,7 +1359,9 @@ void SemanticAnalyzer::visit(ClassDecl& node) {
 
     m_currentClass = classType;
 
-    for (auto& method : node.getMethods()) {
+    for (size_t mi = 0; mi < node.getMethods().size(); ++mi) {
+        auto& method = node.getMethods()[mi];
+        if (method->isGeneric()) continue;
         m_currentMethodMutatesThis = false;
         m_currentFunction = method.get();
         m_currentFunctionReturnType = resolveType(method->getReturnType());
@@ -1107,9 +1578,72 @@ void SemanticAnalyzer::visit(IfStmt& node) {
                                             condType->toString() + "'");
     }
 
+    auto stmtTerminates = [](const StmtAST* s, auto& self) -> bool {
+        if (!s) return false;
+        if (dynamic_cast<const ReturnStmt*>(s) || dynamic_cast<const ThrowStmt*>(s) ||
+            dynamic_cast<const BreakStmt*>(s) || dynamic_cast<const ContinueStmt*>(s)) {
+            return true;
+        }
+        if (const auto* blk = dynamic_cast<const BlockStmt*>(s)) {
+            return !blk->getStatements().empty() && self(blk->getStatements().back().get(), self);
+        }
+        if (const auto* ifs = dynamic_cast<const IfStmt*>(s)) {
+            return ifs->hasElse() && self(&ifs->getThenBranch(), self) && self(ifs->getElseBranch(), self);
+        }
+        return false;
+    };
+
+    struct SavedMoveEntry {
+        Scope* scope;
+        std::string name;
+        bool moved;
+    };
+    auto snapshotMoved = [](Scope* start) {
+        std::vector<SavedMoveEntry> snap;
+        for (Scope* s = start; s; s = s->getParent()) {
+            for (const auto& [k, sym] : s->getSymbolsMutable()) {
+                snap.push_back({s, k, sym.isMoved});
+            }
+        }
+        return snap;
+    };
+    auto restoreMoved = [](const std::vector<SavedMoveEntry>& snap) {
+        for (const auto& e : snap) {
+            auto it = e.scope->getSymbolsMutable().find(e.name);
+            if (it != e.scope->getSymbolsMutable().end()) {
+                it->second.isMoved = e.moved;
+            }
+        }
+    };
+
+    auto before = snapshotMoved(m_currentScope);
     node.getThenBranch().accept(*this);
+    bool thenTerm = stmtTerminates(&node.getThenBranch(), stmtTerminates);
+    auto afterThen = snapshotMoved(m_currentScope);
+
     if (node.hasElse()) {
+        restoreMoved(before);
         node.getElseBranch()->accept(*this);
+        bool elseTerm = stmtTerminates(node.getElseBranch(), stmtTerminates);
+        auto afterElse = snapshotMoved(m_currentScope);
+
+        if (thenTerm && !elseTerm) {
+            restoreMoved(afterElse);
+        } else if (!thenTerm && elseTerm) {
+            restoreMoved(afterThen);
+        } else {
+            restoreMoved(before);
+            for (size_t i = 0; i < afterThen.size(); ++i) {
+                bool mThen = afterThen[i].moved;
+                bool mElse = (i < afterElse.size()) ? afterElse[i].moved : false;
+                auto it = afterThen[i].scope->getSymbolsMutable().find(afterThen[i].name);
+                if (it != afterThen[i].scope->getSymbolsMutable().end()) {
+                    it->second.isMoved = (mThen || mElse);
+                }
+            }
+        }
+    } else if (thenTerm) {
+        restoreMoved(before);
     }
 }
 
@@ -1275,6 +1809,22 @@ void SemanticAnalyzer::visit(VariableExpr& node) {
         return;
     }
 
+    if (!m_closureStack.empty() && sym->kind == SymbolKind::Variable) {
+        auto& ctx = m_closureStack.back();
+        bool definedInsideClosure = false;
+        for (Scope* s = m_currentScope; s && s != ctx.outerScope; s = s->getParent()) {
+            if (s->lookupCurrent(node.getName())) {
+                definedInsideClosure = true;
+                break;
+            }
+        }
+        if (!definedInsideClosure && ctx.outerScope && ctx.outerScope->lookup(node.getName()) &&
+            !ctx.capturedNames.count(node.getName())) {
+            ctx.capturedNames.insert(node.getName());
+            ctx.captures.push_back(ClosureCapture{node.getName(), sym->type});
+        }
+    }
+
     node.setInferredType(sym->type);
 }
 
@@ -1431,14 +1981,16 @@ void SemanticAnalyzer::visit(AssignExpr& node) {
 }
 
 void SemanticAnalyzer::visit(StructInitExpr& node) {
-    if (node.hasTypeArgs() || m_genericStructs.count(node.getStructName())) {
+    if (node.hasTypeArgs() || m_genericStructs.count(node.getStructName()) || m_genericClasses.count(node.getStructName())) {
         std::vector<std::string> typeArgs = node.getTypeArgs();
         if (typeArgs.empty()) {
-            error(node.getSpan(), "generic struct '" + node.getStructName() + "' requires explicit type arguments");
+            error(node.getSpan(), "generic type '" + node.getStructName() + "' requires explicit type arguments");
             node.setInferredType(Type::getError());
             return;
         }
-        auto stType = instantiateGenericStruct(node.getStructName(), typeArgs, node.getSpan());
+        auto stType = m_genericClasses.count(node.getStructName())
+            ? instantiateGenericClass(node.getStructName(), typeArgs, node.getSpan())
+            : instantiateGenericStruct(node.getStructName(), typeArgs, node.getSpan());
         if (!stType) {
             node.setInferredType(Type::getError());
             return;
@@ -1463,10 +2015,13 @@ void SemanticAnalyzer::visit(StructInitExpr& node) {
 
     std::unordered_set<std::string> initializedFields;
     for (auto& f : node.getFields()) {
+        auto it = memberMap.find(f.first);
+        auto savedExpected = m_expectedType;
+        m_expectedType = (it != memberMap.end()) ? it->second->type : nullptr;
         f.second->accept(*this);
+        m_expectedType = savedExpected;
         auto valType = f.second->getInferredType();
 
-        auto it = memberMap.find(f.first);
         if (it == memberMap.end()) {
             error(f.second->getSpan(), typeLabel + node.getStructName() + "' has no field named '" + f.first + "'");
             continue;
@@ -1477,6 +2032,14 @@ void SemanticAnalyzer::visit(StructInitExpr& node) {
             continue;
         }
         initializedFields.insert(f.first);
+
+        if (valType && valType->isMoveOnly()) {
+            if (auto* varExpr = dynamic_cast<VariableExpr*>(f.second.get())) {
+                if (Symbol* srcSym = m_currentScope->lookup(varExpr->getName())) {
+                    srcSym->isMoved = true;
+                }
+            }
+        }
 
         if (valType && !valType->isError() && !valType->isEqual(*it->second->type)) {
             error(f.second->getSpan(), "type mismatch for field '" + f.first + "': expected '" +
@@ -1523,6 +2086,16 @@ void SemanticAnalyzer::visit(MemberAccessExpr& node) {
         return;
     }
 
+    if (baseType->isString() || baseType->isStringBuf() || baseType->isFmtBuf()) {
+        if (node.getMember() == "len" || node.getMember() == "length") {
+            node.setInferredType(Type::getI64());
+            return;
+        }
+        error(node.getSpan(), baseType->toString() + " has no field '" + node.getMember() + "'");
+        node.setInferredType(Type::getError());
+        return;
+    }
+
     auto effectiveType = baseType;
     if (baseType->isRc()) {
         auto rcType = std::static_pointer_cast<RcType>(baseType);
@@ -1560,6 +2133,13 @@ void SemanticAnalyzer::visit(MemberAccessExpr& node) {
 }
 
 void SemanticAnalyzer::visit(ScopedAccessExpr& node) {
+    if (node.getScopeName() == "Option" && (node.getMemberName() == "None" || node.getMemberName() == "none")) {
+        std::shared_ptr<Type> inner = (m_expectedType && m_expectedType->isOption()) ?
+            std::static_pointer_cast<OptionType>(m_expectedType)->getValueType() : Type::getVoid();
+        node.setInferredType(OptionType::get(inner));
+        return;
+    }
+
     const Symbol* sym = m_globalScope.lookup(node.getScopeName());
     if (!sym || sym->kind != SymbolKind::Enum) {
         error(node.getSpan(), "unknown enum '" + node.getScopeName() + "'");
@@ -1608,21 +2188,48 @@ void SemanticAnalyzer::visit(ArrayLiteralExpr& node) {
         return;
     }
 
+    std::shared_ptr<Type> expectedElem = nullptr;
+    if (m_expectedType && m_expectedType->isArray()) {
+        expectedElem = std::static_pointer_cast<ArrayType>(m_expectedType)->getElementType();
+    }
+
     std::shared_ptr<Type> elemType = nullptr;
     for (size_t i = 0; i < node.getElements().size(); ++i) {
         auto& elem = node.getElements()[i];
+        auto savedExpected = m_expectedType;
+        if (expectedElem) m_expectedType = expectedElem;
         elem.value->accept(*this);
+        m_expectedType = savedExpected;
         auto t = elem.value->getInferredType();
+
+        if (!expectedElem && t && t->isDynamic() && !node.hasRepeatCount()) {
+            for (size_t j = i + 1; j < node.getElements().size(); ++j) {
+                if (node.getElements()[j].key) node.getElements()[j].key->accept(*this);
+                node.getElements()[j].value->accept(*this);
+            }
+            node.setInferredType(Type::getDynamic());
+            return;
+        }
 
         if (!elemType && t && !t->isError()) {
             elemType = t;
-        } else if (elemType && t && !t->isError() && !elemType->isEqual(*t)) {
+        } else if (elemType && t && !t->isError() && !elemType->isEqual(*t) &&
+                   (t->isDynamic() || elemType->isDynamic() || !isAssignable(*t, *elemType))) {
             if (m_isDynamicMode || !m_expectedType || m_expectedType->isDynamic()) {
+                for (size_t j = i + 1; j < node.getElements().size(); ++j) {
+                    if (node.getElements()[j].key) node.getElements()[j].key->accept(*this);
+                    node.getElements()[j].value->accept(*this);
+                }
                 node.setInferredType(Type::getDynamic());
                 return;
             }
             error(elem.value->getSpan(), "type mismatch in array literal: expected element of type '" +
                                    elemType->toString() + "', found '" + t->toString() + "'");
+        }
+        if (t && t->isMoveOnly() && !node.hasRepeatCount()) {
+            if (auto* varExpr = dynamic_cast<VariableExpr*>(elem.value.get())) {
+                if (Symbol* s = m_currentScope->lookup(varExpr->getName())) s->isMoved = true;
+            }
         }
     }
 
@@ -1630,7 +2237,8 @@ void SemanticAnalyzer::visit(ArrayLiteralExpr& node) {
         elemType = Type::getError();
     }
 
-    node.setInferredType(ArrayType::get(elemType, node.getElements().size()));
+    size_t count = node.hasRepeatCount() ? node.getRepeatCount() : node.getElements().size();
+    node.setInferredType(ArrayType::get(elemType, count));
 }
 
 void SemanticAnalyzer::visit(IndexExpr& node) {
@@ -1669,6 +2277,8 @@ void SemanticAnalyzer::visit(IndexExpr& node) {
     } else if (baseType->isSlice()) {
         auto sliceType = std::static_pointer_cast<SliceType>(baseType);
         node.setInferredType(sliceType->getElementType());
+    } else if (baseType->isString() || baseType->isStringBuf() || baseType->isFmtBuf()) {
+        node.setInferredType(Type::getU8());
     } else if (baseType->isVector()) {
         auto vecType = std::static_pointer_cast<VectorType>(baseType);
         node.setInferredType(vecType->getElementType());
@@ -1720,6 +2330,8 @@ void SemanticAnalyzer::visit(SliceExpr& node) {
     } else if (baseType->isSlice()) {
         auto sliceType = std::static_pointer_cast<SliceType>(baseType);
         node.setInferredType(sliceType);
+    } else if (baseType->isString()) {
+        node.setInferredType(Type::getString());
     } else {
         error(node.getBase().getSpan(), "cannot slice non-array type '" + baseType->toString() + "'");
         node.setInferredType(Type::getError());
@@ -2032,6 +2644,15 @@ void SemanticAnalyzer::visit(CastExpr& node) {
         return;
     }
 
+    // string as *u8 / *void interop
+    if (srcType->isString() && targetType->isPointer()) {
+        auto pt = std::static_pointer_cast<PointerType>(targetType)->getPointeeType();
+        if (pt && (pt->isU8() || pt->isVoid())) {
+            node.setInferredType(targetType);
+            return;
+        }
+    }
+
     // Pointer to pointer
     if (srcType->isPointer() && targetType->isPointer()) {
         if (m_unsafeDepth == 0) {
@@ -2251,7 +2872,8 @@ void SemanticAnalyzer::visit(CallExpr& node) {
         } else {
             auto argType = node.getArgs()[0]->getInferredType();
             if (argType && !argType->isError()) {
-                if (!argType->isNumeric() && !argType->isBoolean() && !argType->isString() && !argType->isSimd()) {
+                if (!argType->isNumeric() && !argType->isBoolean() && !argType->isString() &&
+                    !argType->isStringBuf() && !argType->isFmtBuf() && !argType->isSimd()) {
                     error(node.getArgs()[0]->getSpan(),
                           "built-in function 'println' cannot print value of type '" + argType->toString() + "'");
                 }
@@ -2539,6 +3161,11 @@ void SemanticAnalyzer::visit(CallExpr& node) {
             innerType = expOpt->getValueType();
         }
         if (!innerType) innerType = Type::getError();
+        if (valType && valType->isMoveOnly()) {
+            if (auto* varExpr = dynamic_cast<VariableExpr*>(node.getArgs()[0].get())) {
+                if (Symbol* s = m_currentScope->lookup(varExpr->getName())) s->isMoved = true;
+            }
+        }
         node.setInferredType(OptionType::get(innerType));
         return;
     }
@@ -2586,11 +3213,19 @@ void SemanticAnalyzer::visit(CallExpr& node) {
                 error(node.getArgs()[0]->getSpan(), "type mismatch in '" + node.getCallee() + "': expected '" +
                                                     expRes->getOkType()->toString() + "', found '" + valType->toString() + "'");
             }
+            if (expRes->getOkType() && !expRes->getOkType()->isVoid()) {
+                okType = expRes->getOkType();
+            }
         } else {
             errType = Type::getString();
         }
         if (!okType) okType = Type::getError();
         if (!errType) errType = Type::getString();
+        if (valType && valType->isMoveOnly()) {
+            if (auto* varExpr = dynamic_cast<VariableExpr*>(node.getArgs()[0].get())) {
+                if (Symbol* s = m_currentScope->lookup(varExpr->getName())) s->isMoved = true;
+            }
+        }
         node.setInferredType(ResultType::get(okType, errType));
         return;
     }
@@ -2621,7 +3256,139 @@ void SemanticAnalyzer::visit(CallExpr& node) {
         }
         if (!okType) okType = Type::getVoid();
         if (!errType) errType = Type::getError();
+        if (valType && valType->isMoveOnly()) {
+            if (auto* varExpr = dynamic_cast<VariableExpr*>(node.getArgs()[0].get())) {
+                if (Symbol* s = m_currentScope->lookup(varExpr->getName())) s->isMoved = true;
+            }
+        }
         node.setInferredType(ResultType::get(okType, errType));
+        return;
+    }
+
+    // StringBuf constructors
+    if (node.getCallee() == "StringBuf::new") {
+        if (!node.getArgs().empty()) {
+            error(node.getSpan(), "'StringBuf::new' expects 0 arguments");
+        }
+        node.setInferredType(Type::getStringBuf());
+        return;
+    }
+    if (node.getCallee() == "StringBuf::with_capacity") {
+        if (node.getArgs().size() != 1) {
+            error(node.getSpan(), "'StringBuf::with_capacity' expects 1 argument (cap: i64)");
+        } else {
+            auto t = node.getArgs()[0]->getInferredType();
+            if (t && !t->isError() && !t->isInteger()) {
+                error(node.getArgs()[0]->getSpan(), "'StringBuf::with_capacity' expects integer capacity, found '" + t->toString() + "'");
+            }
+        }
+        node.setInferredType(Type::getStringBuf());
+        return;
+    }
+    if (node.getCallee() == "StringBuf::from") {
+        if (node.getArgs().size() != 1) {
+            error(node.getSpan(), "'StringBuf::from' expects 1 argument (s: string)");
+        } else {
+            auto t = node.getArgs()[0]->getInferredType();
+            if (t && !t->isError() && !t->isString()) {
+                error(node.getArgs()[0]->getSpan(), "'StringBuf::from' expects string argument, found '" + t->toString() + "'");
+            }
+        }
+        node.setInferredType(Type::getStringBuf());
+        return;
+    }
+
+    // FmtBuf constructors & format() builtin
+    if (node.getCallee() == "FmtBuf::new" || node.getCallee() == "fmt_buf") {
+        if (!node.getArgs().empty()) {
+            error(node.getSpan(), "'" + node.getCallee() + "' expects 0 arguments");
+        }
+        node.setInferredType(Type::getFmtBuf());
+        return;
+    }
+    if (node.getCallee() == "format") {
+        if (node.getArgs().empty()) {
+            error(node.getSpan(), "'format' expects at least 1 argument (fmt: string, ...)");
+        } else {
+            auto fmtTy = node.getArgs()[0]->getInferredType();
+            if (fmtTy && !fmtTy->isError() && !fmtTy->isString()) {
+                error(node.getArgs()[0]->getSpan(), "'format' first argument must be string, found '" + fmtTy->toString() + "'");
+            }
+            for (size_t i = 1; i < node.getArgs().size(); ++i) {
+                auto at = node.getArgs()[i]->getInferredType();
+                if (at && !at->isError() && !at->isString() && !at->isStringBuf() && !at->isFmtBuf() &&
+                    !at->isNumeric() && !at->isBoolean() && !at->isDynamic()) {
+                    error(node.getArgs()[i]->getSpan(), "unsupported argument type '" + at->toString() + "' in 'format'");
+                }
+            }
+        }
+        node.setInferredType(Type::getStringBuf());
+        return;
+    }
+
+    // *u8 / &[u8] / string interop builtins
+    if (node.getCallee() == "str_as_ptr") {
+        if (node.getArgs().size() != 1) {
+            error(node.getSpan(), "'str_as_ptr' expects 1 argument (s: string)");
+        } else {
+            auto t = node.getArgs()[0]->getInferredType();
+            if (t && !t->isError() && !t->isString() && !t->isStringBuf() && !t->isFmtBuf()) {
+                error(node.getArgs()[0]->getSpan(), "'str_as_ptr' expects string, StringBuf, or FmtBuf, found '" + t->toString() + "'");
+            }
+        }
+        node.setInferredType(PointerType::get(Type::getU8()));
+        return;
+    }
+    if (node.getCallee() == "str_as_bytes") {
+        if (node.getArgs().size() != 1) {
+            error(node.getSpan(), "'str_as_bytes' expects 1 argument (s: string)");
+        } else {
+            auto t = node.getArgs()[0]->getInferredType();
+            if (t && !t->isError() && !t->isString() && !t->isStringBuf() && !t->isFmtBuf()) {
+                error(node.getArgs()[0]->getSpan(), "'str_as_bytes' expects string, StringBuf, or FmtBuf, found '" + t->toString() + "'");
+            }
+        }
+        node.setInferredType(SliceType::get(Type::getU8()));
+        return;
+    }
+    if (node.getCallee() == "str_from_cstr" || node.getCallee() == "String::from_cstr") {
+        if (node.getArgs().size() != 1) {
+            error(node.getSpan(), "'" + node.getCallee() + "' expects 1 argument (ptr: *u8)");
+        } else {
+            auto t = node.getArgs()[0]->getInferredType();
+            if (t && !t->isError() && !t->isPointer()) {
+                error(node.getArgs()[0]->getSpan(), "'" + node.getCallee() + "' expects pointer argument, found '" + t->toString() + "'");
+            }
+        }
+        node.setInferredType(Type::getString());
+        return;
+    }
+    if (node.getCallee() == "str_from_bytes" || node.getCallee() == "String::from_bytes") {
+        if (node.getArgs().size() != 1) {
+            error(node.getSpan(), "'" + node.getCallee() + "' expects 1 argument (bytes: &[u8])");
+        } else {
+            auto t = node.getArgs()[0]->getInferredType();
+            if (t && !t->isError() && !(t->isSlice() && std::static_pointer_cast<SliceType>(t)->getElementType()->isU8())) {
+                error(node.getArgs()[0]->getSpan(), "'" + node.getCallee() + "' expects &[u8] slice, found '" + t->toString() + "'");
+            }
+        }
+        node.setInferredType(Type::getString());
+        return;
+    }
+    if (node.getCallee() == "str_from_raw" || node.getCallee() == "String::from_raw") {
+        if (node.getArgs().size() != 2) {
+            error(node.getSpan(), "'" + node.getCallee() + "' expects 2 arguments (ptr: *u8, len: i64)");
+        } else {
+            auto t0 = node.getArgs()[0]->getInferredType();
+            auto t1 = node.getArgs()[1]->getInferredType();
+            if (t0 && !t0->isError() && !t0->isPointer()) {
+                error(node.getArgs()[0]->getSpan(), "'" + node.getCallee() + "' first argument must be pointer, found '" + t0->toString() + "'");
+            }
+            if (t1 && !t1->isError() && !t1->isInteger()) {
+                error(node.getArgs()[1]->getSpan(), "'" + node.getCallee() + "' second argument must be integer length, found '" + t1->toString() + "'");
+            }
+        }
+        node.setInferredType(Type::getString());
         return;
     }
 
@@ -2915,11 +3682,19 @@ void SemanticAnalyzer::visit(CallExpr& node) {
                 error(node.getArgs()[0]->getSpan(), "type mismatch in '" + node.getCallee() + "': expected '" +
                                                     expRes->getOkType()->toString() + "', found '" + valType->toString() + "'");
             }
+            if (expRes->getOkType() && !expRes->getOkType()->isVoid()) {
+                okType = expRes->getOkType();
+            }
         } else {
             errType = Type::getString();
         }
         if (!okType) okType = Type::getError();
         if (!errType) errType = Type::getString();
+        if (valType && valType->isMoveOnly()) {
+            if (auto* varExpr = dynamic_cast<VariableExpr*>(node.getArgs()[0].get())) {
+                if (Symbol* s = m_currentScope->lookup(varExpr->getName())) s->isMoved = true;
+            }
+        }
         node.setInferredType(ResultType::get(okType, errType));
         return;
     }
@@ -2950,6 +3725,11 @@ void SemanticAnalyzer::visit(CallExpr& node) {
         }
         if (!okType) okType = Type::getVoid();
         if (!errType) errType = Type::getError();
+        if (valType && valType->isMoveOnly()) {
+            if (auto* varExpr = dynamic_cast<VariableExpr*>(node.getArgs()[0].get())) {
+                if (Symbol* s = m_currentScope->lookup(varExpr->getName())) s->isMoved = true;
+            }
+        }
         node.setInferredType(ResultType::get(okType, errType));
         return;
     }
@@ -2958,23 +3738,48 @@ void SemanticAnalyzer::visit(CallExpr& node) {
     if (m_genericFunctions.count(node.getCallee())) {
         std::vector<std::string> typeArgs = node.getTypeArgs();
         if (typeArgs.empty()) {
-            error(node.getSpan(), "generic function '" + node.getCallee() + "' requires explicit type arguments");
-            node.setInferredType(Type::getError());
-            return;
+            for (auto& arg : node.getArgs()) {
+                arg->accept(*this);
+            }
+            const FunctionDecl* genDecl = m_genericFunctions[node.getCallee()];
+            if (!inferTypeArgsFromParams(genDecl->getTypeParams(), genDecl->getParams(), node.getArgs(), typeArgs)) {
+                error(node.getSpan(), "cannot infer type arguments for generic function '" + node.getCallee() + "'; please specify explicit type arguments");
+                node.setInferredType(Type::getError());
+                return;
+            }
         }
         instantiateGenericFunction(node.getCallee(), typeArgs, node.getSpan());
         std::string mangledName = getMangledFunctionName(node.getCallee(), typeArgs);
         node.setCallee(mangledName);
     }
 
-    const Symbol* sym = m_globalScope.lookup(node.getCallee());
+    const Symbol* sym = m_currentScope ? m_currentScope->lookup(node.getCallee()) : m_globalScope.lookup(node.getCallee());
     if (!sym) {
         error(node.getSpan(), "call to undeclared function '" + node.getCallee() + "'");
         node.setInferredType(Type::getError());
         return;
     }
 
-    const auto* fnType = dynamic_cast<const FunctionType*>(sym->type.get());
+    if (!m_closureStack.empty() && sym->kind == SymbolKind::Variable) {
+        auto& ctx = m_closureStack.back();
+        bool definedInsideClosure = false;
+        for (Scope* s = m_currentScope; s && s != ctx.outerScope; s = s->getParent()) {
+            if (s->lookupCurrent(node.getCallee())) {
+                definedInsideClosure = true;
+                break;
+            }
+        }
+        if (!definedInsideClosure && ctx.outerScope && ctx.outerScope->lookup(node.getCallee()) &&
+            !ctx.capturedNames.count(node.getCallee())) {
+            ctx.capturedNames.insert(node.getCallee());
+            ctx.captures.push_back(ClosureCapture{node.getCallee(), sym->type});
+        }
+    }
+
+    const FunctionType* fnType = dynamic_cast<const FunctionType*>(sym->type.get());
+    if (!fnType && sym->type && sym->type->isClosure()) {
+        fnType = static_cast<const ClosureType*>(sym->type.get())->getFunctionType().get();
+    }
     if (!fnType) {
         error(node.getSpan(), "'" + node.getCallee() + "' is not a function");
         node.setInferredType(Type::getError());
@@ -3139,7 +3944,156 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
             node.setInferredType(Type::getI64());
             return;
         }
+        if (node.getMethodName() == "is_empty") {
+            if (!node.getArgs().empty()) {
+                error(node.getSpan(), "method 'is_empty' on string expects 0 arguments");
+            }
+            node.setInferredType(Type::getBool());
+            return;
+        }
+        if (node.getMethodName() == "as_ptr") {
+            if (!node.getArgs().empty()) {
+                error(node.getSpan(), "method 'as_ptr' on string expects 0 arguments");
+            }
+            node.setInferredType(PointerType::get(Type::getU8()));
+            return;
+        }
+        if (node.getMethodName() == "as_bytes") {
+            if (!node.getArgs().empty()) {
+                error(node.getSpan(), "method 'as_bytes' on string expects 0 arguments");
+            }
+            node.setInferredType(SliceType::get(Type::getU8()));
+            return;
+        }
         error(node.getSpan(), "string has no method named '" + node.getMethodName() + "'");
+        node.setInferredType(Type::getError());
+        return;
+    }
+
+    if (recvType->isStringBuf()) {
+        const std::string& m = node.getMethodName();
+        for (auto& a : node.getArgs()) {
+            a->accept(*this);
+        }
+        if (m == "as_str") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'as_str' expects 0 arguments");
+            node.setInferredType(Type::getString());
+            return;
+        }
+        if (m == "as_ptr") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'as_ptr' expects 0 arguments");
+            node.setInferredType(PointerType::get(Type::getU8()));
+            return;
+        }
+        if (m == "as_bytes") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'as_bytes' expects 0 arguments");
+            node.setInferredType(SliceType::get(Type::getU8()));
+            return;
+        }
+        if (m == "len" || m == "cap") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method '" + m + "' expects 0 arguments");
+            node.setInferredType(Type::getI64());
+            return;
+        }
+        if (m == "is_empty") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'is_empty' expects 0 arguments");
+            node.setInferredType(Type::getBool());
+            return;
+        }
+        if (m == "clear") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'clear' expects 0 arguments");
+            node.setInferredType(Type::getVoid());
+            return;
+        }
+        if (m == "clone") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'clone' expects 0 arguments");
+            node.setInferredType(Type::getStringBuf());
+            return;
+        }
+        if (m == "destroy") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'destroy' expects 0 arguments");
+            if (auto* varExpr = dynamic_cast<VariableExpr*>(&node.getReceiver())) {
+                if (Symbol* sym = m_currentScope->lookup(varExpr->getName())) {
+                    sym->isMoved = true;
+                }
+            }
+            node.setInferredType(Type::getVoid());
+            return;
+        }
+        if (m == "push_str" || m == "push_byte" || m == "push_char" || m == "push_i32" ||
+            m == "push_i64" || m == "push_f64" || m == "push_bool") {
+            if (node.getArgs().size() != 1) {
+                error(node.getSpan(), "method '" + m + "' on StringBuf expects 1 argument");
+            } else {
+                auto at = node.getArgs()[0]->getInferredType();
+                if (at && !at->isError()) {
+                    if (m == "push_str" && !at->isString()) error(node.getArgs()[0]->getSpan(), "expected string argument");
+                    else if ((m == "push_byte" || m == "push_char" || m == "push_i32" || m == "push_i64") && !at->isInteger()) error(node.getArgs()[0]->getSpan(), "expected integer argument");
+                    else if (m == "push_f64" && !at->isFloatingPoint() && !at->isInteger()) error(node.getArgs()[0]->getSpan(), "expected numeric argument");
+                    else if (m == "push_bool" && !at->isBoolean()) error(node.getArgs()[0]->getSpan(), "expected bool argument");
+                }
+            }
+            node.setInferredType(Type::getVoid());
+            return;
+        }
+        error(node.getSpan(), "StringBuf has no method named '" + m + "'");
+        node.setInferredType(Type::getError());
+        return;
+    }
+
+    if (recvType->isFmtBuf()) {
+        const std::string& m = node.getMethodName();
+        for (auto& a : node.getArgs()) {
+            a->accept(*this);
+        }
+        if (m == "as_str") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'as_str' expects 0 arguments");
+            node.setInferredType(Type::getString());
+            return;
+        }
+        if (m == "as_ptr") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'as_ptr' expects 0 arguments");
+            node.setInferredType(PointerType::get(Type::getU8()));
+            return;
+        }
+        if (m == "as_bytes") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'as_bytes' expects 0 arguments");
+            node.setInferredType(SliceType::get(Type::getU8()));
+            return;
+        }
+        if (m == "len" || m == "cap") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method '" + m + "' expects 0 arguments");
+            node.setInferredType(Type::getI64());
+            return;
+        }
+        if (m == "is_empty") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'is_empty' expects 0 arguments");
+            node.setInferredType(Type::getBool());
+            return;
+        }
+        if (m == "clear") {
+            if (!node.getArgs().empty()) error(node.getSpan(), "method 'clear' expects 0 arguments");
+            node.setInferredType(Type::getVoid());
+            return;
+        }
+        if (m == "push_str" || m == "push_cstr" || m == "push_byte" ||
+            m == "push_i32" || m == "push_i64" || m == "push_f64" || m == "push_bool") {
+            if (node.getArgs().size() != 1) {
+                error(node.getSpan(), "method '" + m + "' on FmtBuf expects 1 argument");
+            } else {
+                auto at = node.getArgs()[0]->getInferredType();
+                if (at && !at->isError()) {
+                    if (m == "push_str" && !at->isString()) error(node.getArgs()[0]->getSpan(), "expected string argument");
+                    else if (m == "push_cstr" && !at->isPointer()) error(node.getArgs()[0]->getSpan(), "expected *u8 argument");
+                    else if ((m == "push_byte" || m == "push_i32" || m == "push_i64") && !at->isInteger()) error(node.getArgs()[0]->getSpan(), "expected integer argument");
+                    else if (m == "push_f64" && !at->isFloatingPoint() && !at->isInteger()) error(node.getArgs()[0]->getSpan(), "expected numeric argument");
+                    else if (m == "push_bool" && !at->isBoolean()) error(node.getArgs()[0]->getSpan(), "expected bool argument");
+                }
+            }
+            node.setInferredType(Type::getVoid());
+            return;
+        }
+        error(node.getSpan(), "FmtBuf has no method named '" + m + "'");
         node.setInferredType(Type::getError());
         return;
     }
@@ -3154,10 +4108,17 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
                 node.setInferredType(Type::getError());
                 return;
             }
+            auto savedExpected = m_expectedType;
+            m_expectedType = elemType;
             node.getArgs()[0]->accept(*this);
+            m_expectedType = savedExpected;
             auto argType = node.getArgs()[0]->getInferredType();
             if (argType && !argType->isError() && elemType && !isAssignable(*argType, *elemType)) {
                 error(node.getArgs()[0]->getSpan(), "type mismatch in Vec::push: expected '" + elemType->toString() + "', found '" + argType->toString() + "'");
+            } else if (argType && argType->isMoveOnly()) {
+                if (auto* varExpr = dynamic_cast<VariableExpr*>(node.getArgs()[0].get())) {
+                    if (Symbol* s = m_currentScope->lookup(varExpr->getName())) s->isMoved = true;
+                }
             }
             node.setInferredType(Type::getVoid());
             return;
@@ -3201,6 +4162,45 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
         return;
     }
 
+    if (recvType->isOption()) {
+        auto optType = std::static_pointer_cast<OptionType>(recvType);
+        if (node.getMethodName() == "is_some" || node.getMethodName() == "is_none") {
+            if (!node.getArgs().empty()) {
+                error(node.getSpan(), "method '" + node.getMethodName() + "' on Option expects 0 arguments");
+            }
+            node.setInferredType(Type::getBool());
+            return;
+        }
+        if (node.getMethodName() == "unwrap") {
+            if (!node.getArgs().empty()) {
+                error(node.getSpan(), "method 'unwrap' on Option expects 0 arguments");
+            }
+            node.setInferredType(optType->getValueType());
+            return;
+        }
+        if (node.getMethodName() == "unwrap_or") {
+            if (node.getArgs().size() != 1) {
+                error(node.getSpan(), "method 'unwrap_or' on Option expects 1 argument");
+            } else {
+                auto savedExpected = m_expectedType;
+                m_expectedType = optType->getValueType();
+                node.getArgs()[0]->accept(*this);
+                m_expectedType = savedExpected;
+                auto defType = node.getArgs()[0]->getInferredType();
+                if (defType && !defType->isError() && optType->getValueType() && !optType->getValueType()->isVoid() &&
+                    !isAssignable(*defType, *optType->getValueType())) {
+                    error(node.getArgs()[0]->getSpan(), "type mismatch in Option::unwrap_or: expected '" +
+                          optType->getValueType()->toString() + "', found '" + defType->toString() + "'");
+                }
+            }
+            node.setInferredType(optType->getValueType());
+            return;
+        }
+        error(node.getSpan(), "Option has no method named '" + node.getMethodName() + "'");
+        node.setInferredType(Type::getError());
+        return;
+    }
+
     if (recvType->isResult()) {
         auto resType = std::static_pointer_cast<ResultType>(recvType);
         if (node.getMethodName() == "is_ok" || node.getMethodName() == "is_err") {
@@ -3217,16 +4217,36 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
             node.setInferredType(resType->getOkType());
             return;
         }
+        if (node.getMethodName() == "unwrap_err") {
+            if (!node.getArgs().empty()) {
+                error(node.getSpan(), "method 'unwrap_err' on Result expects 0 arguments");
+            }
+            node.setInferredType(resType->getErrType());
+            return;
+        }
+        if (node.getMethodName() == "unwrap_or") {
+            if (node.getArgs().size() != 1) {
+                error(node.getSpan(), "method 'unwrap_or' on Result expects 1 argument");
+            } else {
+                auto savedExpected = m_expectedType;
+                m_expectedType = resType->getOkType();
+                node.getArgs()[0]->accept(*this);
+                m_expectedType = savedExpected;
+                auto defType = node.getArgs()[0]->getInferredType();
+                if (defType && !defType->isError() && resType->getOkType() && !resType->getOkType()->isVoid() &&
+                    !isAssignable(*defType, *resType->getOkType())) {
+                    error(node.getArgs()[0]->getSpan(), "type mismatch in Result::unwrap_or: expected '" +
+                          resType->getOkType()->toString() + "', found '" + defType->toString() + "'");
+                }
+            }
+            node.setInferredType(resType->getOkType());
+            return;
+        }
         if (node.getMethodName() == "destroy") {
             if (!node.getArgs().empty()) {
                 error(node.getSpan(), "method 'destroy' on Result expects 0 arguments");
             }
-            if (auto* varExpr = dynamic_cast<VariableExpr*>(&node.getReceiver())) {
-                Symbol* sym = m_currentScope->lookup(varExpr->getName());
-                if (sym) {
-                    sym->isMoved = true;
-                }
-            }
+            m_diagnostics.emit(Diagnostic::makeWarning(node.getSpan(), "'Result::destroy()' is deprecated; Result<T, E> is a value type"));
             node.setInferredType(Type::getVoid());
             return;
         }
@@ -3251,6 +4271,38 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
     }
 
     if (!recvType->isClass()) {
+        if (recvType->isStruct() || (recvType->isPointer() && std::static_pointer_cast<PointerType>(recvType)->getPointeeType() && std::static_pointer_cast<PointerType>(recvType)->getPointeeType()->isStruct())) {
+            auto st = recvType->isStruct()
+                ? std::static_pointer_cast<StructType>(recvType)
+                : std::static_pointer_cast<StructType>(std::static_pointer_cast<PointerType>(recvType)->getPointeeType());
+            if (const auto* field = st->findMember(node.getMethodName())) {
+                const FunctionType* fTy = nullptr;
+                if (field->type && field->type->isFunction()) {
+                    fTy = static_cast<const FunctionType*>(field->type.get());
+                } else if (field->type && field->type->isClosure()) {
+                    fTy = static_cast<const ClosureType*>(field->type.get())->getFunctionType().get();
+                }
+                if (fTy) {
+                    const auto& pTypes = fTy->getParamTypes();
+                    if (node.getArgs().size() != pTypes.size()) {
+                        error(node.getSpan(), "callable field '" + node.getMethodName() + "' expects " +
+                              std::to_string(pTypes.size()) + " argument(s), found " + std::to_string(node.getArgs().size()));
+                    }
+                    for (size_t i = 0; i < node.getArgs().size(); ++i) {
+                        auto savedExp = m_expectedType;
+                        if (i < pTypes.size()) m_expectedType = pTypes[i];
+                        node.getArgs()[i]->accept(*this);
+                        m_expectedType = savedExp;
+                        auto aTy = node.getArgs()[i]->getInferredType();
+                        if (i < pTypes.size() && aTy && !aTy->isError() && pTypes[i] && !isAssignable(*aTy, *pTypes[i])) {
+                            error(node.getArgs()[i]->getSpan(), "argument type mismatch: expected '" + pTypes[i]->toString() + "', found '" + aTy->toString() + "'");
+                        }
+                    }
+                    node.setInferredType(fTy->getReturnType());
+                    return;
+                }
+            }
+        }
         error(node.getSpan(), "cannot call method '" + node.getMethodName() + "' on non-class/non-interface type '" + recvType->toString() + "'");
         node.setInferredType(Type::getError());
         return;
@@ -3258,6 +4310,53 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
 
     auto classType = std::static_pointer_cast<ClassType>(recvType);
     const auto* methodInfo = classType->findMethod(node.getMethodName());
+    if (!methodInfo) {
+        if (const auto* field = classType->findMember(node.getMethodName())) {
+            const FunctionType* fTy = nullptr;
+            if (field->type && field->type->isFunction()) {
+                fTy = static_cast<const FunctionType*>(field->type.get());
+            } else if (field->type && field->type->isClosure()) {
+                fTy = static_cast<const ClosureType*>(field->type.get())->getFunctionType().get();
+            }
+            if (fTy) {
+                const auto& pTypes = fTy->getParamTypes();
+                for (size_t i = 0; i < node.getArgs().size(); ++i) {
+                    auto savedExp = m_expectedType;
+                    if (i < pTypes.size()) m_expectedType = pTypes[i];
+                    node.getArgs()[i]->accept(*this);
+                    m_expectedType = savedExp;
+                }
+                node.setInferredType(fTy->getReturnType());
+                return;
+            }
+        }
+        auto clsIt = m_classDecls.find(classType->getName());
+        if (clsIt != m_classDecls.end()) {
+            const FunctionDecl* genMethod = nullptr;
+            for (const auto& m : clsIt->second->getMethods()) {
+                if (m->isGeneric() && m->getName() == node.getMethodName()) {
+                    genMethod = m.get();
+                    break;
+                }
+            }
+            if (genMethod) {
+                std::vector<std::string> typeArgs = node.getTypeArgs();
+                if (typeArgs.empty()) {
+                    for (auto& arg : node.getArgs()) {
+                        arg->accept(*this);
+                    }
+                    if (!inferTypeArgsFromParams(genMethod->getTypeParams(), genMethod->getParams(), node.getArgs(), typeArgs)) {
+                        error(node.getSpan(), "cannot infer type arguments for generic method '" + node.getMethodName() + "'");
+                        node.setInferredType(Type::getError());
+                        return;
+                    }
+                }
+                std::string mangledMethod = instantiateGenericMethod(classType->getName(), classType, genMethod, typeArgs, node.getSpan());
+                node.setMethodName(mangledMethod);
+                methodInfo = classType->findMethod(mangledMethod);
+            }
+        }
+    }
     if (!methodInfo) {
         error(node.getSpan(), "class '" + classType->getName() + "' has no method named '" + node.getMethodName() + "'");
         node.setInferredType(Type::getError());
@@ -3322,6 +4421,9 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
         node.setInferredType(methodInfo->returnType);
         return;
     } else if (classType->getName() == "PDOStatement") {
+        for (auto& arg : node.getArgs()) {
+            arg->accept(*this);
+        }
         if (node.getMethodName() == "execute" || node.getMethodName() == "fetch" || node.getMethodName() == "fetchAll") {
             if (node.getArgs().size() > 1) {
                 error(node.getSpan(), "method '" + node.getMethodName() + "' expects 0 or 1 argument(s), but got " + std::to_string(node.getArgs().size()));
@@ -3334,6 +4436,9 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
         node.setInferredType(methodInfo->returnType);
         return;
     } else if (classType->getName() == "PDO") {
+        for (auto& arg : node.getArgs()) {
+            arg->accept(*this);
+        }
         if (node.getMethodName() == "lastInsertId") {
             if (node.getArgs().size() > 1) {
                 error(node.getSpan(), "method '" + node.getMethodName() + "' expects 0 or 1 argument(s), but got " + std::to_string(node.getArgs().size()));
@@ -3455,6 +4560,15 @@ void SemanticAnalyzer::visit(NewExpr& node) {
         return;
     }
 
+    auto anglePos = className.find('<');
+    if (anglePos != std::string::npos && className.back() == '>') {
+        auto resolved = resolveType(className);
+        if (resolved && resolved->isClass()) {
+            std::string mangled = std::static_pointer_cast<ClassType>(resolved)->getName();
+            node.setClassName(mangled);
+        }
+    }
+
     const Symbol* sym = m_currentScope->lookup(node.getClassName());
     if (!sym || !sym->type || !sym->type->isClass()) {
         error(node.getSpan(), "unknown class '" + node.getClassName() + "'");
@@ -3548,6 +4662,14 @@ void SemanticAnalyzer::visit(TryPropagateExpr& node) {
         auto resType = std::static_pointer_cast<ResultType>(innerType);
         if (m_currentFunctionReturnType && !m_currentFunctionReturnType->isResult()) {
             error(node.getSpan(), "the '?' operator can only be applied to a Result in a function that returns Result (enclosing function returns '" + m_currentFunctionReturnType->toString() + "')", "E0277");
+        } else if (m_currentFunctionReturnType && m_currentFunctionReturnType->isResult()) {
+            auto outerRes = std::static_pointer_cast<ResultType>(m_currentFunctionReturnType);
+            if (resType->getErrType() && outerRes->getErrType() &&
+                !resType->getErrType()->isVoid() && !outerRes->getErrType()->isVoid() &&
+                !isAssignable(*resType->getErrType(), *outerRes->getErrType())) {
+                error(node.getSpan(), "incompatible error type for '?': cannot convert '" +
+                      resType->getErrType()->toString() + "' to '" + outerRes->getErrType()->toString() + "'", "E0277");
+            }
         }
         node.setInferredType(resType->getOkType());
         return;
@@ -3605,6 +4727,22 @@ void SemanticAnalyzer::visit(MatchExpr& node) {
                         }
                     }
                 }
+            } else if (pat->kind == PatternKind::Variant && pat->subPatterns.empty()) {
+                if (condType->isEnum()) {
+                    auto enumType = std::static_pointer_cast<EnumType>(condType);
+                    std::string varName = pat->name;
+                    auto sep = varName.find("::");
+                    if (sep != std::string::npos) {
+                        std::string prefix = varName.substr(0, sep);
+                        varName = varName.substr(sep + 2);
+                        if (prefix != enumType->getName()) {
+                            error(pat->span, "mismatched enum type in match pattern: expected '" + enumType->getName() + "', found '" + prefix + "'");
+                        }
+                    }
+                    if (!enumType->findVariant(varName)) {
+                        error(pat->span, "enum '" + enumType->getName() + "' has no variant named '" + varName + "'");
+                    }
+                }
             } else if (pat->kind == PatternKind::Literal && pat->literal) {
                 pat->literal->accept(*this);
             }
@@ -3644,6 +4782,71 @@ void SemanticAnalyzer::visit(SizeofExpr& node) {
         return;
     }
     node.setInferredType(Type::getI64());
+}
+
+void SemanticAnalyzer::visit(ClosureExpr& node) {
+    std::vector<std::shared_ptr<Type>> paramTypes;
+    for (const auto& p : node.getParams()) {
+        auto pt = resolveType(p.type);
+        if (!pt) {
+            error(p.span, "unknown type '" + p.type + "' for closure parameter '" + p.name + "'");
+            pt = Type::getError();
+        }
+        paramTypes.push_back(pt);
+    }
+
+    auto retType = resolveType(node.getReturnType());
+    if (!retType) {
+        error(node.getSpan(), "unknown return type '" + node.getReturnType() + "' in closure");
+        retType = Type::getError();
+    }
+
+    ClosureCaptureContext ctx;
+    ctx.outerScope = m_currentScope;
+    m_closureStack.push_back(std::move(ctx));
+
+    Scope closureScope(m_currentScope);
+    auto* savedScope = m_currentScope;
+    auto savedRetType = m_currentFunctionReturnType;
+    auto savedClass = m_currentClass;
+    bool savedMut = m_currentMethodMutatesThis;
+    auto savedExpected = m_expectedType;
+
+    m_currentScope = &closureScope;
+    m_currentFunctionReturnType = retType;
+    m_currentClass = nullptr;
+    m_currentMethodMutatesThis = false;
+    m_expectedType = nullptr;
+
+    for (size_t i = 0; i < node.getParams().size(); ++i) {
+        const auto& p = node.getParams()[i];
+        closureScope.define(Symbol::makeVariable(p.name, paramTypes[i], false, p.span));
+    }
+
+    node.getBody().accept(*this);
+
+    if (!retType->isVoid() && !retType->isError()) {
+        if (!checkReturns(node.getBody())) {
+            error(node.getSpan(), "not all code paths return a value in closure");
+        }
+    }
+
+    m_currentScope = savedScope;
+    m_currentFunctionReturnType = savedRetType;
+    m_currentClass = savedClass;
+    m_currentMethodMutatesThis = savedMut;
+    m_expectedType = savedExpected;
+
+    auto captures = std::move(m_closureStack.back().captures);
+    m_closureStack.pop_back();
+    node.setCaptures(captures);
+
+    auto fnType = FunctionType::get(retType, std::move(paramTypes));
+    if (captures.empty()) {
+        node.setInferredType(fnType);
+    } else {
+        node.setInferredType(ClosureType::get(fnType));
+    }
 }
 
 } // namespace sph

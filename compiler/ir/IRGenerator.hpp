@@ -23,6 +23,8 @@ public:
 
     [[nodiscard]] const SourceLocation& getCurrentLoc() const noexcept { return m_currentLoc; }
     void setCurrentLoc(SourceLocation loc) noexcept { m_currentLoc = loc; }
+    void setBoundsCheck(bool enabled) noexcept { m_boundsCheck = enabled; }
+    [[nodiscard]] bool isBoundsCheckEnabled() const noexcept { return m_boundsCheck; }
 
     void visit(IntegerLiteralExpr& node) override;
     void visit(FloatLiteralExpr& node) override;
@@ -59,6 +61,7 @@ public:
     void visit(MatchExpr& node) override;
     void visit(TryPropagateExpr& node) override;
     void visit(SizeofExpr& node) override;
+    void visit(ClosureExpr& node) override;
 
     void visit(VarDeclStmt& node) override;
     void visit(ReturnStmt& node) override;
@@ -91,6 +94,12 @@ private:
     void setVariable(const std::string& name, std::shared_ptr<IRValue> slot);
     [[nodiscard]] std::shared_ptr<IRValue> getVariable(const std::string& name) const;
     std::shared_ptr<IRValue> coerceToInterface(std::shared_ptr<IRValue> val, const std::shared_ptr<Type>& targetType);
+    static bool isValueAggregate(const std::shared_ptr<Type>& type) noexcept;
+    std::shared_ptr<IRValue> emitLValueAddress(ExprAST& expr);
+    std::shared_ptr<IRValue> emitBaseForMemberOrIndex(ExprAST& baseExpr);
+    void emitAggregateCopy(std::shared_ptr<IRValue> dstPtr, std::shared_ptr<IRValue> srcPtr, const std::shared_ptr<Type>& type);
+    std::shared_ptr<IRValue> coerceToClosure(std::shared_ptr<IRValue> fnVal, const std::shared_ptr<ClosureType>& closureType);
+    void emitFunctionReturnCleanups(const std::string& returnedVarName);
     std::shared_ptr<IRValue> boxToDynamic(std::shared_ptr<IRValue> val);
     std::shared_ptr<IRValue> unboxFromDynamic(std::shared_ptr<IRValue> val, const std::shared_ptr<Type>& targetType);
     void executeDeferredInCurrentScope();
@@ -98,20 +107,57 @@ private:
     std::shared_ptr<IRValue> emitArenaAlloc(std::shared_ptr<IRValue> arenaVal, ExprAST& valueExpr);
     void emitInst(std::shared_ptr<IRInstruction> inst);
 
+    std::shared_ptr<IRValue> makeStringSlice(std::shared_ptr<IRValue> ptrVal, std::shared_ptr<IRValue> lenVal);
+    std::shared_ptr<IRValue> makeStringSliceFromLiteral(const std::string& text);
+    std::shared_ptr<IRValue> extractStringPtr(std::shared_ptr<IRValue> strVal);
+    std::shared_ptr<IRValue> extractStringLen(std::shared_ptr<IRValue> strVal);
+
+    void emitDropForValue(std::shared_ptr<IRValue> valOrSlot, const std::shared_ptr<Type>& type, bool isSlotPtr = true);
+    void registerCleanupVar(const std::string& name, std::shared_ptr<IRValue> slot, const std::shared_ptr<Type>& type);
+    void markVarMoved(const std::string& name);
+    void resetVarLive(const std::string& name, bool live);
+    void emitDropVarIfLive(const std::string& name);
+    void emitCleanupsDownTo(size_t targetDepth);
+    void trackTempDrop(std::shared_ptr<IRValue> val, const std::shared_ptr<Type>& type);
+    void consumeTempDrop(const std::shared_ptr<IRValue>& val);
+    void flushTempDrops();
+    void emitFormatCall(CallExpr& node);
+    [[nodiscard]] std::string getFilenameForLoc(const SourceLocation& loc) const;
+    void emitNullCheck(const std::shared_ptr<IRValue>& ptrVal, const SourceSpan& span);
+    void emitBoundsCheck(std::shared_ptr<IRValue> idxVal, std::shared_ptr<IRValue> lenVal, const SourceSpan& span);
+
     std::unique_ptr<IRModule> m_module;
     IRFunction* m_currentFunction = nullptr;
     IRBasicBlock* m_currentBlock = nullptr;
     std::shared_ptr<IRValue> m_lastValue;
     size_t m_tempCounter = 0;
     SourceLocation m_currentLoc;
+    bool m_boundsCheck = false;
+    std::unordered_map<uint32_t, std::string> m_sourceFilenames;
+
+    struct CleanupEntry {
+        enum class Kind { Defer, Var };
+        Kind kind = Kind::Defer;
+        StmtAST* deferStmt = nullptr;
+        std::string varName;
+        std::shared_ptr<IRValue> slot;
+        std::shared_ptr<Type> type;
+        std::shared_ptr<IRValue> dropFlag;
+    };
+    struct PendingTempDrop {
+        std::shared_ptr<IRValue> val;
+        std::shared_ptr<Type> type;
+        bool isSlotPtr = true;
+    };
 
     std::unordered_map<std::string, std::shared_ptr<Type>> m_types;
     std::unordered_map<std::string, std::vector<std::shared_ptr<Type>>> m_functionParamTypes;
     std::unordered_map<std::string, std::vector<bool>> m_functionParamByRef;
+    std::unordered_map<std::string, std::shared_ptr<Type>> m_externFunctions;
     std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> m_enumVariants;
     std::vector<std::unordered_map<std::string, std::shared_ptr<IRValue>>> m_variableScopes;
-    std::vector<std::unordered_set<std::string>> m_activeBoxes;
-    std::vector<std::vector<StmtAST*>> m_deferredStmts;
+    std::vector<std::vector<CleanupEntry>> m_cleanupScopes;
+    std::vector<PendingTempDrop> m_pendingTempDrops;
     std::vector<std::shared_ptr<IRValue>> m_activeExceptionFrames;
     std::unordered_set<std::string> m_byRefVars;
     std::unordered_set<std::string> m_asyncFunctions;
@@ -119,6 +165,7 @@ private:
     struct LoopContext {
         IRBasicBlock* continueBlock;
         IRBasicBlock* breakBlock;
+        size_t scopeDepth = 0;
     };
     std::vector<LoopContext> m_loopStack;
 };

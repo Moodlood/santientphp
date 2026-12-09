@@ -11,6 +11,13 @@ namespace sph {
 
 class Type;
 
+struct Parameter {
+    std::string name;
+    std::string type;
+    SourceSpan span;
+    bool isByRef = false;
+};
+
 class ExprAST : public ASTNode {
 public:
     explicit ExprAST(SourceSpan span) : ASTNode(span) {}
@@ -278,6 +285,11 @@ public:
     ArrayLiteralExpr(std::vector<Element> elements, SourceSpan span)
         : ExprAST(span), m_elements(std::move(elements)) {}
 
+    ArrayLiteralExpr(std::unique_ptr<ExprAST> repeatVal, size_t repeatCount, SourceSpan span)
+        : ExprAST(span), m_repeatCount(repeatCount), m_hasRepeat(true) {
+        m_elements.push_back(Element{nullptr, std::move(repeatVal)});
+    }
+
     ArrayLiteralExpr(std::vector<std::unique_ptr<ExprAST>> elements, SourceSpan span)
         : ExprAST(span) {
         m_elements.reserve(elements.size());
@@ -288,11 +300,15 @@ public:
 
     [[nodiscard]] const std::vector<Element>& getElements() const noexcept { return m_elements; }
     [[nodiscard]] std::vector<Element>& getElements() noexcept { return m_elements; }
+    [[nodiscard]] bool hasRepeatCount() const noexcept { return m_hasRepeat; }
+    [[nodiscard]] size_t getRepeatCount() const noexcept { return m_repeatCount; }
 
     void accept(ASTVisitor& visitor) override { visitor.visit(*this); }
 
 private:
     std::vector<Element> m_elements;
+    size_t m_repeatCount = 0;
+    bool m_hasRepeat = false;
 };
 
 class IndexExpr : public ExprAST {
@@ -377,6 +393,12 @@ public:
 class MethodCallExpr : public ExprAST {
 public:
     MethodCallExpr(std::unique_ptr<ExprAST> receiver, std::string methodName,
+                   std::vector<std::string> typeArgs,
+                   std::vector<std::unique_ptr<ExprAST>> args, SourceSpan span)
+        : ExprAST(span), m_receiver(std::move(receiver)), m_methodName(std::move(methodName)),
+          m_typeArgs(std::move(typeArgs)), m_args(std::move(args)) {}
+
+    MethodCallExpr(std::unique_ptr<ExprAST> receiver, std::string methodName,
                    std::vector<std::unique_ptr<ExprAST>> args, SourceSpan span)
         : ExprAST(span), m_receiver(std::move(receiver)), m_methodName(std::move(methodName)),
           m_args(std::move(args)) {}
@@ -384,6 +406,9 @@ public:
     [[nodiscard]] const ExprAST& getReceiver() const noexcept { return *m_receiver; }
     [[nodiscard]] ExprAST& getReceiver() noexcept { return *m_receiver; }
     [[nodiscard]] const std::string& getMethodName() const noexcept { return m_methodName; }
+    void setMethodName(std::string name) noexcept { m_methodName = std::move(name); }
+    [[nodiscard]] const std::vector<std::string>& getTypeArgs() const noexcept { return m_typeArgs; }
+    [[nodiscard]] bool hasTypeArgs() const noexcept { return !m_typeArgs.empty(); }
     [[nodiscard]] const std::vector<std::unique_ptr<ExprAST>>& getArgs() const noexcept { return m_args; }
     [[nodiscard]] std::vector<std::unique_ptr<ExprAST>>& getArgs() noexcept { return m_args; }
 
@@ -392,6 +417,7 @@ public:
 private:
     std::unique_ptr<ExprAST> m_receiver;
     std::string m_methodName;
+    std::vector<std::string> m_typeArgs;
     std::vector<std::unique_ptr<ExprAST>> m_args;
 };
 
@@ -595,6 +621,7 @@ public:
         : ExprAST(span), m_className(std::move(className)), m_args(std::move(args)) {}
 
     [[nodiscard]] const std::string& getClassName() const noexcept { return m_className; }
+    void setClassName(std::string name) noexcept { m_className = std::move(name); }
     [[nodiscard]] const std::vector<std::unique_ptr<ExprAST>>& getArgs() const noexcept { return m_args; }
     [[nodiscard]] std::vector<std::unique_ptr<ExprAST>>& getArgs() noexcept { return m_args; }
 
@@ -692,6 +719,33 @@ public:
 
 private:
     std::string m_typeName;
+};
+
+struct ClosureCapture {
+    std::string name;
+    std::shared_ptr<Type> type;
+};
+
+class ClosureExpr : public ExprAST {
+public:
+    ClosureExpr(std::vector<Parameter> params, std::string returnType,
+                std::unique_ptr<BlockStmt> body, SourceSpan span);
+    ~ClosureExpr() override;
+
+    [[nodiscard]] const std::vector<Parameter>& getParams() const noexcept { return m_params; }
+    [[nodiscard]] const std::string& getReturnType() const noexcept { return m_returnType; }
+    [[nodiscard]] const BlockStmt& getBody() const noexcept { return *m_body; }
+    [[nodiscard]] BlockStmt& getBody() noexcept { return *m_body; }
+    [[nodiscard]] const std::vector<ClosureCapture>& getCaptures() const noexcept { return m_captures; }
+    void setCaptures(std::vector<ClosureCapture> captures) noexcept { m_captures = std::move(captures); }
+
+    void accept(ASTVisitor& visitor) override { visitor.visit(*this); }
+
+private:
+    std::vector<Parameter> m_params;
+    std::string m_returnType;
+    std::unique_ptr<BlockStmt> m_body;
+    std::vector<ClosureCapture> m_captures;
 };
 
 } // namespace sph

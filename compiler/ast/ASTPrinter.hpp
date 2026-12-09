@@ -47,6 +47,7 @@ public:
     void visit(MatchExpr& node) override;
     void visit(TryPropagateExpr& node) override;
     void visit(SizeofExpr& node) override;
+    void visit(ClosureExpr& node) override;
 
     void visit(VarDeclStmt& node) override;
     void visit(ReturnStmt& node) override;

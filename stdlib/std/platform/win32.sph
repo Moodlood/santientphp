@@ -1,0 +1,30 @@
+<?php
+
+// SantientPHP Platform Module: Generic Window, Canvas, & OpenGL Context Bindings
+
+extern "C" fn sph_gui_window_create(title: string, width: i32, height: i32): *void;
+extern "C" fn sph_gui_window_show(hwnd: *void, show: i32): void;
+extern "C" fn sph_gui_window_set_title(hwnd: *void, title: string): void;
+extern "C" fn sph_gui_window_get_size(hwnd: *void, out_w: *i32, out_h: *i32): void;
+extern "C" fn sph_gui_window_set_size(hwnd: *void, width: i32, height: i32): void;
+extern "C" fn sph_gui_window_close(hwnd: *void): void;
+extern "C" fn sph_gui_window_is_open(hwnd: *void): i32;
+extern "C" fn sph_gui_window_destroy(hwnd: *void): void;
+extern "C" fn sph_gui_window_toggle_fullscreen(hwnd: *void): void;
+
+extern "C" fn sph_gui_pump_events(): i32;
+extern "C" fn sph_gui_run_event_loop(): void;
+extern "C" fn sph_gui_quit(): void;
+extern "C" fn sph_gui_is_running(): i32;
+
+extern "C" fn sph_canvas_create(hwnd: *void, width: i32, height: i32): *void;
+extern "C" fn sph_canvas_destroy(canvas: *void): void;
+extern "C" fn sph_canvas_get_pixels(canvas: *void): *u32;
+extern "C" fn sph_canvas_clear(canvas: *void, color: u32): void;
+extern "C" fn sph_canvas_present(canvas: *void): void;
+extern "C" fn sph_canvas_map_mouse(canvas: *void, cx: i32, cy: i32, ox: *i32, oy: *i32): void;
+
+extern "C" fn sph_gl_context_create(hwnd: *void): *void;
+extern "C" fn sph_gl_swap_buffers(hwnd: *void): void;
+extern "C" fn sph_gl_make_current(hwnd: *void, gl_ctx: *void): void;
+
