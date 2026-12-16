@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SantientPHP WebAssembly Playground</title>
+  <meta name="description" content="Compile and run SantientPHP (.sph) directly in your browser via WebAssembly and inspect generated x86_64 assembly, LLVM IR, and SPHIR.">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a href="#playground-main" class="skip-link">Skip to playground</a>
+
+  <header class="site-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">SPH</span>
+      <div>
+        <h1>SantientPHP WebAssembly Playground</h1>
+        <p class="brand-sub">Compile &amp; run <code>.sph</code> in-browser &bull; Inspect x86_64 Assembly, LLVM IR &amp; SPHIR</p>
+      </div>
+    </div>
+    <nav class="header-links" aria-label="Project links">
+      <span id="wasm-status" class="status-pill" data-state="loading" role="status" aria-live="polite">Loading sphc.wasm…</span>
+      <a href="https://github.com/Moodlood/santientphp" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="https://github.com/Moodlood/santientphp/blob/main/ROADMAP.md" target="_blank" rel="noopener noreferrer">v0.3.0 Roadmap</a>
+      <a href="https://github.com/Moodlood/santientphp/releases/latest" target="_blank" rel="noopener noreferrer">Download Native CLI</a>
+    </nav>
+  </header>
+
+  <main id="playground-main" class="workspace" tabindex="-1">
+    <section class="toolbar" aria-label="Compiler controls">
+      <div class="control-group">
+        <label for="preset-select">Example</label>
+        <select id="preset-select"></select>
+      </div>
+
+      <div class="control-group">
+        <label for="opt-select">Optimization</label>
+        <select id="opt-select">
+          <option value="0">-O0 (Unoptimized)</option>
+          <option value="1">-O1 (Mem2Reg + Escape)</option>
+          <option value="2">-O2 (Standard Release)</option>
+          <option value="3" selected>-O3 (Aggressive + Unroll)</option>
+        </select>
+      </div>
+
+      <div class="control-group">
+        <label for="target-select">x86_64 ABI Target</label>
+        <select id="target-select">
+          <option value="x86_64-linux" selected>x86_64-linux (SysV64)</option>
+          <option value="x86_64-windows">x86_64-windows (Win64)</option>
+        </select>
+      </div>
+
+      <label class="checkbox-inline" for="dynamic-toggle">
+        <input id="dynamic-toggle" type="checkbox">
+        <span>PHP Dynamic Mode</span>
+      </label>
+
+      <div class="toolbar-actions">
+        <button id="btn-format" type="button" class="btn">Format (sphc fmt)</button>
+        <button id="btn-share" type="button" class="btn">Share Link</button>
+        <button id="btn-run" type="button" class="btn btn-primary" disabled>Run (Ctrl+Enter)</button>
+      </div>
+    </section>
+
+    <div class="panes">
+      <section class="pane" aria-label="Source code editor">
+        <div class="pane-header">
+          <h2 class="pane-title">Source (<code>playground.sph</code>)</h2>
+          <span id="preset-description" class="preset-desc"></span>
+        </div>
+        <div class="editor-shell">
+          <pre id="line-numbers" class="line-numbers" aria-hidden="true">1</pre>
+          <textarea
+            id="code-editor"
+            class="code-editor"
+            aria-label="SantientPHP source code"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+          ></textarea>
+        </div>
+      </section>
+
+      <section class="pane" aria-label="Compiler and runtime output">
+        <div class="tablist" role="tablist" aria-label="Output views">
+          <button type="button" role="tab" id="tab-run" aria-selected="true" tabindex="0" data-panel="panel-run">Run Output</button>
+          <button type="button" role="tab" id="tab-asm" aria-selected="false" tabindex="-1" data-panel="panel-asm">x86_64 Assembly</button>
+          <button type="button" role="tab" id="tab-llvm" aria-selected="false" tabindex="-1" data-panel="panel-llvm">LLVM IR</button>
+          <button type="button" role="tab" id="tab-ir" aria-selected="false" tabindex="-1" data-panel="panel-ir">SPHIR</button>
+          <button type="button" role="tab" id="tab-ast" aria-selected="false" tabindex="-1" data-panel="panel-ast">AST</button>
+          <button type="button" role="tab" id="tab-diags" aria-selected="false" tabindex="-1" data-panel="panel-diags">Diagnostics (<span id="diag-count">0</span>)</button>
+        </div>
+
+        <div class="panel-host">
+          <div id="panel-run" role="tabpanel" aria-labelledby="tab-run" tabindex="0">
+            <div class="panel-inner">
+              <div id="run-metrics" class="run-metrics"></div>
+              <div id="exec-note" class="note-banner" hidden></div>
+              <pre id="stdout-output" class="code-output">Click "Run" (or press Ctrl+Enter) to compile and execute in WebAssembly.</pre>
+            </div>
+          </div>
+
+          <div id="panel-asm" role="tabpanel" aria-labelledby="tab-asm" hidden>
+            <div class="panel-inner">
+              <pre id="asm-output" class="code-output"></pre>
+            </div>
+          </div>
+
+          <div id="panel-llvm" role="tabpanel" aria-labelledby="tab-llvm" hidden>
+            <div class="panel-inner">
+              <pre id="llvm-output" class="code-output"></pre>
+            </div>
+          </div>
+
+          <div id="panel-ir" role="tabpanel" aria-labelledby="tab-ir" hidden>
+            <div class="panel-inner">
+              <pre id="ir-output" class="code-output"></pre>
+            </div>
+          </div>
+
+          <div id="panel-ast" role="tabpanel" aria-labelledby="tab-ast" hidden>
+            <div class="panel-inner">
+              <pre id="ast-output" class="code-output"></pre>
+            </div>
+          </div>
+
+          <div id="panel-diags" role="tabpanel" aria-labelledby="tab-diags" hidden>
+            <div class="panel-inner">
+              <ul id="diag-list" class="diag-list"></ul>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <span>Running real C++20 <code>sphc</code> compiler pipeline compiled to WebAssembly (Emscripten) + fuel-bounded SPHIR sandbox.</span>
+    <span><a href="https://github.com/Moodlood/santientphp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22" target="_blank" rel="noopener noreferrer">Contribute: Good First Issues</a></span>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
+

@@ -11,11 +11,43 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="compiler/"><img src="https://img.shields.io/badge/compiler-C%2B%2B20-00599C?logo=c%2B%2B" alt="C++20" /></a>
   <a href="docs/compiler/architecture.md"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg" alt="Platform" /></a>
+  <a href="https://moodlood.github.io/santientphp/"><img src="https://img.shields.io/badge/playground-Try%20in%20Browser%20(WASM)-8957e5?logo=webassembly" alt="Try in Browser (WASM)" /></a>
 </p>
 
 <p align="center">
   <strong>An independent, native-compiled programming language combining PHP developer ergonomics with bare-metal performance, memory safety, and zero-dependency GUI compilation.</strong>
 </p>
+
+<p align="center">
+  <a href="https://moodlood.github.io/santientphp/"><strong>Launch Interactive WebAssembly Playground &rarr;</strong></a> &nbsp;|&nbsp;
+  <a href="ROADMAP.md"><strong>v0.3.0 Public Roadmap</strong></a> &nbsp;|&nbsp;
+  <a href="https://github.com/Moodlood/santientphp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22"><strong>Good First Issues</strong></a>
+</p>
+
+---
+
+## See SantientPHP in Action
+
+### 1. Run & Inspect Native x86_64 Assembly (`sphc run` / `sphc inspect --asm`)
+
+<p align="center">
+  <img src="assets/demos/sphc_cli_run.gif" alt="SantientPHP sphc run and x86_64 assembly inspection demo" width="840" />
+</p>
+
+### 2. Real-Time IDE Diagnostics & Autocomplete (`sphc lsp`)
+
+<p align="center">
+  <img src="assets/demos/vscode_lsp_autocomplete.gif" alt="SantientPHP VS Code LSP autocomplete, hover, and live diagnostics demo" width="840" />
+</p>
+
+### 3. Zero-Dependency Native GUI Compilation (`sphc build --gui`)
+
+<p align="center">
+  <img src="assets/demos/native_gui_window.gif" alt="SantientPHP compiling and launching a zero-dependency native Win32 GUI window" width="840" />
+</p>
+
+> [!TIP]
+> **Test SantientPHP in under 30 seconds without cloning or compiling:** Open the [**WebAssembly Playground**](https://moodlood.github.io/santientphp/) (built from `playground/` via Emscripten) to run `.sph` examples and inspect generated `x86_64` assembly, LLVM IR, and `SPHIR` directly in your browser.
 
 ---
 
@@ -188,7 +220,7 @@ SantientPHP Doctor [v0.2.2]
 
 ### 5. Run Your First Program
 
-Create `hello.sph`:
+Run the bundled `examples/hello.sph` (or create your own):
 
 ```php
 <?php
@@ -213,14 +245,14 @@ fn main(): i32 {
 Run immediately:
 
 ```powershell
-sphc run hello.sph
+sphc run examples/hello.sph
 # Output: 300
 ```
 
 Or build an optimized standalone executable:
 
 ```powershell
-sphc build hello.sph -O3 -o hello.exe
+sphc build examples/hello.sph -O3 -o hello.exe
 .\hello.exe
 ```
 
@@ -478,13 +510,17 @@ santientphp/
 - [Standard Library Reference](docs/standard_library/core.md) - Core types, atomics, coroutines, SIMD vectors, memory models.
 - [Standard Library Modules](docs/standard_library/modules.md) - Detailed API for `std/core`, `std/io`, `std/fs`, `std/collections`, `std/async`, `std/net`.
 - [Contributing Guide](CONTRIBUTING.md) - Prerequisites, build steps, coding standards, PR workflow.
+- [Public Roadmap (v0.3.0)](ROADMAP.md) - Upcoming macOS Cocoa/Metal GUI, native AArch64 codegen, package registry, and `wasm32-wasi` targets.
 - [Security Policy](SECURITY.md) - Supported versions and vulnerability reporting.
 
 ---
 
 ## Contributing
 
-Contributions, bug reports, and suggestions are welcome! Please read our [Contributing Guide](CONTRIBUTING.md) and submit a pull request or issue.
+Contributions, bug reports, and suggestions are welcome!
+- Browse self-contained starter tasks labeled [**`good first issue`**](https://github.com/Moodlood/santientphp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+- Track upcoming **v0.3.0** milestones in [**ROADMAP.md**](ROADMAP.md).
+- Read our [Contributing Guide](CONTRIBUTING.md) before opening a pull request.
 
 ---
 

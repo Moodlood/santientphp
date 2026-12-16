@@ -1,0 +1,105 @@
+name: SantientPHP Playground (WASM + GitHub Pages)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'compiler/**'
+      - 'stdlib/**'
+      - 'tools/wasm/**'
+      - 'playground/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/playground.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-wasm-playground:
+    name: Build sphc.wasm & Verify in Node.js
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '3.1.73'
+
+      - name: Install Ninja & CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake
+
+      - name: Configure CMake (Emscripten)
+        run: |
+          emcmake cmake -B build-wasm -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build sphc_wasm
+        run: |
+          cmake --build build-wasm --target sphc_wasm
+
+      - name: Stage WASM bundle into playground/wasm
+        run: |
+          mkdir -p playground/wasm
+          cp build-wasm/bin/sphc_wasm.js playground/wasm/sphc_wasm.js
+          cp build-wasm/bin/sphc_wasm.wasm playground/wasm/sphc_wasm.wasm
+          ls -lh playground/wasm/
+
+      - name: Verify sphc_wasm in Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Run WASM Smoke Verification
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import createSphcModule from "./playground/wasm/sphc_wasm.js";
+            const wasm = await createSphcModule();
+            const helloSrc = fs.readFileSync("examples/hello.sph", "utf8");
+            const req = JSON.stringify({ source: helloSrc, filename: "examples/hello.sph", optLevel: 3, target: "x86_64-linux", run: true });
+            const ptr = wasm.stringToNewUTF8(req);
+            const outPtr = wasm._sph_playground_run(ptr);
+            const res = JSON.parse(wasm.UTF8ToString(outPtr));
+            wasm._free(ptr);
+            if (!res.compiled || !res.executed || res.stdout.trim() !== "300") {
+              console.error("Unexpected WASM hello.sph result:", res);
+              process.exit(1);
+            }
+            if (!res.x86Asm.includes(".globl main") || !res.llvmIr.includes("define i32 @main()")) {
+              console.error("Missing codegen outputs in WASM result");
+              process.exit(1);
+            }
+            console.log("WASM verification passed:", { version: res.version, stdout: res.stdout.trim(), steps: res.stepsExecuted });
+          '
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Playground Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: playground
+
+  deploy-pages:
+    name: Deploy Playground to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build-wasm-playground
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+

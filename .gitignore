@@ -50,3 +50,4 @@ Thumbs.db
 # Secrets and local environment overrides
 .env
 *.local
+commit_msg.txt

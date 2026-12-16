@@ -51,6 +51,7 @@ find_package(Threads)
 # ============================================================================
 # Modular SPH Runtime Libraries (Milestone 2)
 # ============================================================================
+if(NOT EMSCRIPTEN)
 
 # 1. Core Native Runtime (libsph_core.a: memory, rc, arena, strings, vec, io, simd)
 add_library(sph_runtime_core STATIC
@@ -149,6 +150,7 @@ if(NOT MSVC)
         )
     endforeach()
 endif()
+endif() # NOT EMSCRIPTEN
 
 # Core compiler static library
 add_library(sphc_core STATIC
@@ -199,6 +201,10 @@ add_library(sphc_core STATIC
     compiler/ir/IRVerifier.cpp
     compiler/ir/IRGenerator.hpp
     compiler/ir/IRGenerator.cpp
+    compiler/ir/IRInterpreter.hpp
+    compiler/ir/IRInterpreter.cpp
+    compiler/playground/PlaygroundEngine.hpp
+    compiler/playground/PlaygroundEngine.cpp
     compiler/codegen/x86_64/LinearScanAllocator.hpp
     compiler/codegen/x86_64/LinearScanAllocator.cpp
     compiler/codegen/x86_64/X86_64CodeGen.hpp
@@ -272,6 +278,24 @@ target_include_directories(sphc_core PUBLIC
 )
 
 # Compiler CLI driver: sphc
+if(EMSCRIPTEN)
+add_executable(sphc_wasm
+    tools/wasm/sphc_wasm.cpp
+)
+target_link_libraries(sphc_wasm PRIVATE sphc_core)
+target_link_options(sphc_wasm PRIVATE
+    -O3
+    -sSTRICT
+    -sEXPORT_ES6
+    -sEXPORT_NAME=createSphcModule
+    -sENVIRONMENT=web,worker,node
+    -sALLOW_MEMORY_GROWTH
+    -sSTACK_SIZE=1048576
+    -sEXPORTED_FUNCTIONS=_sph_playground_run,_sph_playground_version,_malloc,_free
+    -sEXPORTED_RUNTIME_METHODS=UTF8ToString,stringToNewUTF8
+    "SHELL:--embed-file ${CMAKE_CURRENT_SOURCE_DIR}/stdlib@stdlib"
+)
+else()
 set(SPHC_EXTRA_SOURCES "")
 if(WIN32)
     set(SPHC_EXTRA_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated/sphc.rc")
@@ -347,6 +371,7 @@ add_executable(sph_tests
     tests/codegen/test_backend_parity.cpp
     tests/runtime/test_concurrency_stress_exhaustive.cpp
     tests/optimizer/test_property_based_exhaustive.cpp
+    tests/playground/test_playground_engine.cpp
 )
 
 target_link_libraries(sph_tests PRIVATE sphc_core sph_runtime sph_runtime_gui)
@@ -400,4 +425,5 @@ install(DIRECTORY runtime/core/
 install(FILES sph.ini sph.ini-development sph.ini-production
     DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/santientphp
 )
+endif() # NOT EMSCRIPTEN
 

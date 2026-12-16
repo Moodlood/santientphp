@@ -59,8 +59,10 @@ jobs:
         run: |
           Write-Host "=== Running: sphc.exe doctor ==="
           .\build\bin\sphc.exe doctor
-          Write-Host "=== Running: sphc.exe run hello.sph ==="
-          .\build\bin\sphc.exe run hello.sph
+          Write-Host "=== Running: sphc.exe run examples/hello.sph ==="
+          .\build\bin\sphc.exe run examples/hello.sph
+          Write-Host "=== Running: sphc.exe run examples/flagship_showcase.sph ==="
+          .\build\bin\sphc.exe run examples/flagship_showcase.sph
 
   build-and-test-linux:
     name: Build & Test (Ubuntu Linux x86_64)
@@ -114,8 +116,10 @@ jobs:
         run: |
           echo "=== Running: sphc doctor ==="
           ./build/bin/sphc doctor
-          echo "=== Running: sphc run hello.sph ==="
-          ./build/bin/sphc run hello.sph
+          echo "=== Running: sphc run examples/hello.sph ==="
+          ./build/bin/sphc run examples/hello.sph
+          echo "=== Running: sphc run examples/flagship_showcase.sph ==="
+          ./build/bin/sphc run examples/flagship_showcase.sph
 
   sanitize-asan-ubsan:
     name: Sanitize (Linux ASan + UBSan)

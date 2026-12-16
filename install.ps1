@@ -382,10 +382,6 @@ $ExamplesDir = Join-Path $RepoDir "examples"
 if (Test-Path $ExamplesDir) {
     Copy-Item -Path "$ExamplesDir\*" -Destination (Join-Path $InstallDir "examples") -Recurse -Force
 }
-$MainSph = Join-Path $RepoDir "main.sph"
-if (Test-Path $MainSph) {
-    Copy-Item -Path $MainSph -Destination (Join-Path $InstallDir "examples\main.sph") -Force
-}
 Write-Success "Assets, documentation, and examples installed."
 
 # 8. Copy Uninstaller scripts to installation directory

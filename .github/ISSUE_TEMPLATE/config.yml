@@ -1,0 +1,12 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Try SantientPHP in the Browser Playground
+    url: https://moodlood.github.io/santientphp/
+    about: Compile and run .sph snippets and inspect x86_64 assembly & LLVM IR without installing anything.
+  - name: v0.3.0 Public Roadmap
+    url: https://github.com/Moodlood/santientphp/blob/main/ROADMAP.md
+    about: View upcoming milestones (macOS Cocoa GUI, AArch64 codegen, package registry, wasm32-wasi).
+  - name: Good First Issues (Beginner Tasks)
+    url: https://github.com/Moodlood/santientphp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22
+    about: Browse self-contained starter tasks for new contributors.
+
