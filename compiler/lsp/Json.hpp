@@ -68,12 +68,13 @@ public:
         return m_type == JsonType::Number ? m_num : def;
     }
 
-    [[nodiscard]] const std::string& asString(const std::string& def = s_emptyString) const noexcept {
+    [[nodiscard]] const std::string& asString(const std::string& def = emptyString()) const noexcept {
         return m_type == JsonType::String ? m_str : def;
     }
 
     [[nodiscard]] const Array& asArray() const noexcept {
-        return m_type == JsonType::Array ? m_arr : s_emptyArray;
+        static const Array s_empty;
+        return m_type == JsonType::Array ? m_arr : s_empty;
     }
 
     [[nodiscard]] Array& asArray() {
@@ -85,7 +86,8 @@ public:
     }
 
     [[nodiscard]] const Object& asObject() const noexcept {
-        return m_type == JsonType::Object ? m_obj : s_emptyObject;
+        static const Object s_empty;
+        return m_type == JsonType::Object ? m_obj : s_empty;
     }
 
     [[nodiscard]] Object& asObject() {
@@ -163,9 +165,10 @@ private:
     Array m_arr;
     Object m_obj;
 
-    inline static const std::string s_emptyString = "";
-    inline static const Array s_emptyArray = {};
-    inline static const Object s_emptyObject = {};
+    static const std::string& emptyString() noexcept {
+        static const std::string s_empty;
+        return s_empty;
+    }
 
     static void skipWhitespace(std::string_view s, size_t& idx) {
         while (idx < s.size() && (s[idx] == ' ' || s[idx] == '\t' || s[idx] == '\r' || s[idx] == '\n')) {

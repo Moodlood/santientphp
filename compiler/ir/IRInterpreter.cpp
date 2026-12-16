@@ -18,7 +18,6 @@ namespace sph {
 
 namespace {
 
-constexpr uint64_t kNullAddr = 0;
 constexpr uint64_t kMemBase = 8;
 constexpr uint64_t kFuncHandleBase = 0xF0000000ULL;
 constexpr uint64_t kDynHandleBase  = 0xD0000000ULL;
