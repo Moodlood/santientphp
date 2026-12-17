@@ -1,4 +1,5 @@
 #include "common/test_framework.hpp"
+#include "compiler/codegen/Linker.hpp"
 #include "compiler/codegen/x86_64/X86_64CodeGen.hpp"
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
 #include "compiler/ir/IRGenerator.hpp"
@@ -8,6 +9,9 @@
 #include "runtime/core/core.h"
 #include "runtime/async/async.h"
 #include "runtime/net/websocket.h"
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 
 TEST_CASE("Stdlib: import std/core.sph and invoke utility functions") {
@@ -221,7 +225,7 @@ TEST_CASE("Stdlib: All standard modules compile and check cleanly") {
     std::vector<std::string> modules = {
         "async.sph", "buffer.sph", "collections.sph", "core.sph", "crypto.sph",
         "fs.sph", "gui.sph", "io.sph", "json.sph",
-        "net.sph", "process.sph", "thread.sph", "time.sph", "web.sph"
+        "net.sph", "process.sph", "str.sph", "thread.sph", "time.sph", "web.sph"
     };
 
     for (const auto& mod : modules) {
@@ -441,4 +445,107 @@ TEST_CASE("Stdlib: import std/fmt.sph and verify zero-heap formatting & allocato
     sph::IRGenerator irGen;
     auto irModule = irGen.generate(*program, "test_fmt_module");
     CHECK(irModule != nullptr);
+}
+
+TEST_CASE("Stdlib: ASCII string helpers str_starts_with, str_ends_with and str_trim_ascii") {
+    sph::SourceManager sm;
+    std::string code =
+        "<?php\n"
+        "import \"std/str.sph\";\n"
+        "\n"
+        "fn main(): i32 {\n"
+        "    println(str_starts_with(\"santientphp\", \"sant\"));\n"
+        "    println(str_starts_with(\"santientphp\", \"php\"));\n"
+        "    println(str_starts_with(\"abc\", \"\"));\n"
+        "    println(str_starts_with(\"abc\", \"abcd\"));\n"
+        "    println(str_starts_with(\"\", \"\"));\n"
+        "    println(str_ends_with(\"santientphp\", \"php\"));\n"
+        "    println(str_ends_with(\"santientphp\", \"san\"));\n"
+        "    println(str_ends_with(\"abc\", \"\"));\n"
+        "    println(str_ends_with(\"abc\", \"zabc\"));\n"
+        "    println(str_ends_with(\"\", \"\"));\n"
+        "    println(str_trim_ascii(\"  hello  \"));\n"
+        "    println(str_trim_ascii(\"abc\"));\n"
+        "    println(str_trim_ascii(\" \"));\n"
+        "    println(str_trim_ascii(\"\\t\\r\\n abc \\r\\n\"));\n"
+        "    println(str_trim_ascii(\"a b\"));\n"
+        "    let ws: [u8; 8] = [11 as u8, 12 as u8, 32 as u8, 65 as u8, 66 as u8, 12 as u8, 11 as u8, 10 as u8];\n"
+        "    println(str_trim_ascii(str_from_bytes(ws[0..8])));\n"
+        "    return 0;\n"
+        "}\n";
+
+    uint32_t fileId = sm.addSource("test_str_sph.sph", code);
+    sph::DiagnosticEmitter emitter(sm);
+    sph::Parser parser(fileId, sm, &emitter);
+    auto program = parser.parseProgram();
+    CHECK(!emitter.hasErrors());
+    CHECK(program != nullptr);
+    if (!program || emitter.hasErrors()) {
+        return;
+    }
+
+    sph::SemanticAnalyzer analyzer(emitter);
+    CHECK(analyzer.analyze(*program));
+    CHECK(!emitter.hasErrors());
+    if (emitter.hasErrors()) {
+        return;
+    }
+
+    sph::IRGenerator gen;
+    auto irModule = gen.generate(*program, "test_str_module");
+    CHECK(irModule != nullptr);
+    if (!irModule) {
+        return;
+    }
+
+    std::filesystem::path tempAsm = "test_str_helpers.s";
+    std::filesystem::path tempExe = "test_str_helpers.exe";
+    std::filesystem::path runtimeLib = "build/lib/libsph_runtime.a";
+    if (!std::filesystem::exists(runtimeLib) && std::filesystem::exists("lib/libsph_runtime.a")) {
+        runtimeLib = "lib/libsph_runtime.a";
+    }
+
+    {
+        std::ofstream asmFile(tempAsm);
+        sph::X86_64CodeGen codegen(asmFile);
+        codegen.generate(*irModule);
+    }
+    CHECK(std::filesystem::exists(tempAsm));
+
+    sph::Linker linker;
+    std::string errorMsg;
+    bool linkOk = linker.linkExecutable(tempAsm, tempExe, runtimeLib, errorMsg);
+    std::error_code ec;
+    std::filesystem::remove(tempAsm, ec);
+    CHECK(linkOk);
+    CHECK(std::filesystem::exists(tempExe));
+    if (!linkOk || !std::filesystem::exists(tempExe)) {
+        return;
+    }
+
+    std::string outputLog = "test_str_helpers_out.txt";
+    std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+    int runRes = std::system(runCmd.c_str());
+    CHECK_EQ(runRes, 0);
+
+    std::vector<std::string> lines;
+    {
+        std::ifstream outFile(outputLog);
+        std::string line;
+        while (std::getline(outFile, line)) {
+            lines.push_back(line);
+        }
+    }
+    std::filesystem::remove(tempExe, ec);
+    std::filesystem::remove(outputLog, ec);
+
+    std::vector<std::string> expected = {
+        "true", "false", "true", "false", "true",
+        "true", "false", "true", "false", "true",
+        "hello", "abc", "", "abc", "a b", "AB"
+    };
+    CHECK_EQ(lines.size(), expected.size());
+    for (size_t i = 0; i < expected.size() && i < lines.size(); ++i) {
+        CHECK_EQ(lines[i], expected[i]);
+    }
 }
