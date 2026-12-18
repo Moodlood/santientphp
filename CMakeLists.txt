@@ -29,12 +29,17 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 set(SPH_SANITIZE "" CACHE STRING "Enable sanitizers: address (ASan+UBSan), thread (TSan)")
+option(SPH_COVERAGE "Enable GCC/Clang gcov/lcov line and branch coverage instrumentation" OFF)
 
 if(MSVC)
     add_compile_options(/W4 /permissive-)
 else()
     add_compile_options(-Wall -Wextra)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wpedantic>)
+    if(SPH_COVERAGE)
+        add_compile_options(--coverage -O0 -g)
+        add_link_options(--coverage)
+    endif()
     if(SPH_SANITIZE STREQUAL "address")
         add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -O1)
         add_link_options(-fsanitize=address,undefined)
@@ -222,6 +227,8 @@ add_library(sphc_core STATIC
     compiler/optimizer/CriticalEdgeSplittingPass.cpp
     compiler/optimizer/EscapeAnalysisPass.hpp
     compiler/optimizer/EscapeAnalysisPass.cpp
+    compiler/optimizer/SROAPass.hpp
+    compiler/optimizer/SROAPass.cpp
     compiler/optimizer/TailCallPass.hpp
     compiler/optimizer/TailCallPass.cpp
     compiler/optimizer/ConstantFoldingPass.hpp
@@ -321,6 +328,15 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(sph_diff_fuzz PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 add_dependencies(sph_diff_fuzz sph_runtime_core)
+
+# Lexer, Parser, Semantic & JSON Fuzzer
+add_executable(sph_fuzz_lp
+    tools/fuzz/fuzz_lexer_parser.cpp
+)
+target_link_libraries(sph_fuzz_lp PRIVATE sphc_core)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(sph_fuzz_lp PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+endif()
 
 # Test Suite
 enable_testing()

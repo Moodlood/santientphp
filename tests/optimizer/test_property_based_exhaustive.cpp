@@ -185,4 +185,44 @@ TEST_CASE("Property-Based: Fuzz Stream Robustness (No unhandled exceptions or cr
     }
 }
 
+TEST_CASE("Property-Based: SROAPass scalarizes non-escaping struct allocas for Mem2Reg") {
+    std::string code =
+        "<?php\n"
+        "struct Pair {\n"
+        "    a: i32,\n"
+        "    b: i32,\n"
+        "}\n"
+        "fn sum_box(n: i32): i32 {\n"
+        "    mut total: i32 = 0;\n"
+        "    mut i: i32 = 0;\n"
+        "    while (i < n) {\n"
+        "        let p = Box::new(Pair { a: i, b: 7 });\n"
+        "        total = total + p.a + p.b;\n"
+        "        i = i + 1;\n"
+        "    }\n"
+        "    return total;\n"
+        "}\n";
+
+    auto mod = buildModuleFromSource(code, "sroa_scalarize");
+    CHECK(mod != nullptr);
+    auto pm = PassManager::createForLevel(OptimizationLevel::O2);
+    pm.setVerifyEachPass(true);
+    pm.run(*mod);
+    CHECK(!pm.hasVerificationErrors());
+
+    auto* fn = mod->getFunction("sum_box");
+    CHECK(fn != nullptr);
+    // After EscapeAnalysis + SROA + Mem2Reg, zero AllocaInsts or GetFieldPtrInsts should remain!
+    size_t remainingAllocas = 0;
+    size_t remainingGfps = 0;
+    for (const auto& bb : fn->getBlocks()) {
+        for (const auto& inst : bb->getInstructions()) {
+            if (inst->getOpcode() == IROpcode::Alloca) remainingAllocas++;
+            if (inst->getOpcode() == IROpcode::GetFieldPtr) remainingGfps++;
+        }
+    }
+    CHECK_EQ(remainingAllocas, size_t(0));
+    CHECK_EQ(remainingGfps, size_t(0));
+}
+
 } // namespace sph

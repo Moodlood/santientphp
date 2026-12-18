@@ -291,5 +291,107 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
     return true;
 }
 
+bool Linker::linkLLVMExecutable(const std::filesystem::path& llvmIrPath,
+                                const std::filesystem::path& outputPath,
+                                const std::vector<std::filesystem::path>& runtimeLibPaths,
+                                std::string& errorMsg,
+                                const std::string& optLevel,
+                                bool debugInfo,
+                                const Target& target,
+                                bool isGui,
+                                const std::filesystem::path& guiLibPath,
+                                const std::filesystem::path& resourceObjPath,
+                                const std::vector<std::string>& extraLibs,
+                                const std::vector<std::filesystem::path>& libSearchPaths,
+                                bool linkNetwork,
+                                const std::string& sanitizeFlags) const {
+    std::string clangPath = findExecutableInPath("clang");
+#if defined(_WIN32)
+    if (clangPath.empty() && std::filesystem::exists("C:\\msys64\\ucrt64\\bin\\clang.exe")) {
+        clangPath = "C:\\msys64\\ucrt64\\bin\\clang.exe";
+    } else if (clangPath.empty() && std::filesystem::exists("C:\\Program Files\\LLVM\\bin\\clang.exe")) {
+        clangPath = "C:\\Program Files\\LLVM\\bin\\clang.exe";
+    }
+#endif
+    if (clangPath.empty()) {
+        errorMsg = "LLVM backend (--backend=llvm) requires 'clang' in PATH. LLVM IR was generated at: " + llvmIrPath.string();
+        return false;
+    }
+
+    std::ostringstream cmd;
+    cmd << "\"" << clangPath << "\" -Wno-override-module ";
+    if (!target.isHost()) {
+        cmd << "--target=" << target.getLLVMTriple() << " ";
+    }
+    if (!optLevel.empty()) {
+        cmd << "-O" << optLevel << " ";
+    } else {
+        cmd << "-O0 ";
+    }
+    if (debugInfo) {
+        cmd << "-g ";
+    } else {
+        cmd << "-s ";
+    }
+    if (target.isHost() && !sanitizeFlags.empty()) {
+        cmd << "-fsanitize=" << sanitizeFlags << " ";
+    }
+    for (const auto& searchPath : libSearchPaths) {
+        cmd << "-L\"" << searchPath.string() << "\" ";
+    }
+    cmd << "\"" << llvmIrPath.string() << "\" ";
+
+    for (const auto& rtLib : runtimeLibPaths) {
+        if (!rtLib.empty() && std::filesystem::exists(rtLib)) {
+            cmd << "\"" << rtLib.string() << "\" ";
+        }
+    }
+    const bool hasGuiLib = !guiLibPath.empty() && std::filesystem::exists(guiLibPath);
+    if (hasGuiLib) {
+        cmd << "\"" << guiLibPath.string() << "\" ";
+    }
+    if (!resourceObjPath.empty() && std::filesystem::exists(resourceObjPath)) {
+        cmd << "\"" << resourceObjPath.string() << "\" ";
+    }
+#if defined(_WIN32)
+    if (isGui) cmd << "-mwindows ";
+    if (isGui || hasGuiLib) {
+        cmd << "-lcomctl32 -lcomdlg32 -lgdi32 -luser32 -lopengl32 -lole32 -luuid -lwinmm -ldbghelp ";
+        if (linkNetwork) cmd << "-lws2_32 ";
+    } else if (linkNetwork) {
+        cmd << "-lws2_32 -ldbghelp ";
+    } else {
+        cmd << "-ldbghelp ";
+    }
+#else
+    if (isGui || hasGuiLib) {
+        if (target.getOS() == TargetOS::MacOS) {
+            cmd << "-lpthread -ldl -lm ";
+        } else {
+            cmd << "-lpthread -ldl -lm -lX11 -lGL ";
+        }
+    } else {
+        cmd << "-lpthread -ldl -lm ";
+    }
+#endif
+    for (const auto& lib : extraLibs) {
+        cmd << "-l" << lib << " ";
+    }
+    cmd << "-o \"" << outputPath.string() << "\"";
+
+    std::error_code ec;
+    std::filesystem::remove(outputPath, ec);
+    int result = runProcessDirect(cmd.str());
+    if (result != 0) {
+        errorMsg = "clang LLVM link failed with exit code " + std::to_string(result) + ": " + cmd.str();
+        return false;
+    }
+    if (!std::filesystem::exists(outputPath)) {
+        errorMsg = "clang reported success but output executable not found: " + outputPath.string();
+        return false;
+    }
+    return true;
+}
+
 } // namespace sph
 

@@ -1,5 +1,6 @@
 #define SPH_CORE_INCLUDED 1
 #include "core.h"
+#include "sha256.h"
 #include "../pal.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -18,8 +19,13 @@
 #include <windows.h>
 #include <dbghelp.h>
 #else
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/time.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #if !defined(__EMSCRIPTEN__)
 #include <execinfo.h>
 #include <signal.h>
@@ -140,6 +146,7 @@ typedef struct sph_slab_thread_cache {
     void* freed_history[SPH_FREED_HISTORY_SIZE];
     sph_str_cache_entry str_cache[SPH_STR_CACHE_SIZE];
     sph_str_cache_entry str_mru;
+    sph_exception_state exc_state;
 } sph_slab_thread_cache;
 
 #if defined(_WIN32)
@@ -361,6 +368,26 @@ int32_t sph_mem_validate_ptr(void* ptr) {
     return 0;
 }
 
+static sph_exception_state g_fallback_exc_state = {NULL, NULL};
+
+sph_exception_state* sph_current_exception_state(void) {
+    sph_slab_thread_cache* tc = sph_slab_get_or_init_cache();
+    if (tc) {
+        return &tc->exc_state;
+    }
+    return &g_fallback_exc_state;
+}
+
+void sph_swap_exception_state(sph_exception_state* target, sph_exception_state* saved) {
+    sph_exception_state* cur = sph_current_exception_state();
+    if (saved) {
+        *saved = *cur;
+    }
+    if (target) {
+        *cur = *target;
+    }
+}
+
 static inline void remove_from_freed_history(void* ptr) {
     if (!ptr) return;
     sph_slab_thread_cache* tc = sph_slab_get_tls();
@@ -564,8 +591,13 @@ void sph_free(void* ptr) {
         return;
     }
 
-    add_to_freed_history(ptr);
-    free(ptr);
+    sph_panic("sph_free: corrupted allocation header or invalid pointer provenance");
+}
+
+void sph_ffi_free(void* ptr) {
+    if (ptr) {
+        free(ptr);
+    }
 }
 
 void* sph_rc_alloc(int64_t size) {
@@ -1471,24 +1503,73 @@ int32_t sph_process_pid(void) {
 }
 
 uint32_t sph_random_u32(void) {
-    static uint32_t s = 0x853c49e6;
-    s ^= s << 13;
-    s ^= s >> 17;
-    s ^= s << 5;
-    return s;
+    uint32_t val = 0;
+#if defined(_WIN32)
+    typedef long (WINAPI *sph_bcrypt_gen_random_fn)(void*, unsigned char*, unsigned long, unsigned long);
+    static sph_bcrypt_gen_random_fn p_bcrypt = NULL;
+    static int bcrypt_checked = 0;
+    if (!__atomic_load_n(&bcrypt_checked, __ATOMIC_ACQUIRE)) {
+        HMODULE hBcrypt = LoadLibraryA("bcrypt.dll");
+        if (hBcrypt) {
+            sph_bcrypt_gen_random_fn fn = (sph_bcrypt_gen_random_fn)(void*)GetProcAddress(hBcrypt, "BCryptGenRandom");
+            __atomic_store_n(&p_bcrypt, fn, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&bcrypt_checked, 1, __ATOMIC_RELEASE);
+    }
+    sph_bcrypt_gen_random_fn fn = __atomic_load_n(&p_bcrypt, __ATOMIC_ACQUIRE);
+    if (fn && fn(NULL, (unsigned char*)&val, (unsigned long)sizeof(val), 0x00000002UL /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */) == 0) {
+        return val;
+    }
+    typedef unsigned char (WINAPI *sph_rtl_gen_random_fn)(void*, unsigned long);
+    HMODULE hAdv = LoadLibraryA("advapi32.dll");
+    if (hAdv) {
+        sph_rtl_gen_random_fn rtl_fn = (sph_rtl_gen_random_fn)(void*)GetProcAddress(hAdv, "SystemFunction036");
+        if (rtl_fn && rtl_fn(&val, (unsigned long)sizeof(val))) {
+            return val;
+        }
+    }
+    sph_panic("sph_random_u32: OS CSPRNG unavailable on Windows");
+    return 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&val, sizeof(val));
+    return val;
+#elif defined(__linux__)
+    ssize_t n = 0;
+    do {
+        n = getrandom(&val, sizeof(val), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n == (ssize_t)sizeof(val)) {
+        return val;
+    }
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t r = read(fd, &val, sizeof(val));
+        close(fd);
+        if (r == (ssize_t)sizeof(val)) {
+            return val;
+        }
+    }
+    sph_panic("sph_random_u32: OS CSPRNG unavailable on Linux");
+    return 0;
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t r = read(fd, &val, sizeof(val));
+        close(fd);
+        if (r == (ssize_t)sizeof(val)) {
+            return val;
+        }
+    }
+    sph_panic("sph_random_u32: OS CSPRNG unavailable");
+    return 0;
+#endif
 }
 
 char* sph_crypto_sha256(const char* input) {
     char* out = (char*)malloc(65);
     if (!out) return NULL;
-    uint32_t h1 = 0x811c9dc5, h2 = 0x01000193;
-    if (input) {
-        for (const char* p = input; *p; ++p) {
-            h1 = (h1 ^ (uint8_t)*p) * 0x01000193;
-            h2 = (h2 + (uint8_t)*p) * 0x811c9dc5;
-        }
-    }
-    snprintf(out, 65, "%08x%08x%08x%08x%08x%08x%08x%08x", h1, h2, h1 ^ h2, h1 + h2, ~h1, ~h2, h1 * 31, h2 * 17);
+    size_t len = input ? strlen(input) : 0;
+    sph_sha256_hex((const uint8_t*)input, len, out);
     return out;
 }
 
@@ -1496,7 +1577,15 @@ char* sph_crypto_sha256(const char* input) {
 // Panic, Native Stack Traces, Bounds/Null Traps, & Recoverable Test Harness
 // ============================================================================
 
+#if defined(__GNUC__) || defined(__clang__)
+static void* g_test_recover_jmp[5];
+#define SPH_TEST_SETJMP(buf) __builtin_setjmp(buf)
+#define SPH_TEST_LONGJMP(buf) __builtin_longjmp(buf, 1)
+#else
 static jmp_buf g_test_recover_jmp;
+#define SPH_TEST_SETJMP(buf) setjmp(buf)
+#define SPH_TEST_LONGJMP(buf) longjmp(buf, 1)
+#endif
 static volatile int g_test_recover_active = 0;
 static volatile int g_test_expect_panic = 0;
 static char g_test_last_panic_msg[512] = {0};
@@ -1583,7 +1672,7 @@ void sph_panic(const char* msg) {
             fprintf(stderr, "panic: %s\n", text);
             fflush(stderr);
         }
-        longjmp(g_test_recover_jmp, 1);
+        SPH_TEST_LONGJMP(g_test_recover_jmp);
     }
     fprintf(stderr, "panic: %s\n", text);
     sph_print_backtrace();
@@ -1614,7 +1703,7 @@ int32_t sph_test_exec(const char* name, void (*fn)(void), int32_t should_panic) 
     g_test_expect_panic = should_panic ? 1 : 0;
     g_test_recover_active = 1;
     int64_t t0 = sph_time_millis();
-    int jumped = setjmp(g_test_recover_jmp);
+    int jumped = SPH_TEST_SETJMP(g_test_recover_jmp);
     if (jumped == 0) {
         if (fn) fn();
     }

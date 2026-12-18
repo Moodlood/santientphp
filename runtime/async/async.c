@@ -1,9 +1,21 @@
 #include "async.h"
+#include "../core/core.h"
 #include "../pal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <setjmp.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+typedef void* sph_async_jmp_buf[5];
+#define SPH_ASYNC_SETJMP(buf) __builtin_setjmp(buf)
+#define SPH_ASYNC_LONGJMP(buf) __builtin_longjmp(buf, 1)
+#else
+typedef jmp_buf sph_async_jmp_buf;
+#define SPH_ASYNC_SETJMP(buf) setjmp(buf)
+#define SPH_ASYNC_LONGJMP(buf) longjmp(buf, 1)
+#endif
 
 #if !defined(_WIN32)
 #ifndef _GNU_SOURCE
@@ -376,15 +388,68 @@ static void* sph_event_loop_pop_fiber(void) {
     return fiber;
 }
 
+void* sph_cancel_token_create(void) {
+    sph_cancel_token* tok = (sph_cancel_token*)calloc(1, sizeof(sph_cancel_token));
+    if (!tok) return NULL;
+    tok->cancelled = 0;
+    tok->ref_count = 1;
+    return (void*)tok;
+}
+
+void sph_cancel_token_cancel(void* token_ptr) {
+    if (!token_ptr) return;
+    sph_cancel_token* tok = (sph_cancel_token*)token_ptr;
+    __atomic_store_n(&tok->cancelled, 1, __ATOMIC_RELEASE);
+}
+
+int32_t sph_cancel_token_is_cancelled(void* token_ptr) {
+    if (!token_ptr) return 0;
+    sph_cancel_token* tok = (sph_cancel_token*)token_ptr;
+    return __atomic_load_n(&tok->cancelled, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+void sph_cancel_token_destroy(void* token_ptr) {
+    if (!token_ptr) return;
+    sph_cancel_token* tok = (sph_cancel_token*)token_ptr;
+    if (__atomic_fetch_sub(&tok->ref_count, 1, __ATOMIC_ACQ_REL) == 1) {
+        free(tok);
+    }
+}
+
 void* sph_promise_create(void) {
-    sph_promise* p = (sph_promise*)malloc(sizeof(sph_promise));
+    sph_promise* p = (sph_promise*)calloc(1, sizeof(sph_promise));
     if (!p) return NULL;
     p->state = SPH_PROMISE_PENDING;
+    p->ref_count = 1;
     p->value = NULL;
+    p->error = NULL;
+    p->cancel_token = NULL;
     p->waiting_fibers = NULL;
     p->waiting_count = 0;
     p->waiting_capacity = 0;
     return (void*)p;
+}
+
+void sph_promise_retain(void* promise_ptr) {
+    if (!promise_ptr) return;
+    sph_promise* p = (sph_promise*)promise_ptr;
+    __atomic_fetch_add(&p->ref_count, 1, __ATOMIC_RELAXED);
+}
+
+void sph_promise_release(void* promise_ptr) {
+    if (!promise_ptr) return;
+    sph_promise* p = (sph_promise*)promise_ptr;
+    if (__atomic_fetch_sub(&p->ref_count, 1, __ATOMIC_ACQ_REL) == 1) {
+        if (p->cancel_token) {
+            sph_cancel_token_destroy(p->cancel_token);
+            p->cancel_token = NULL;
+        }
+        if (p->waiting_fibers) {
+            free(p->waiting_fibers);
+            p->waiting_fibers = NULL;
+        }
+        free(p);
+    }
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -407,15 +472,7 @@ static void sph_promise_add_waiter(sph_promise* p, void* fiber) {
 
 #define SPH_PROMISE_COMPLETING (-1)
 
-void sph_promise_resolve(void* promise_ptr, void* value) {
-    if (!promise_ptr) return;
-    sph_promise* p = (sph_promise*)promise_ptr;
-    int32_t expected = SPH_PROMISE_PENDING;
-    if (!__atomic_compare_exchange_n(&p->state, &expected, SPH_PROMISE_COMPLETING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        return;
-    }
-    p->value = value;
-    __atomic_store_n(&p->state, SPH_PROMISE_FULFILLED, __ATOMIC_RELEASE);
+static void sph_promise_wake_waiters(sph_promise* p) {
     sph_event_loop_lock_enter();
     for (int32_t i = 0; i < p->waiting_count; ++i) {
         if (p->waiting_fibers[i]) {
@@ -424,6 +481,19 @@ void sph_promise_resolve(void* promise_ptr, void* value) {
     }
     p->waiting_count = 0;
     sph_event_loop_lock_leave();
+}
+
+void sph_promise_resolve(void* promise_ptr, void* value) {
+    if (!promise_ptr) return;
+    sph_promise* p = (sph_promise*)promise_ptr;
+    int32_t expected = SPH_PROMISE_PENDING;
+    if (!__atomic_compare_exchange_n(&p->state, &expected, SPH_PROMISE_COMPLETING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return;
+    }
+    p->value = value;
+    p->error = NULL;
+    __atomic_store_n(&p->state, SPH_PROMISE_FULFILLED, __ATOMIC_RELEASE);
+    sph_promise_wake_waiters(p);
 }
 
 void sph_promise_reject(void* promise_ptr, void* error) {
@@ -434,32 +504,57 @@ void sph_promise_reject(void* promise_ptr, void* error) {
         return;
     }
     p->value = error;
+    p->error = error;
     __atomic_store_n(&p->state, SPH_PROMISE_REJECTED, __ATOMIC_RELEASE);
-    sph_event_loop_lock_enter();
-    for (int32_t i = 0; i < p->waiting_count; ++i) {
-        if (p->waiting_fibers[i]) {
-            sph_event_loop_queue_fiber_locked(p->waiting_fibers[i]);
-        }
+    sph_promise_wake_waiters(p);
+}
+
+void sph_promise_cancel(void* promise_ptr) {
+    if (!promise_ptr) return;
+    sph_promise* p = (sph_promise*)promise_ptr;
+    if (p->cancel_token) {
+        sph_cancel_token_cancel(p->cancel_token);
     }
-    p->waiting_count = 0;
-    sph_event_loop_lock_leave();
+    int32_t expected = SPH_PROMISE_PENDING;
+    if (!__atomic_compare_exchange_n(&p->state, &expected, SPH_PROMISE_COMPLETING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return;
+    }
+    static const char k_cancelled_msg[] = "Task cancelled";
+    p->value = NULL;
+    p->error = (void*)k_cancelled_msg;
+    __atomic_store_n(&p->state, SPH_PROMISE_CANCELLED, __ATOMIC_RELEASE);
+    sph_promise_wake_waiters(p);
+}
+
+void sph_promise_set_cancel_token(void* promise_ptr, void* token_ptr) {
+    if (!promise_ptr || !token_ptr) return;
+    sph_promise* p = (sph_promise*)promise_ptr;
+    sph_cancel_token* tok = (sph_cancel_token*)token_ptr;
+    __atomic_fetch_add(&tok->ref_count, 1, __ATOMIC_RELAXED);
+    p->cancel_token = token_ptr;
 }
 
 void sph_promise_destroy(void* promise_ptr) {
-    if (!promise_ptr) return;
-    sph_promise* p = (sph_promise*)promise_ptr;
-    if (p->waiting_fibers) {
-        free(p->waiting_fibers);
-        p->waiting_fibers = NULL;
-    }
-    free(p);
+    sph_promise_release(promise_ptr);
 }
 
 int32_t sph_promise_is_ready(void* promise_ptr) {
     if (!promise_ptr) return 1;
     sph_promise* p = (sph_promise*)promise_ptr;
     int32_t state = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
-    return (state == SPH_PROMISE_FULFILLED || state == SPH_PROMISE_REJECTED) ? 1 : 0;
+    return (state == SPH_PROMISE_FULFILLED || state == SPH_PROMISE_REJECTED || state == SPH_PROMISE_CANCELLED) ? 1 : 0;
+}
+
+int32_t sph_promise_is_rejected(void* promise_ptr) {
+    if (!promise_ptr) return 0;
+    sph_promise* p = (sph_promise*)promise_ptr;
+    return (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == SPH_PROMISE_REJECTED) ? 1 : 0;
+}
+
+int32_t sph_promise_is_cancelled(void* promise_ptr) {
+    if (!promise_ptr) return 0;
+    sph_promise* p = (sph_promise*)promise_ptr;
+    return (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == SPH_PROMISE_CANCELLED) ? 1 : 0;
 }
 
 void* sph_promise_get_value(void* promise_ptr) {
@@ -468,6 +563,14 @@ void* sph_promise_get_value(void* promise_ptr) {
     while (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == SPH_PROMISE_COMPLETING) {
     }
     return p->value;
+}
+
+void* sph_promise_get_error(void* promise_ptr) {
+    if (!promise_ptr) return NULL;
+    sph_promise* p = (sph_promise*)promise_ptr;
+    while (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == SPH_PROMISE_COMPLETING) {
+    }
+    return p->error;
 }
 
 static sph_event_loop_pump_hook_fn g_event_loop_pump_hook = NULL;
@@ -493,27 +596,56 @@ typedef struct sph_coroutine_start_info {
     void* arg;
     void* promise;
     void* fiber;
+    sph_exception_state exc_state;
+    sph_async_jmp_buf cancel_jmp;
 } sph_coroutine_start_info;
 
-static void* g_fiber_to_delete = NULL;
+static sph_coroutine_start_info* g_fiber_ctx_to_delete = NULL;
+
+static int sph_promise_is_settled_state(int32_t st) {
+    return st == SPH_PROMISE_FULFILLED || st == SPH_PROMISE_REJECTED || st == SPH_PROMISE_CANCELLED;
+}
+
+static int sph_coro_should_cancel(sph_promise* p) {
+    if (!p) return 0;
+    if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == SPH_PROMISE_CANCELLED) return 1;
+    if (p->cancel_token && sph_cancel_token_is_cancelled(p->cancel_token)) return 1;
+    return 0;
+}
 
 static VOID WINAPI sph_coroutine_trampoline(LPVOID lpParam) {
     sph_coroutine_start_info* info = (sph_coroutine_start_info*)lpParam;
     void* fn_ptr = info->fn_ptr;
     void* arg = info->arg;
     void* promise = info->promise;
-    void* self_fiber = info->fiber;
-    free(info);
 
-    typedef void* (*sph_coro_fn)(void*);
-    sph_coro_fn func = (sph_coro_fn)(intptr_t)fn_ptr;
-    void* retVal = func(arg);
+    if (SPH_ASYNC_SETJMP(info->cancel_jmp) == 0) {
+        if (!sph_coro_should_cancel((sph_promise*)promise)) {
+            typedef void* (*sph_coro_fn)(void*);
+            sph_coro_fn func = (sph_coro_fn)(intptr_t)fn_ptr;
+            void* retVal = func(arg);
 
-    if (promise) {
-        sph_promise_resolve(promise, retVal);
+            if (promise) {
+                if (sph_coro_should_cancel((sph_promise*)promise)) {
+                    sph_promise_cancel(promise);
+                } else {
+                    sph_promise_resolve(promise, retVal);
+                }
+            }
+        } else if (promise) {
+            sph_promise_cancel(promise);
+        }
+    } else {
+        if (promise) {
+            sph_promise_cancel(promise);
+        }
     }
 
-    g_fiber_to_delete = self_fiber;
+    if (promise) {
+        sph_promise_release(promise);
+    }
+
+    g_fiber_ctx_to_delete = info;
     SwitchToFiber(g_event_loop.main_fiber);
 }
 
@@ -522,20 +654,30 @@ void* sph_event_loop_spawn(void* fn_ptr, void* arg) {
     sph_event_loop_init();
 
     void* promise = sph_promise_create();
-    sph_coroutine_start_info* info = (sph_coroutine_start_info*)malloc(sizeof(sph_coroutine_start_info));
-    if (!info) return NULL;
+    if (!promise) return NULL;
+    sph_promise_retain(promise); // Fiber holds one reference until trampoline finishes
+    sph_coroutine_start_info* info = (sph_coroutine_start_info*)calloc(1, sizeof(sph_coroutine_start_info));
+    if (!info) {
+        sph_promise_release(promise);
+        sph_promise_release(promise);
+        return NULL;
+    }
     info->fn_ptr = fn_ptr;
     info->arg = arg;
     info->promise = promise;
+    info->exc_state.top_frame = NULL;
+    info->exc_state.current_exception = NULL;
 
     void* fiber = CreateFiber(64 * 1024, sph_coroutine_trampoline, info);
     if (!fiber) {
         free(info);
+        sph_promise_release(promise);
+        sph_promise_release(promise);
         return NULL;
     }
     info->fiber = fiber;
 
-    sph_event_loop_queue_fiber(fiber);
+    sph_event_loop_queue_fiber(info);
     return promise;
 }
 
@@ -543,52 +685,93 @@ void sph_event_loop_yield(void) {
     sph_event_loop_init();
     void* cur = GetCurrentFiber();
     if (cur && cur != g_event_loop.main_fiber) {
-        sph_event_loop_queue_fiber(cur);
+        sph_coroutine_start_info* info = (sph_coroutine_start_info*)GetFiberData();
+        if (info && sph_coro_should_cancel((sph_promise*)info->promise)) {
+            SPH_ASYNC_LONGJMP(info->cancel_jmp);
+        }
+        sph_event_loop_queue_fiber(info ? (void*)info : cur);
         g_event_loop.running_fiber = g_event_loop.main_fiber;
         SwitchToFiber(g_event_loop.main_fiber);
+        if (info && sph_coro_should_cancel((sph_promise*)info->promise)) {
+            SPH_ASYNC_LONGJMP(info->cancel_jmp);
+        }
     }
 }
 
-void* sph_promise_await(void* promise_ptr) {
+static sph_promise* sph_promise_wait_settled(void* promise_ptr) {
     if (!promise_ptr) return NULL;
     sph_promise* p = (sph_promise*)promise_ptr;
-    if (p->state != SPH_PROMISE_PENDING) {
-        return p->value;
+    if (sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE))) {
+        return p;
     }
 
     sph_event_loop_init();
     void* cur = GetCurrentFiber();
 
     if (cur && cur != g_event_loop.main_fiber) {
-        while (p->state == SPH_PROMISE_PENDING) {
-            sph_promise_add_waiter(p, cur);
+        sph_coroutine_start_info* info = (sph_coroutine_start_info*)GetFiberData();
+        while (!sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE))) {
+            if (info && sph_coro_should_cancel((sph_promise*)info->promise)) {
+                SPH_ASYNC_LONGJMP(info->cancel_jmp);
+            }
+            sph_promise_add_waiter(p, info ? (void*)info : cur);
             g_event_loop.running_fiber = g_event_loop.main_fiber;
             SwitchToFiber(g_event_loop.main_fiber);
         }
-        return p->value;
+        return p;
     } else {
-        while (p->state == SPH_PROMISE_PENDING) {
+        while (!sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE))) {
             if (g_event_loop_pump_hook) {
                 g_event_loop_pump_hook();
             }
-            void* next_fiber = sph_event_loop_pop_fiber();
-            if (!next_fiber) {
+            sph_coroutine_start_info* next_info = (sph_coroutine_start_info*)sph_event_loop_pop_fiber();
+            if (!next_info) {
                 if (g_event_loop_pump_hook) {
                     Sleep(5);
                     continue;
                 }
                 break;
             }
-            g_event_loop.running_fiber = next_fiber;
-            SwitchToFiber(next_fiber);
-            if (g_fiber_to_delete) {
-                DeleteFiber(g_fiber_to_delete);
-                g_fiber_to_delete = NULL;
+            sph_exception_state saved_main_exc;
+            sph_swap_exception_state(&next_info->exc_state, &saved_main_exc);
+            g_event_loop.running_fiber = next_info->fiber;
+            SwitchToFiber(next_info->fiber);
+            sph_swap_exception_state(&saved_main_exc, &next_info->exc_state);
+            if (g_fiber_ctx_to_delete) {
+                DeleteFiber(g_fiber_ctx_to_delete->fiber);
+                free(g_fiber_ctx_to_delete);
+                g_fiber_ctx_to_delete = NULL;
             }
             g_event_loop.running_fiber = g_event_loop.main_fiber;
         }
-        return p->value;
+        return p;
     }
+}
+
+void* sph_promise_await(void* promise_ptr) {
+    sph_promise* p = sph_promise_wait_settled(promise_ptr);
+    if (!p) return NULL;
+    int32_t st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+    if (st == SPH_PROMISE_REJECTED || st == SPH_PROMISE_CANCELLED) {
+        sph_panic("sph_promise_await: awaited a rejected or cancelled promise (use sph_promise_await_result for Result propagation)");
+    }
+    return p->value;
+}
+
+void* sph_promise_await_result(void* promise_ptr) {
+    sph_promise* p = sph_promise_wait_settled(promise_ptr);
+    if (!p) {
+        static const char k_null_err[] = "Null promise";
+        void* err = (void*)k_null_err;
+        return sph_result_create_err(sizeof(void*), &err);
+    }
+    int32_t st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+    if (st == SPH_PROMISE_FULFILLED) {
+        void* val = p->value;
+        return sph_result_create_ok(sizeof(void*), &val);
+    }
+    void* err = p->error ? p->error : (void*)"Promise rejected";
+    return sph_result_create_err(sizeof(void*), &err);
 }
 
 void sph_event_loop_run(void) {
@@ -599,19 +782,23 @@ void sph_event_loop_run(void) {
                 break;
             }
         }
-        void* next_fiber = sph_event_loop_pop_fiber();
-        if (!next_fiber) {
+        sph_coroutine_start_info* next_info = (sph_coroutine_start_info*)sph_event_loop_pop_fiber();
+        if (!next_info) {
             if (g_event_loop_pump_hook) {
                 Sleep(10);
                 continue;
             }
             break;
         }
-        g_event_loop.running_fiber = next_fiber;
-        SwitchToFiber(next_fiber);
-        if (g_fiber_to_delete) {
-            DeleteFiber(g_fiber_to_delete);
-            g_fiber_to_delete = NULL;
+        sph_exception_state saved_main_exc;
+        sph_swap_exception_state(&next_info->exc_state, &saved_main_exc);
+        g_event_loop.running_fiber = next_info->fiber;
+        SwitchToFiber(next_info->fiber);
+        sph_swap_exception_state(&saved_main_exc, &next_info->exc_state);
+        if (g_fiber_ctx_to_delete) {
+            DeleteFiber(g_fiber_ctx_to_delete->fiber);
+            free(g_fiber_ctx_to_delete);
+            g_fiber_ctx_to_delete = NULL;
         }
         g_event_loop.running_fiber = g_event_loop.main_fiber;
     }
@@ -627,7 +814,20 @@ typedef struct sph_posix_coro {
     void* arg;
     void* promise;
     int is_finished;
+    sph_exception_state exc_state;
+    sph_async_jmp_buf cancel_jmp;
 } sph_posix_coro;
+
+static int sph_promise_is_settled_state(int32_t st) {
+    return st == SPH_PROMISE_FULFILLED || st == SPH_PROMISE_REJECTED || st == SPH_PROMISE_CANCELLED;
+}
+
+static int sph_coro_should_cancel(sph_promise* p) {
+    if (!p) return 0;
+    if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) == SPH_PROMISE_CANCELLED) return 1;
+    if (p->cancel_token && sph_cancel_token_is_cancelled(p->cancel_token)) return 1;
+    return 0;
+}
 
 static ucontext_t g_posix_main_ctx;
 static sph_posix_coro* g_current_coro = NULL;
@@ -643,11 +843,26 @@ void sph_event_loop_init(void) {
 static void sph_posix_coro_entry(void) {
     sph_posix_coro* coro = g_current_coro;
     if (coro) {
-        typedef void* (*sph_coro_fn)(void*);
-        sph_coro_fn func = (sph_coro_fn)(intptr_t)coro->fn_ptr;
-        void* retVal = func(coro->arg);
+        if (SPH_ASYNC_SETJMP(coro->cancel_jmp) == 0) {
+            if (!sph_coro_should_cancel((sph_promise*)coro->promise)) {
+                typedef void* (*sph_coro_fn)(void*);
+                sph_coro_fn func = (sph_coro_fn)(intptr_t)coro->fn_ptr;
+                void* retVal = func(coro->arg);
+                if (coro->promise) {
+                    if (sph_coro_should_cancel((sph_promise*)coro->promise)) {
+                        sph_promise_cancel(coro->promise);
+                    } else {
+                        sph_promise_resolve(coro->promise, retVal);
+                    }
+                }
+            } else if (coro->promise) {
+                sph_promise_cancel(coro->promise);
+            }
+        } else if (coro->promise) {
+            sph_promise_cancel(coro->promise);
+        }
         if (coro->promise) {
-            sph_promise_resolve(coro->promise, retVal);
+            sph_promise_release(coro->promise);
         }
         coro->is_finished = 1;
         setcontext(&g_posix_main_ctx);
@@ -659,12 +874,20 @@ void* sph_event_loop_spawn(void* fn_ptr, void* arg) {
     sph_event_loop_init();
 
     void* volatile promise = sph_promise_create();
+    if (!promise) return NULL;
+    sph_promise_retain(promise);
     sph_posix_coro* volatile coro = (sph_posix_coro*)malloc(sizeof(sph_posix_coro));
-    if (!coro) return NULL;
+    if (!coro) {
+        sph_promise_release(promise);
+        sph_promise_release(promise);
+        return NULL;
+    }
     coro->fn_ptr = fn_ptr;
     coro->arg = arg;
     coro->promise = promise;
     coro->is_finished = 0;
+    coro->exc_state.top_frame = NULL;
+    coro->exc_state.current_exception = NULL;
 
     getcontext(&coro->ctx);
     coro->ctx.uc_stack.ss_sp = coro->stack;
@@ -680,41 +903,79 @@ void sph_event_loop_yield(void) {
     sph_event_loop_init();
     if (g_current_coro) {
         sph_posix_coro* cur = g_current_coro;
+        if (sph_coro_should_cancel((sph_promise*)cur->promise)) {
+            SPH_ASYNC_LONGJMP(cur->cancel_jmp);
+        }
         sph_event_loop_queue_fiber(cur);
         g_current_coro = NULL;
         swapcontext(&cur->ctx, &g_posix_main_ctx);
+        if (sph_coro_should_cancel((sph_promise*)cur->promise)) {
+            SPH_ASYNC_LONGJMP(cur->cancel_jmp);
+        }
     }
 }
 
-void* sph_promise_await(void* promise_ptr) {
+static sph_promise* sph_promise_wait_settled(void* promise_ptr) {
     if (!promise_ptr) return NULL;
     sph_promise* p = (sph_promise*)promise_ptr;
-    if (p->state != SPH_PROMISE_PENDING) {
-        return p->value;
+    if (sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE))) {
+        return p;
     }
 
     sph_event_loop_init();
     if (g_current_coro) {
         sph_posix_coro* cur = g_current_coro;
-        while (p->state == SPH_PROMISE_PENDING) {
+        while (!sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE))) {
+            if (sph_coro_should_cancel((sph_promise*)cur->promise)) {
+                SPH_ASYNC_LONGJMP(cur->cancel_jmp);
+            }
             sph_promise_add_waiter(p, cur);
             g_current_coro = NULL;
             swapcontext(&cur->ctx, &g_posix_main_ctx);
         }
-        return p->value;
+        return p;
     } else {
-        while (p->state == SPH_PROMISE_PENDING) {
+        while (!sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE))) {
             void* next = sph_event_loop_pop_fiber();
             if (!next) break;
             sph_posix_coro* coro = (sph_posix_coro*)next;
+            sph_exception_state saved_main_exc;
+            sph_swap_exception_state(&coro->exc_state, &saved_main_exc);
             g_current_coro = coro;
             swapcontext(&g_posix_main_ctx, &coro->ctx);
+            sph_swap_exception_state(&saved_main_exc, &coro->exc_state);
             if (coro->is_finished) {
                 free(coro);
             }
         }
-        return p->value;
+        return p;
     }
+}
+
+void* sph_promise_await(void* promise_ptr) {
+    sph_promise* p = sph_promise_wait_settled(promise_ptr);
+    if (!p) return NULL;
+    int32_t st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+    if (st == SPH_PROMISE_REJECTED || st == SPH_PROMISE_CANCELLED) {
+        sph_panic("sph_promise_await: awaited a rejected or cancelled promise (use sph_promise_await_result for Result propagation)");
+    }
+    return p->value;
+}
+
+void* sph_promise_await_result(void* promise_ptr) {
+    sph_promise* p = sph_promise_wait_settled(promise_ptr);
+    if (!p) {
+        static const char k_null_err[] = "Null promise";
+        void* err = (void*)k_null_err;
+        return sph_result_create_err(sizeof(void*), &err);
+    }
+    int32_t st = __atomic_load_n(&p->state, __ATOMIC_ACQUIRE);
+    if (st == SPH_PROMISE_FULFILLED) {
+        void* val = p->value;
+        return sph_result_create_ok(sizeof(void*), &val);
+    }
+    void* err = p->error ? p->error : (void*)"Promise rejected";
+    return sph_result_create_err(sizeof(void*), &err);
 }
 
 void sph_event_loop_run(void) {
@@ -728,8 +989,11 @@ void sph_event_loop_run(void) {
         void* next = sph_event_loop_pop_fiber();
         if (!next) break;
         sph_posix_coro* coro = (sph_posix_coro*)next;
+        sph_exception_state saved_main_exc;
+        sph_swap_exception_state(&coro->exc_state, &saved_main_exc);
         g_current_coro = coro;
         swapcontext(&g_posix_main_ctx, &coro->ctx);
+        sph_swap_exception_state(&saved_main_exc, &coro->exc_state);
         if (coro->is_finished) {
             free(coro);
         }

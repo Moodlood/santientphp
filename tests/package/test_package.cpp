@@ -303,3 +303,43 @@ TEST_CASE("Package: Lockfile pins and restores exact git commit SHA") {
     std::filesystem::remove_all(testDir, ec);
 }
 
+TEST_CASE("Package: Lockfile computeSha256 matches NIST FIPS 180-4 and detects tampering") {
+    CHECK_EQ(Lockfile::computeSha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK_EQ(Lockfile::computeSha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK_EQ(Lockfile::computeSha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    std::filesystem::path testDir = "test_tamper_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(testDir, ec);
+    std::filesystem::create_directories(testDir / "dep_a", ec);
+
+    std::string err;
+    CHECK(PackageManager::initProject(testDir, err));
+    {
+        std::ofstream f(testDir / "dep_a" / "mod.sph");
+        f << "<?php\nfn safe(): i32 { return 1; }\n";
+    }
+    CHECK(PackageManager::addDependency(testDir, "dep_a", "dep_a", false, err));
+    CHECK(PackageManager::generateLockfile(testDir, err));
+    CHECK(PackageManager::verifyLockfile(testDir, err));
+
+    {
+        std::ofstream f(testDir / "dep_a" / "mod.sph", std::ios::app);
+        f << "// tampered\n";
+    }
+    CHECK(!PackageManager::verifyLockfile(testDir, err));
+
+    Lockfile insecureLf;
+    LockedPackage insecurePkg;
+    insecurePkg.name = "bad_dep";
+    insecurePkg.version = "0.1.0";
+    insecurePkg.source = "git://insecure.example.com/repo.git";
+    insecurePkg.commit = "0123456789abcdef0123456789abcdef01234567";
+    insecureLf.addOrUpdatePackage(insecurePkg);
+    CHECK(insecureLf.toFile(testDir / "sph.lock"));
+    CHECK(!PackageManager::restoreDependencies(testDir, err));
+
+    std::filesystem::remove_all(testDir, ec);
+}
+

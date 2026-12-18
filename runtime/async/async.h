@@ -66,23 +66,45 @@ void sph_mutex_destroy(void* mutex_ptr);
 typedef enum sph_promise_state {
     SPH_PROMISE_PENDING = 0,
     SPH_PROMISE_FULFILLED = 1,
-    SPH_PROMISE_REJECTED = 2
+    SPH_PROMISE_REJECTED = 2,
+    SPH_PROMISE_CANCELLED = 3
 } sph_promise_state;
 
 typedef struct sph_promise {
     int32_t state;
+    int32_t ref_count;
     void* value;
+    void* error;
+    void* cancel_token;
     void** waiting_fibers;
     int32_t waiting_count;
     int32_t waiting_capacity;
 } sph_promise;
 
+typedef struct sph_cancel_token {
+    int32_t cancelled;
+    int32_t ref_count;
+} sph_cancel_token;
+
+void* sph_cancel_token_create(void);
+void sph_cancel_token_cancel(void* token_ptr);
+int32_t sph_cancel_token_is_cancelled(void* token_ptr);
+void sph_cancel_token_destroy(void* token_ptr);
+
 void* sph_promise_create(void);
+void sph_promise_retain(void* promise_ptr);
+void sph_promise_release(void* promise_ptr);
 void sph_promise_resolve(void* promise_ptr, void* value);
 void sph_promise_reject(void* promise_ptr, void* error);
+void sph_promise_cancel(void* promise_ptr);
+void sph_promise_set_cancel_token(void* promise_ptr, void* token_ptr);
 int32_t sph_promise_is_ready(void* promise_ptr);
+int32_t sph_promise_is_rejected(void* promise_ptr);
+int32_t sph_promise_is_cancelled(void* promise_ptr);
 void* sph_promise_get_value(void* promise_ptr);
+void* sph_promise_get_error(void* promise_ptr);
 void* sph_promise_await(void* promise_ptr);
+void* sph_promise_await_result(void* promise_ptr);
 void sph_promise_destroy(void* promise_ptr);
 
 void sph_event_loop_init(void);

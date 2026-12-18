@@ -75,7 +75,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ cmake ninja-build libsqlite3-dev libx11-dev libgl1-mesa-dev xvfb
+          sudo apt-get install -y gcc g++ clang cmake ninja-build libsqlite3-dev libx11-dev libgl1-mesa-dev xvfb
 
       - name: Configure CMake
         run: |
@@ -120,6 +120,35 @@ jobs:
           ./build/bin/sphc run examples/hello.sph
           echo "=== Running: sphc run examples/flagship_showcase.sph ==="
           ./build/bin/sphc run examples/flagship_showcase.sph
+          echo "=== Running: LLVM backend parity check (--backend=llvm) ==="
+          ./build/bin/sphc run --backend=llvm -O2 examples/hello.sph
+          ./build/bin/sphc run --backend=llvm -O2 examples/flagship_showcase.sph
+
+  build-and-test-macos:
+    name: Build & Test (macOS ARM64 Tier 2 - LLVM Backend)
+    runs-on: macos-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          brew install cmake ninja
+
+      - name: Configure CMake
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Compiler, Runtime & Tests
+        run: |
+          ninja -C build
+
+      - name: Verify LLVM Backend Execution on Apple Silicon
+        run: |
+          ./build/bin/sphc doctor
+          ./build/bin/sphc run --backend=llvm -O2 examples/hello.sph
+          ./build/bin/sphc run --backend=llvm -O2 examples/flagship_showcase.sph
 
   sanitize-asan-ubsan:
     name: Sanitize (Linux ASan + UBSan)
@@ -132,7 +161,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ cmake ninja-build libsqlite3-dev libx11-dev libgl1-mesa-dev xvfb
+          sudo apt-get install -y gcc g++ clang cmake ninja-build libsqlite3-dev libx11-dev libgl1-mesa-dev xvfb
 
       - name: Configure CMake (ASan + UBSan)
         run: |

@@ -5,6 +5,14 @@
 extern "C" fn sph_thread_sleep_ms(ms: i32): void;
 extern "C" fn sph_event_loop_yield(): void;
 extern "C" fn sph_event_loop_run(): void;
+extern "C" fn sph_cancel_token_create(): *u8;
+extern "C" fn sph_cancel_token_cancel(token: *u8): void;
+extern "C" fn sph_cancel_token_is_cancelled(token: *u8): i32;
+extern "C" fn sph_cancel_token_destroy(token: *u8): void;
+extern "C" fn sph_promise_cancel(promise: *u8): void;
+extern "C" fn sph_promise_is_rejected(promise: *u8): i32;
+extern "C" fn sph_promise_is_cancelled(promise: *u8): i32;
+extern "C" fn sph_promise_await_result(promise: *u8): *u8;
 
 fn sleep_ms(ms: i32): void {
     sph_thread_sleep_ms(ms);
@@ -16,5 +24,21 @@ fn yield_now(): void {
 
 fn run_event_loop(): void {
     sph_event_loop_run();
+}
+
+fn cancel_token_create(): *u8 {
+    return sph_cancel_token_create();
+}
+
+fn cancel_token_cancel(token: *u8): void {
+    sph_cancel_token_cancel(token);
+}
+
+fn cancel_token_is_cancelled(token: *u8): bool {
+    return sph_cancel_token_is_cancelled(token) != 0;
+}
+
+fn cancel_token_destroy(token: *u8): void {
+    sph_cancel_token_destroy(token);
 }
 

@@ -40,6 +40,21 @@ public:
                                      bool linkNetwork = true,
                                      const std::string& sanitizeFlags = "") const;
 
+    [[nodiscard]] bool linkLLVMExecutable(const std::filesystem::path& llvmIrPath,
+                                         const std::filesystem::path& outputPath,
+                                         const std::vector<std::filesystem::path>& runtimeLibPaths,
+                                         std::string& errorMsg,
+                                         const std::string& optLevel = "",
+                                         bool debugInfo = false,
+                                         const Target& target = Target::getHostTarget(),
+                                         bool isGui = false,
+                                         const std::filesystem::path& guiLibPath = "",
+                                         const std::filesystem::path& resourceObjPath = "",
+                                         const std::vector<std::string>& extraLibs = {},
+                                         const std::vector<std::filesystem::path>& libSearchPaths = {},
+                                         bool linkNetwork = true,
+                                         const std::string& sanitizeFlags = "") const;
+
     [[nodiscard]] std::optional<std::string> findCrossToolchain(const Target& target) const;
 };
 

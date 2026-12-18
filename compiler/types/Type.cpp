@@ -17,6 +17,7 @@ std::string Type::toString() const {
         case TypeKind::Error:     return "<error>";
         case TypeKind::Unknown:  return "<unknown>";
         case TypeKind::Function: return "function";
+        case TypeKind::Closure:  return "closure";
         case TypeKind::Struct:   return "struct";
         case TypeKind::Array:    return "array";
         case TypeKind::Slice:     return "slice";

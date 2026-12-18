@@ -11,6 +11,7 @@
 extern "C" {
     void* sph_alloc(int64_t size);
     void sph_free(void* ptr);
+    void sph_ffi_free(void* ptr);
     int64_t sph_alloc_count(void);
     int64_t sph_free_count(void);
     int64_t sph_current_bytes(void);
@@ -210,6 +211,23 @@ TEST_CASE("Escape Analysis Hardening: Iteration-local loop allocation with domin
     EscapeAnalysisPass pass;
     bool changed = pass.runOnFunction(fn);
     CHECK(changed); // Safely demotes iteration-local loop allocation to entry-block AllocaInst
+}
+
+TEST_CASE("Memory Safety: Corrupted header fails validation and sph_ffi_free handles C malloc") {
+    void* rawC = std::malloc(64);
+    CHECK(rawC != nullptr);
+    CHECK_EQ(sph_mem_validate_ptr(rawC), 0);
+    sph_ffi_free(rawC);
+
+    void* managed = sph_alloc(32);
+    CHECK(managed != nullptr);
+    CHECK_EQ(sph_mem_validate_ptr(managed), 1);
+    uint32_t* headerMagic = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(managed) - 32);
+    uint32_t savedMagic = *headerMagic;
+    *headerMagic = 0xBAD0BEEFU;
+    CHECK_EQ(sph_mem_validate_ptr(managed), 0);
+    *headerMagic = savedMagic;
+    sph_free(managed);
 }
 
 } // namespace sph

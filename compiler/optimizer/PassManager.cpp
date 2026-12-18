@@ -11,6 +11,7 @@
 #include "LoopInvariantCodeMotionPass.hpp"
 #include "LoopUnrollPass.hpp"
 #include "Mem2RegPass.hpp"
+#include "SROAPass.hpp"
 #include "StoreToLoadForwardingPass.hpp"
 #include "StrengthReductionPass.hpp"
 #include "TailCallPass.hpp"
@@ -40,6 +41,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
+        pm.addFunctionPass(std::make_unique<SROAPass>());
         pm.addFunctionPass(std::make_unique<ConstantFoldingPass>());
         pm.addFunctionPass(std::make_unique<AlgebraicSimplificationPass>());
         pm.addFunctionPass(std::make_unique<StrengthReductionPass>());
@@ -54,6 +56,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
+        pm.addFunctionPass(std::make_unique<SROAPass>());
         pm.addFunctionPass(std::make_unique<ConstantFoldingPass>());
         pm.addFunctionPass(std::make_unique<AlgebraicSimplificationPass>());
         pm.addFunctionPass(std::make_unique<CommonSubexpressionEliminationPass>());
@@ -72,6 +75,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
+        pm.addFunctionPass(std::make_unique<SROAPass>());
         pm.addFunctionPass(std::make_unique<ConstantFoldingPass>());
         pm.addFunctionPass(std::make_unique<CommonSubexpressionEliminationPass>());
         pm.addFunctionPass(std::make_unique<ControlFlowOptimizationPass>());
@@ -87,6 +91,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
+        pm.addFunctionPass(std::make_unique<SROAPass>());
         pm.addFunctionPass(std::make_unique<ConstantFoldingPass>());
         pm.addFunctionPass(std::make_unique<AlgebraicSimplificationPass>());
         pm.addFunctionPass(std::make_unique<CommonSubexpressionEliminationPass>());

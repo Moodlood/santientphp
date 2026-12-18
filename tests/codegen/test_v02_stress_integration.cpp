@@ -603,3 +603,43 @@ TEST_CASE("Stress 22: Phase 1 Optimizer & ABI Regression Matrix (-O0 to -O3)") {
         "}\n";
     CHECK(compileAndRunSPH(code, {"7", "5", "7"}, "22_phase1_matrix"));
 }
+
+TEST_CASE("Stress 23: Recursive Vec<Box<T>> destruction and throw lexical cleanup") {
+    std::string code =
+        "<?php\n"
+        "extern \"C\" fn sph_mem_reset_stats(): void;\n"
+        "extern \"C\" fn sph_current_bytes(): i64;\n"
+        "struct Item {\n"
+        "    id: i32,\n"
+        "}\n"
+        "fn test_nested_vec_drop(): i64 {\n"
+        "    sph_mem_reset_stats();\n"
+        "    {\n"
+        "        mut v: Vec<Box<Item>> = Vec::new();\n"
+        "        mut i: i32 = 0;\n"
+        "        while (i < 10) {\n"
+        "            v.push(Box::new(Item { id: i }));\n"
+        "            i = i + 1;\n"
+        "        }\n"
+        "    }\n"
+        "    return sph_current_bytes();\n"
+        "}\n"
+        "fn test_throw_cleanup(): i64 {\n"
+        "    sph_mem_reset_stats();\n"
+        "    try {\n"
+        "        let b = Box::new(Item { id: 99 });\n"
+        "        if (b.id == 99) {\n"
+        "            throw \"unwind cleanup\";\n"
+        "        }\n"
+        "    } catch ($e) {\n"
+        "        return sph_current_bytes();\n"
+        "    }\n"
+        "    return -1 as i64;\n"
+        "}\n"
+        "fn main(): i32 {\n"
+        "    println(test_nested_vec_drop());\n"
+        "    println(test_throw_cleanup());\n"
+        "    return 0;\n"
+        "}\n";
+    CHECK(compileAndRunSPH(code, {"0", "0"}, "23_vec_and_throw_drop"));
+}

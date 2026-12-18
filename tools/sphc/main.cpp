@@ -118,6 +118,7 @@ void printHelp() {
               << "Options:\n"
               << "  -o <path>               Output binary or file path\n"
               << "  -t, --target <triple>   Set target compilation triple (e.g. x86_64-linux, aarch64-linux)\n"
+              << "  --backend=<name>        Select codegen backend: native (default x86_64) or llvm (via clang)\n"
               << "  --list-targets          List supported target triples and architectures\n"
               << "  -g, -g0..3              Emit debug information (DWARF / line tables)\n"
               << "  -O, -O0..3, -Os, -Oz    Set optimization level (default: -O0 or manifest)\n"
@@ -129,9 +130,9 @@ void printHelp() {
               << "  --compat-php            Enable PHP compatibility mode\n"
               << "  --gui                   Compile as native GUI application (Windows GUI subsystem)\n"
               << "  --subsystem=<subsys>    Set PE subsystem (windows, console)\n"
-              << "  --check-bounds          Enable runtime array/slice/string bounds and null traps\n"
+              << "  --check-bounds          Enable runtime array/slice/string bounds and null traps (default)\n"
               << "  --no-bounds-check       Disable runtime bounds and null traps\n"
-              << "  --release               Optimize at -O2 and disable runtime bounds traps\n"
+              << "  --release               Optimize at -O2 (bounds checks remain enabled unless --no-bounds-check is passed)\n"
               << "  --sanitize=<modes>      Forward sanitizer instrumentation flags (e.g. address,undefined)\n"
               << "  --filter=<substr>       Filter #[test] tests by name substring (for 'test')\n"
               << "  -l<lib>                 Link external system library (e.g. -luser32 -lgdi32)\n"
@@ -299,7 +300,7 @@ std::filesystem::path compileWindowsGuiResource(const std::string& iconPath, con
 std::unique_ptr<sph::IRModule> compileToIR(const std::string& path, sph::SourceManager& sourceManager,
                                            sph::DiagnosticEmitter& emitter, bool forceDynamic = false,
                                            sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0,
-                                           bool checkBounds = false) {
+                                           bool checkBounds = true) {
     auto fileIdOpt = sourceManager.loadFile(path);
     if (!fileIdOpt) {
         std::cerr << "error: could not open source file '" << path << "'\n";
@@ -421,7 +422,7 @@ int cmdCheck(const std::string& path, bool forceDynamic = false, sph::Optimizati
 }
 
 int cmdIr(const std::string& path, bool forceDynamic = false, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0,
-          bool checkBounds = false) {
+          bool checkBounds = true) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds);
@@ -543,7 +544,7 @@ static std::vector<std::filesystem::path> resolveModularRuntimeLibs(const Runtim
 int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDynamic = false,
                sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
                const sph::Target& target = sph::Target::getHostTarget(),
-               RuntimeDeps* outDeps = nullptr, bool checkBounds = false) {
+               RuntimeDeps* outDeps = nullptr, bool checkBounds = true) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds);
@@ -579,12 +580,17 @@ int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDy
 
 int cmdEmitLlvm(const std::string& path, const std::string& outPath, bool forceDynamic = false,
                 sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
-                const sph::Target& target = sph::Target::getHostTarget(), bool checkBounds = false) {
+                const sph::Target& target = sph::Target::getHostTarget(), bool checkBounds = true,
+                RuntimeDeps* outDeps = nullptr) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds);
     if (!irModule) {
         return 1;
+    }
+
+    if (outDeps) {
+        *outDeps = analyzeModuleRuntimeDeps(*irModule);
     }
 
     if (!outPath.empty()) {
@@ -639,19 +645,22 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
              bool isGui = false, const std::string& iconPath = "",
              const std::vector<std::string>& extraLibs = {},
              const std::vector<std::filesystem::path>& libSearchPaths = {},
-             bool subsystemExplicit = false, bool checkBounds = false,
-             const std::string& sanitizeFlags = "") {
+             bool subsystemExplicit = false, bool checkBounds = true,
+             const std::string& sanitizeFlags = "", bool useLlvmBackend = false) {
     std::filesystem::path srcPath(path);
     if (outExe.empty()) {
         outExe = srcPath.stem().string() + target.getExecutableExtension();
     }
 
-    std::filesystem::path asmPath = srcPath.stem().string() + ".s";
+    bool effectiveLlvm = useLlvmBackend || (target.getArch() == sph::TargetArch::AArch64);
+    std::filesystem::path codePath = srcPath.stem().string() + (effectiveLlvm ? ".ll" : ".s");
 
     RuntimeDeps runtimeDeps;
-    int asmRes = cmdEmitAsm(path, asmPath.string(), forceDynamic, optLevel, debugInfo, target, &runtimeDeps, checkBounds);
-    if (asmRes != 0) {
-        return asmRes;
+    int emitRes = effectiveLlvm
+        ? cmdEmitLlvm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, checkBounds, &runtimeDeps)
+        : cmdEmitAsm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, &runtimeDeps, checkBounds);
+    if (emitRes != 0) {
+        return emitRes;
     }
 
     bool linkNet = false;
@@ -668,8 +677,11 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
     sph::Linker linker;
     std::string errorMsg;
     std::string optFlag = (optLevel != sph::OptimizationLevel::O0) ? sph::optimizationLevelToString(optLevel) : "";
-    bool linkOk = linker.linkExecutable(asmPath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target,
-                                        guiSubsystem, guiLib, resObj, extraLibs, libSearchPaths, linkNet, sanitizeFlags);
+    bool linkOk = effectiveLlvm
+        ? linker.linkLLVMExecutable(codePath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target,
+                                    guiSubsystem, guiLib, resObj, extraLibs, libSearchPaths, linkNet, sanitizeFlags)
+        : linker.linkExecutable(codePath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target,
+                                guiSubsystem, guiLib, resObj, extraLibs, libSearchPaths, linkNet, sanitizeFlags);
 
     if (!resObj.empty()) {
         std::error_code ec;
@@ -682,18 +694,19 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
     if (!linkOk) {
         if (target.isCrossCompileFromHost()) {
             std::cout << "sphc: note: " << errorMsg << "\n";
-            std::cout << "sphc: target assembly generated: " << asmPath.string() << "\n";
+            std::cout << "sphc: target output generated: " << codePath.string() << "\n";
             return 0;
         }
-        std::filesystem::remove(asmPath);
+        std::filesystem::remove(codePath);
         std::cerr << "error: " << errorMsg << "\n";
         return 1;
     }
 
-    // Clean up temporary .s file on successful host link
-    std::filesystem::remove(asmPath);
+    // Clean up temporary .s / .ll file on successful host link
+    std::filesystem::remove(codePath);
 
     std::cout << "Successfully compiled: " << outExe << " (target: " << target.getShortName()
+              << ", backend: " << (effectiveLlvm ? "llvm" : "native")
               << (guiSubsystem ? ", subsystem: windows" : ", subsystem: console") << ")\n";
     return 0;
 }
@@ -704,8 +717,8 @@ int cmdRun(const std::string& path, bool forceDynamic = false,
            bool isGui = false, const std::string& iconPath = "",
            const std::vector<std::string>& extraLibs = {},
            const std::vector<std::filesystem::path>& libSearchPaths = {},
-           bool subsystemExplicit = false, bool checkBounds = false,
-           const std::string& sanitizeFlags = "") {
+           bool subsystemExplicit = false, bool checkBounds = true,
+           const std::string& sanitizeFlags = "", bool useLlvmBackend = false) {
     if (target.isCrossCompileFromHost()) {
         std::cerr << "error: 'run' command cannot execute binaries cross-compiled for target '"
                   << target.getCanonicalTriple() << "' on host system '"
@@ -719,7 +732,7 @@ int cmdRun(const std::string& path, bool forceDynamic = false,
     std::string tempExe = (std::filesystem::temp_directory_path() / (srcPath.stem().string() + ext)).string();
 
     int buildRes = cmdBuild(path, tempExe, forceDynamic, optLevel, debugInfo, target, isGui, iconPath,
-                            extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags);
+                            extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend);
     if (buildRes != 0) {
         return buildRes;
     }
@@ -947,7 +960,7 @@ static int runSphTestFile(const std::string& filePath, const std::string& filter
 
 int cmdTest(const std::string& path, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
             const sph::Target& target = sph::Target::getHostTarget(),
-            const std::string& filter = "", bool checkBounds = false,
+            const std::string& filter = "", bool checkBounds = true,
             const std::string& sanitizeFlags = "") {
     if (!path.empty()) {
         if (std::filesystem::is_directory(path)) {
@@ -1318,8 +1331,9 @@ int main(int argc, char* argv[]) {
     std::string docTitle;
     bool isGui = false;
     bool subsystemExplicit = false;
-    bool checkBounds = false;
+    bool checkBounds = true;
     bool boundsExplicit = false;
+    bool useLlvmBackend = false;
     std::string sanitizeFlags;
     std::string testFilter;
     std::string iconPath;
@@ -1361,9 +1375,25 @@ int main(int argc, char* argv[]) {
                 optLevel = sph::OptimizationLevel::O2;
                 optSpecified = true;
             }
-            if (!boundsExplicit) {
-                checkBounds = false;
-                boundsExplicit = true;
+        } else if (a.rfind("--backend=", 0) == 0) {
+            std::string b = std::string(a.substr(10));
+            if (b == "llvm") {
+                useLlvmBackend = true;
+            } else if (b == "native") {
+                useLlvmBackend = false;
+            } else {
+                std::cerr << "error: unknown backend '" << b << "' (expected 'native' or 'llvm')\n";
+                return 1;
+            }
+        } else if (a == "--backend" && i + 1 < argc) {
+            std::string b = argv[++i];
+            if (b == "llvm") {
+                useLlvmBackend = true;
+            } else if (b == "native") {
+                useLlvmBackend = false;
+            } else {
+                std::cerr << "error: unknown backend '" << b << "' (expected 'native' or 'llvm')\n";
+                return 1;
             }
         } else if (a.rfind("--sanitize=", 0) == 0) {
             sanitizeFlags = std::string(a.substr(11));
@@ -1553,7 +1583,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         return cmdBuild(srcFile, outPath, forceDynamic, optLevel, debugInfo, target, isGui, iconPath,
-                        extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags);
+                        extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend);
     }
 
     if (arg1 == "run") {
@@ -1563,7 +1593,7 @@ int main(int argc, char* argv[]) {
         }
         sph::Target runTarget = targetExplicit ? target : sph::Target::getHostTarget();
         return cmdRun(srcFile, forceDynamic, optLevel, debugInfo, runTarget, isGui, iconPath,
-                      extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags);
+                      extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend);
     }
 
     if (arg1 == "test") {

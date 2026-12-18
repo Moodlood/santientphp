@@ -285,8 +285,15 @@ def run_benchmarks(warmup=2, iterations=5, update_docs=False):
                 php_src = b_dir / bench["php"]
                 metrics, _ = measure_command(["php", str(php_src)], warmup=1, iterations=iterations)
                 if metrics:
-                    bench_result["php"] = {"type": "interpreted / JIT", **metrics}
+                    bench_result["php"] = {"type": "interpreted", **metrics}
                     print(f"  PHP 8.2 (Zend):    {metrics['exec_ms']} ms (interpreted)")
+                jit_metrics, _ = measure_command(
+                    ["php", "-d", "opcache.enable_cli=1", "-d", "opcache.jit=1255", "-d", "opcache.jit_buffer_size=64M", str(php_src)],
+                    warmup=2, iterations=iterations,
+                )
+                if jit_metrics:
+                    bench_result["php_jit"] = {"type": "JIT (opcache.jit=1255)", **jit_metrics}
+                    print(f"  PHP 8.2 (JIT):     {jit_metrics['exec_ms']} ms (opcache JIT)")
 
             results.append(bench_result)
 

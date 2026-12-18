@@ -1,10 +1,14 @@
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
 #include "compiler/lexer/Lexer.hpp"
+#include "compiler/lsp/Json.hpp"
 #include "compiler/parser/Parser.hpp"
+#include "compiler/semantic/SemanticAnalyzer.hpp"
 #include "compiler/source/SourceManager.hpp"
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -15,7 +19,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     sph::SourceManager sm;
     uint32_t fileId = sm.addSource("fuzz_input.sph", source);
-    sph::DiagnosticEmitter emitter(sm);
+    std::ostringstream nullSink;
+    sph::DiagnosticEmitter emitter(sm, &nullSink);
 
     // Lexer Fuzzing
     try {
@@ -24,18 +29,29 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         while (true) {
             auto tok = lexer.nextToken();
             tokens.push_back(tok);
-            if (tok.is(sph::TokenKind::Eof)) break;
+            if (tok.is(sph::TokenKind::EndOfFile)) break;
             if (tokens.size() > 10000) break; // bounded
         }
     } catch (...) {
         // Must never crash on any arbitrary input
     }
 
-    // Parser Fuzzing
+    // Parser + Semantic Fuzzing
     try {
         sph::Parser parser(fileId, sm, &emitter);
         auto program = parser.parseProgram();
-        (void)program;
+        if (program) {
+            sph::SemanticAnalyzer analyzer(emitter);
+            (void)analyzer.analyze(*program);
+        }
+    } catch (...) {
+        // Must never crash on any arbitrary input
+    }
+
+    // LSP JSON Parser Fuzzing
+    try {
+        auto parsedJson = sph::lsp::JsonValue::parse(source);
+        (void)parsedJson.serialize();
     } catch (...) {
         // Must never crash on any arbitrary input
     }
@@ -57,9 +73,9 @@ int main(int argc, char** argv) {
     }
 
     // Pseudo-random deterministic fuzz suite
-    std::cout << "[Fuzz Harness] Running 1000 synthetic fuzz iterations...\n";
+    std::cout << "[Fuzz Harness] Running 5000 synthetic fuzz iterations (Lexer, Parser, Semantic, JSON)...\n";
     uint32_t seed = 0x12345678;
-    for (int iter = 0; iter < 1000; ++iter) {
+    for (int iter = 0; iter < 5000; ++iter) {
         size_t len = (iter % 256) + 1;
         std::vector<uint8_t> bytes(len);
         for (size_t i = 0; i < len; ++i) {
@@ -68,7 +84,7 @@ int main(int argc, char** argv) {
         }
         LLVMFuzzerTestOneInput(bytes.data(), bytes.size());
     }
-    std::cout << "[Fuzz Harness] 1000 fuzz iterations completed with zero crashes.\n";
+    std::cout << "[Fuzz Harness] 5000 fuzz iterations completed with zero crashes.\n";
     return 0;
 }
 #endif

@@ -1,7 +1,9 @@
 #include "compiler/package/Lockfile.hpp"
+#include "runtime/core/sha256.h"
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <sstream>
-#include <cctype>
 
 namespace sph {
 
@@ -29,12 +31,7 @@ std::string extractQuoted(std::string_view s) {
 
 std::string Lockfile::computeSha256(const std::string& data) {
     char out[65];
-    uint32_t h1 = 0x811c9dc5, h2 = 0x01000193;
-    for (unsigned char c : data) {
-        h1 = (h1 ^ c) * 0x01000193;
-        h2 = (h2 + c) * 0x811c9dc5;
-    }
-    snprintf(out, sizeof(out), "%08x%08x%08x%08x%08x%08x%08x%08x", h1, h2, h1 ^ h2, h1 + h2, ~h1, ~h2, h1 * 31, h2 * 17);
+    sph_sha256_hex(reinterpret_cast<const uint8_t*>(data.data()), data.size(), out);
     return std::string(out);
 }
 
@@ -47,13 +44,33 @@ std::string Lockfile::computeFileSha256(const std::filesystem::path& filePath) {
 }
 
 std::string Lockfile::computeDirSha256(const std::filesystem::path& dirPath) {
-    if (!std::filesystem::exists(dirPath)) return "";
-    std::string combined;
-    for (auto& entry : std::filesystem::recursive_directory_iterator(dirPath)) {
-        if (entry.is_regular_file()) {
-            combined += entry.path().filename().string();
-            combined += computeFileSha256(entry.path());
+    std::error_code ec;
+    if (!std::filesystem::exists(dirPath, ec)) return "";
+    std::vector<std::pair<std::string, std::filesystem::path>> files;
+    for (auto it = std::filesystem::recursive_directory_iterator(dirPath, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
+        if (it->is_directory(ec) && it->path().filename() == ".git") {
+            it.disable_recursion_pending();
+            continue;
         }
+        if (it->is_regular_file(ec)) {
+            auto rel = std::filesystem::relative(it->path(), dirPath, ec).generic_string();
+            files.emplace_back(std::move(rel), it->path());
+        }
+    }
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+        return a.first < b.first;
+    });
+    std::string combined;
+    for (const auto& [rel, fullPath] : files) {
+        std::string fileHash = computeFileSha256(fullPath);
+        auto fsize = std::filesystem::file_size(fullPath, ec);
+        combined += rel;
+        combined += ':';
+        combined += std::to_string(ec ? 0ULL : static_cast<unsigned long long>(fsize));
+        combined += ':';
+        combined += fileHash;
+        combined += '\n';
     }
     return computeSha256(combined);
 }

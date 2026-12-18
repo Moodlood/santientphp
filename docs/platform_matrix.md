@@ -4,11 +4,10 @@
 
 | Tier | OS / Target Platform | Architecture | ABI Standard | Default Toolchain | Status |
 |---|---|---|---|---|---|
-| **Tier 1 (Primary)** | Windows 10, 11, Server 2019+ | x86_64 (AMD64) | Microsoft x64 Calling Convention | MinGW-w64 (GCC 12+ / UCRT64) & MSVC 2022 | **Fully Verified & CI-Gated** |
-| **Tier 1 (Primary)** | Ubuntu 22.04+, Debian 12+, RHEL 9+ | x86_64 (AMD64) | System V AMD64 ABI | GCC 12+, Clang 15+ (glibc 2.31+) | **Fully Verified & CI-Gated** |
-| **Tier 2 (Secondary)** | macOS 12+ (Monterey, Sonoma, Sequoia) | Apple Silicon (aarch64) | ARM64 AAPCS64 Darwin ABI | Apple Clang (Xcode 14+) | Supported via cross-target & LLVM |
-| **Tier 2 (Secondary)** | macOS 12+ (Monterey, Sonoma) | x86_64 | System V AMD64 Darwin ABI | Apple Clang (Xcode 14+) | Supported via cross-target & LLVM |
-| **Tier 2 (Secondary)** | Linux (Alpine, RHEL, Ubuntu) | aarch64 (ARM64) | ARM64 AAPCS64 Linux ABI | GCC 12+ / Clang 15+ (glibc / musl) | Cross-compilation verified |
+| **Tier 1 (Primary)** | Windows 10, 11, Server 2019+ | x86_64 (AMD64) | Microsoft x64 Calling Convention | MinGW-w64 (GCC 12+) | **Fully Verified & CI-Gated (`X86_64CodeGen`)** |
+| **Tier 1 (Primary)** | Ubuntu 22.04+, Debian 12+, RHEL 9+ | x86_64 (AMD64) | System V AMD64 ABI | GCC 12+, Clang 15+ (glibc 2.31+) | **Fully Verified & CI-Gated (`X86_64CodeGen` + `--backend=llvm`)** |
+| **Tier 2 (Secondary)** | macOS 13+ (Ventura, Sonoma, Sequoia) | Apple Silicon (aarch64) | ARM64 AAPCS64 Darwin ABI | Apple Clang (`--backend=llvm` + `clang`) | **Tier 2 Console/CLI via `--backend=llvm` (Native `AArch64CodeGen` & Cocoa GUI planned)** |
+| **Tier 2 (Secondary)** | Linux (Ubuntu, Debian, RHEL) | aarch64 (ARM64) | ARM64 AAPCS64 Linux ABI | Clang 15+ (`--backend=llvm` + `clang`) | **Tier 2 Console/CLI via `--backend=llvm` (Native `AArch64CodeGen` planned)** |
 
 ---
 

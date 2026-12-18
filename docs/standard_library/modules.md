@@ -564,7 +564,10 @@ fn main(): i32 {
 
 ## 13. `std/web.sph` - Native Web Application Framework & Embedded Server
 
-High-performance native web application router, request/response models, and embedded non-blocking HTTP server engine with `WSAPoll` / POSIX `poll` multiplexing.
+High-performance native web application router, request/response models, and embedded non-blocking HTTP server engine with `WSAPoll` / POSIX `epoll` multiplexing.
+
+> [!WARNING]
+> **Plaintext Transport Only:** The embedded server in `std/web.sph` and `libsph_net.a` does not provide native TLS/HTTPS termination. Network-facing deployments MUST place a TLS-terminating reverse proxy (Nginx, Caddy, Envoy) in front of the service.
 
 ### Types & Functions
 

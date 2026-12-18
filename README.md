@@ -65,7 +65,7 @@
   - Native OS multi-threading (`Thread::spawn`, `thread_spawn`, `thread_join`), mutual exclusion locks (`Mutex`), and hardware atomic primitives (`AtomicI32`, `AtomicI64`, `AtomicBool`).
   - Cooperative coroutines (`async fn`, `await`, `Promise<T>`) backed by an integrated event loop runtime.
   - Built-in zero-dependency RFC 6455 WebSocket client with masking, ping/pong heartbeats, and SHA-1/Base64 handshake.
-  - Embedded non-blocking HTTP & WebSocket server engine with `WSAPoll` socket multiplexing.
+  - Embedded non-blocking HTTP & WebSocket server engine with `WSAPoll`/`epoll` socket multiplexing (plaintext only; deploy behind a TLS-terminating reverse proxy for network-facing services).
 - **128-bit SIMD Acceleration**:
   - Hardware vector types (`f32x4`, `i32x4`, `f64x2`, `i64x2`) utilizing x86_64 SSE/AVX instruction sets alongside portable scalar fallbacks.
 - **Dual Native Code-Generation & Advanced Optimizations**:

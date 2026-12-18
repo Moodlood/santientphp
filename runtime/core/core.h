@@ -25,6 +25,7 @@ void sph_println_str_slice(const char* ptr, int64_t len);
 
 void* sph_alloc(int64_t size);
 void sph_free(void* ptr);
+void sph_ffi_free(void* ptr);
 
 int64_t sph_alloc_count(void);
 int64_t sph_free_count(void);
@@ -33,6 +34,18 @@ int64_t sph_peak_bytes(void);
 void sph_mem_reset_stats(void);
 void sph_mem_dump_leaks(void);
 int32_t sph_mem_validate_ptr(void* ptr);
+
+// ============================================================================
+// Thread/Fiber-Local Exception Execution Context
+// ============================================================================
+
+typedef struct sph_exception_state {
+    void* top_frame;
+    void* current_exception;
+} sph_exception_state;
+
+sph_exception_state* sph_current_exception_state(void);
+void sph_swap_exception_state(sph_exception_state* target, sph_exception_state* saved);
 
 // ============================================================================
 // Reference Counted Smart Pointers (Rc<T>)

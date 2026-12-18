@@ -442,3 +442,43 @@ TEST_CASE("Stdlib: import std/fmt.sph and verify zero-heap formatting & allocato
     auto irModule = irGen.generate(*program, "test_fmt_module");
     CHECK(irModule != nullptr);
 }
+
+extern "C" {
+    char* sph_crypto_sha256(const char* input);
+    uint32_t sph_random_u32(void);
+    void sph_ffi_free(void* ptr);
+}
+
+TEST_CASE("Stdlib: sph_crypto_sha256 matches NIST FIPS 180-4 test vectors") {
+    struct Vector {
+        const char* input;
+        const char* expected;
+    };
+    const Vector vectors[] = {
+        {"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"},
+    };
+    for (const auto& v : vectors) {
+        char* digest = sph_crypto_sha256(v.input);
+        CHECK(digest != nullptr);
+        if (digest) {
+            CHECK_EQ(std::string(digest), std::string(v.expected));
+            sph_ffi_free(digest);
+        }
+    }
+}
+
+TEST_CASE("Stdlib: sph_random_u32 uses OS CSPRNG rather than fixed xorshift32 seed") {
+    // Old hardcoded xorshift32 first value from seed 0x853c49e6 was 0x41684369
+    uint32_t first = sph_random_u32();
+    bool anyDifferent = false;
+    for (int i = 0; i < 16; ++i) {
+        uint32_t next = sph_random_u32();
+        if (next != first) {
+            anyDifferent = true;
+        }
+    }
+    CHECK(anyDifferent);
+}

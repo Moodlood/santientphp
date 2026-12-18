@@ -104,11 +104,47 @@ void IRGenerator::emitDropForValue(std::shared_ptr<IRValue> valOrSlot, const std
         return;
     }
     if (type->isVector()) {
+        auto vecType = std::static_pointer_cast<VectorType>(type);
+        auto elemType = vecType ? vecType->getElementType() : nullptr;
         auto handle = valOrSlot;
         if (isSlotPtr) {
             auto ld = std::make_shared<LoadInst>(handle, nextTemp());
             emitInst(ld);
             handle = ld;
+        }
+        if (elemType && elemType->needsDrop() && m_currentFunction && m_currentBlock) {
+            auto lenCall = std::make_shared<CallInst>("sph_vec_len", std::vector<std::shared_ptr<IRValue>>{handle}, Type::getI64(), nextTemp());
+            emitInst(lenCall);
+            auto idxSlot = std::make_shared<AllocaInst>(Type::getI64(), nextTemp());
+            emitInst(idxSlot);
+            emitInst(std::make_shared<StoreInst>(ConstantInt::get(0, Type::getI64()), idxSlot));
+
+            auto* condBb = m_currentFunction->createBlock("vec.drop.cond");
+            auto* bodyBb = m_currentFunction->createBlock("vec.drop.body");
+            auto* exitBb = m_currentFunction->createBlock("vec.drop.exit");
+            emitInst(std::make_shared<BranchInst>(condBb));
+
+            m_currentBlock = condBb;
+            auto curIdx = std::make_shared<LoadInst>(Type::getI64(), idxSlot, nextTemp());
+            emitInst(curIdx);
+            auto hasMore = std::make_shared<BinaryInst>(IROpcode::Less, curIdx, lenCall, Type::getBool(), nextTemp());
+            emitInst(hasMore);
+            emitInst(std::make_shared<CondBranchInst>(hasMore, bodyBb, exitBb));
+
+            m_currentBlock = bodyBb;
+            auto rawElem = std::make_shared<CallInst>("sph_vec_get", std::vector<std::shared_ptr<IRValue>>{handle, curIdx}, PointerType::get(Type::getU8()), nextTemp());
+            emitInst(rawElem);
+            auto elemPtr = std::make_shared<CastInst>(rawElem, PointerType::get(elemType), nextTemp());
+            emitInst(elemPtr);
+            emitDropForValue(elemPtr, elemType, true);
+            auto nextIdx = std::make_shared<BinaryInst>(IROpcode::Add, curIdx, ConstantInt::get(1, Type::getI64()), Type::getI64(), nextTemp());
+            emitInst(nextIdx);
+            emitInst(std::make_shared<StoreInst>(nextIdx, idxSlot));
+            if (!m_currentBlock->hasTerminator()) {
+                emitInst(std::make_shared<BranchInst>(condBb));
+            }
+
+            m_currentBlock = exitBb;
         }
         emitInst(std::make_shared<CallInst>("sph_vec_destroy", std::vector<std::shared_ptr<IRValue>>{handle}, Type::getVoid(), nextTemp()));
         return;
@@ -2388,6 +2424,9 @@ void IRGenerator::visit(ThrowStmt& node) {
         exObj = boxToDynamic(thrownVal);
     }
 
+    flushTempDrops();
+    emitCleanupsDownTo(m_activeTryScopeDepths.empty() ? 0 : m_activeTryScopeDepths.back());
+
     auto callThrow = std::make_shared<CallInst>("sph_exception_throw",
                                                 std::vector<std::shared_ptr<IRValue>>{exObj},
                                                 Type::getVoid(), nextTemp());
@@ -2424,6 +2463,7 @@ void IRGenerator::visit(TryStmt& node) {
     // Try block
     m_currentBlock = tryEntryBlock;
     m_activeExceptionFrames.push_back(frameSlot);
+    m_activeTryScopeDepths.push_back(m_cleanupScopes.size());
     emitInst(std::make_shared<CallInst>("sph_exception_push_frame",
                                                               std::vector<std::shared_ptr<IRValue>>{frameSlot},
                                                               Type::getVoid(), nextTemp()));
@@ -2437,6 +2477,7 @@ void IRGenerator::visit(TryStmt& node) {
                                             Type::getVoid(), nextTemp()));
         emitInst(std::make_shared<BranchInst>(targetFinallyOrEnd));
     }
+    m_activeTryScopeDepths.pop_back();
     m_activeExceptionFrames.pop_back();
 
     // Catch Dispatcher block (arrived via longjmp)

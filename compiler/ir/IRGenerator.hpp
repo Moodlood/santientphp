@@ -159,6 +159,7 @@ private:
     std::vector<std::vector<CleanupEntry>> m_cleanupScopes;
     std::vector<PendingTempDrop> m_pendingTempDrops;
     std::vector<std::shared_ptr<IRValue>> m_activeExceptionFrames;
+    std::vector<size_t> m_activeTryScopeDepths;
     std::unordered_set<std::string> m_byRefVars;
     std::unordered_set<std::string> m_asyncFunctions;
 

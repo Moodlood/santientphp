@@ -61,6 +61,20 @@ bool isSafeShellArg(std::string_view s) {
     return !s.empty();
 }
 
+bool isAllowedGitSource(std::string_view url) {
+    if (!isSafeShellArg(url)) return false;
+    if (url.rfind("https://", 0) == 0 || url.rfind("ssh://", 0) == 0 ||
+        url.rfind("git@", 0) == 0 || url.rfind("file://", 0) == 0) {
+        return true;
+    }
+    // Reject unencrypted network schemes (http://, git://) to prevent MITM tampering
+    if (url.rfind("http://", 0) == 0 || url.rfind("git://", 0) == 0) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::exists(std::filesystem::path(url), ec);
+}
+
 } // namespace
 
 bool PackageManager::createProject(const std::string& projectName,
@@ -420,8 +434,8 @@ bool PackageManager::restoreDependencies(const std::filesystem::path& projectDir
     for (const auto& pkg : lockfile->packages) {
         if (pkg.source.rfind("git:", 0) == 0) {
             std::string url = pkg.source.substr(4);
-            if (!isSafeShellArg(url)) {
-                errorMsg = "Unsafe git URL in lockfile for '" + pkg.name + "'";
+            if (!isAllowedGitSource(url)) {
+                errorMsg = "Unsafe or unencrypted git URL in lockfile for '" + pkg.name + "' (use https://, ssh://, or local path)";
                 return false;
             }
             std::filesystem::path target = depsRoot / pkg.name;

@@ -1345,30 +1345,31 @@ void sph_var_dump(void* val_ptr) {
     fflush(stdout);
 }
 
-static sph_exception_frame* g_sph_top_frame = NULL;
-static void* g_sph_current_exception = NULL;
-
 void sph_exception_push_frame(sph_exception_frame* frame) {
     if (!frame) return;
-    frame->prev = g_sph_top_frame;
+    sph_exception_state* st = sph_current_exception_state();
+    frame->prev = (sph_exception_frame*)st->top_frame;
     frame->caught_exception = NULL;
-    g_sph_top_frame = frame;
+    st->top_frame = (void*)frame;
 }
 
 void sph_exception_pop_frame(void) {
-    if (g_sph_top_frame) {
-        g_sph_top_frame = g_sph_top_frame->prev;
+    sph_exception_state* st = sph_current_exception_state();
+    sph_exception_frame* top = (sph_exception_frame*)st->top_frame;
+    if (top) {
+        st->top_frame = (void*)top->prev;
     }
 }
 
 void* sph_exception_get_current(void) {
-    return g_sph_current_exception;
+    return sph_current_exception_state()->current_exception;
 }
 
 int64_t sph_exception_frame_size(void) {
     return (int64_t)sizeof(sph_exception_frame);
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #if defined(_WIN32)
 __attribute__((naked)) int sph_setjmp(__attribute__((unused)) void* env) {
     __asm__(
@@ -1462,12 +1463,24 @@ __attribute__((naked)) void sph_longjmp(__attribute__((unused)) void* env, __att
     );
 }
 #endif
+#else
+// Portable fallback for non-x86_64 architectures (e.g. AArch64 Linux/macOS)
+#include <setjmp.h>
+int sph_setjmp(void* env) {
+    return setjmp(*(jmp_buf*)env);
+}
+void sph_longjmp(void* env, int val) {
+    longjmp(*(jmp_buf*)env, val ? val : 1);
+}
+#endif
 
 void sph_exception_throw(void* exception_obj) {
-    g_sph_current_exception = exception_obj;
-    if (g_sph_top_frame) {
-        g_sph_top_frame->caught_exception = exception_obj;
-        sph_longjmp(g_sph_top_frame->env, 1);
+    sph_exception_state* st = sph_current_exception_state();
+    st->current_exception = exception_obj;
+    sph_exception_frame* top = (sph_exception_frame*)st->top_frame;
+    if (top) {
+        top->caught_exception = exception_obj;
+        sph_longjmp(top->env, 1);
     }
     const char* msg = "Exception";
     if (exception_obj) {
