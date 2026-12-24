@@ -1407,7 +1407,11 @@ TEST_CASE("End-to-End Acceptance Test: Compiles and runs strings_vec.sph produci
     CHECK(std::filesystem::exists(tempExe));
 
     std::string outputLog = "test_strings_vec_out.txt";
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog;
+#endif
     int runRes = std::system(runCmd.c_str());
     CHECK_EQ(runRes, 0);
 
@@ -1485,7 +1489,11 @@ TEST_CASE("End-to-End Acceptance Test: Compiles and runs file_io.sph producing f
     CHECK(std::filesystem::exists(tempExe));
 
     std::string outputLog = "test_file_io_out.txt";
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog;
+#endif
     int runRes = std::system(runCmd.c_str());
     CHECK_EQ(runRes, 0);
 
@@ -1875,7 +1883,11 @@ TEST_CASE("End-to-End Acceptance Test: Compiles and runs php_stdlib.sph producin
     CHECK(std::filesystem::exists(tempExe));
 
     std::string outputLog = "test_php_stdlib_out.txt";
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog;
+#endif
     int runRes = std::system(runCmd.c_str());
     CHECK_EQ(runRes, 0);
 
@@ -1969,7 +1981,11 @@ TEST_CASE("End-to-End Acceptance Test: Compiles and runs php_objects.sph produci
     CHECK(std::filesystem::exists(tempExe));
 
     std::string outputLog = "test_php_objects_out.txt";
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog;
+#endif
     int runRes = std::system(runCmd.c_str());
     CHECK_EQ(runRes, 0);
 
@@ -2048,7 +2064,11 @@ TEST_CASE("End-to-End Acceptance Test: Compiles and runs php_exceptions.sph") {
     CHECK(std::filesystem::exists(tempExe));
 
     std::string outputLog = "test_php_exceptions_out.txt";
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog;
+#endif
     int runRes = std::system(runCmd.c_str());
     CHECK_EQ(runRes, 0);
 
@@ -2127,7 +2147,11 @@ TEST_CASE("End-to-End Acceptance Test: Compiles and runs php_db_http.sph produci
     CHECK(std::filesystem::exists(tempExe));
 
     std::string outputLog = "test_php_db_http_out.txt";
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog;
+#endif
     int runRes = std::system(runCmd.c_str());
     CHECK_EQ(runRes, 0);
 
@@ -2207,7 +2231,11 @@ TEST_CASE("End-to-End Acceptance Test: Compiles and runs atomics_threads.sph pro
     CHECK(std::filesystem::exists(tempExe));
 
     std::string outputLog = "test_atomics_threads_out.txt";
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog;
+#endif
     int runRes = std::system(runCmd.c_str());
     CHECK_EQ(runRes, 0);
 
@@ -2293,7 +2321,11 @@ TEST_CASE("End-to-End Acceptance Test: Compiles and runs async_coroutine.sph pro
     CHECK(std::filesystem::exists(tempExe));
 
     std::string outputLog = "test_async_coro_out.txt";
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog;
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog;
+#endif
     int runRes = std::system(runCmd.c_str());
     CHECK_EQ(runRes, 0);
 

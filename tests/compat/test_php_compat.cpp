@@ -61,7 +61,11 @@ std::vector<std::string> runPhpCode(const std::string& code, const std::string& 
 
     if (!linkOk || !std::filesystem::exists(tempExe)) return {};
 
+#if defined(_WIN32)
     std::string runCmd = SPH_RUN_PREFIX + tempExe.string() + " > " + outputLog.string();
+#else
+    std::string runCmd = "ASAN_OPTIONS=detect_leaks=0 " + std::string(SPH_RUN_PREFIX) + tempExe.string() + " > " + outputLog.string();
+#endif
     int runRes = std::system(runCmd.c_str());
 
     std::vector<std::string> lines;

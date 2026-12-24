@@ -238,6 +238,8 @@ public:
         }
     }
 
+    void clearIncoming() noexcept { m_incoming.clear(); }
+
 private:
     std::vector<std::pair<IRBasicBlock*, std::shared_ptr<IRValue>>> m_incoming;
 };

@@ -31,6 +31,7 @@ private:
     std::ostream& m_out;
     Target m_target;
     bool m_debugInfo = false;
+    std::unordered_map<std::string, std::string> m_stringLabels;
 };
 
 } // namespace sph

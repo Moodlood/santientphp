@@ -54,6 +54,13 @@ std::string LLVMEmitter::formatValue(const IRValue& val) const {
         if (const auto* global = dynamic_cast<const ConstantGlobal*>(&val)) {
             return "@" + global->getGlobalName();
         }
+        if (const auto* str = dynamic_cast<const ConstantString*>(&val)) {
+            auto it = m_stringLabels.find(str->getValue());
+            if (it != m_stringLabels.end()) {
+                return it->second;
+            }
+            return "null";
+        }
         if (val.getType()->isBoolean()) {
             return (val.getName() == "true") ? "1" : "0";
         }
@@ -80,6 +87,40 @@ void LLVMEmitter::emit(const IRModule& module) {
         m_out << "]\n";
     }
     if (!module.getVTables().empty()) {
+        m_out << "\n";
+    }
+
+    m_stringLabels.clear();
+    std::vector<std::pair<std::string, std::string>> orderedStrings;
+    for (const auto& fn : module.getFunctions()) {
+        for (const auto& bb : fn->getBlocks()) {
+            for (const auto& inst : bb->getInstructions()) {
+                for (const auto* op : getInstructionOperands(*inst)) {
+                    if (const auto* str = dynamic_cast<const ConstantString*>(op)) {
+                        if (m_stringLabels.find(str->getValue()) == m_stringLabels.end()) {
+                            std::string lbl = "@.str." + std::to_string(orderedStrings.size());
+                            m_stringLabels[str->getValue()] = lbl;
+                            orderedStrings.emplace_back(lbl, str->getValue());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& [lbl, val] : orderedStrings) {
+        size_t byteLen = val.size() + 1;
+        m_out << lbl << " = private unnamed_addr constant [" << byteLen << " x i8] c\"";
+        static const char hexDigits[] = "0123456789ABCDEF";
+        for (unsigned char c : val) {
+            if (c < 0x20 || c >= 0x7f || c == '"' || c == '\\') {
+                m_out << '\\' << hexDigits[(c >> 4) & 0xf] << hexDigits[c & 0xf];
+            } else {
+                m_out << static_cast<char>(c);
+            }
+        }
+        m_out << "\\00\", align 1\n";
+    }
+    if (!orderedStrings.empty()) {
         m_out << "\n";
     }
 

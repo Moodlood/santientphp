@@ -2600,7 +2600,7 @@ char* sph_crypto_sha256(const char* input) {
 // Panic, Native Stack Traces, Bounds/Null Traps, & Recoverable Test Harness
 // ============================================================================
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__)) && !defined(__APPLE__)
 static void* g_test_recover_jmp[5];
 #define SPH_TEST_SETJMP(buf) __builtin_setjmp(buf)
 #define SPH_TEST_LONGJMP(buf) __builtin_longjmp(buf, 1)

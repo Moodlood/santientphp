@@ -4,6 +4,21 @@ namespace sph {
 
 const std::vector<IRInstruction*> IRFunction::s_emptyUsers;
 
+IRFunction::~IRFunction() {
+    for (auto& bb : m_blocks) {
+        if (!bb) continue;
+        for (auto& inst : bb->getInstructions()) {
+            if (inst && inst->getOpcode() == IROpcode::Phi) {
+                static_cast<PhiInst*>(inst.get())->clearIncoming();
+            }
+        }
+    }
+    m_defUseUsers.clear();
+    m_defUseCounts.clear();
+    m_parameters.clear();
+    m_blocks.clear();
+}
+
 IRBasicBlock* IRFunction::createBlock(const std::string& nameHint) {
     std::string uniqueName = nameHint;
     if (nameHint != "entry") {
