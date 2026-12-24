@@ -17,7 +17,10 @@ struct IncrementalCacheKeyInput {
     bool debugInfo = false;
     bool checkBounds = true;
     bool useLlvmBackend = false;
+    bool noPie = false;
+    bool isGui = false;
     std::string sanitizeFlags;
+    std::string compilerAbiTag;
 };
 
 struct CachedBuildArtifact {
@@ -32,8 +35,10 @@ struct CachedBuildArtifact {
 
 class IncrementalCache {
 public:
-    explicit IncrementalCache(std::filesystem::path cacheDir = ".sph_cache")
-        : m_cacheDir(std::move(cacheDir)) {}
+    explicit IncrementalCache(std::filesystem::path cacheDir = ".sph_cache",
+                              size_t maxEntries = 512,
+                              uint64_t maxBytes = 128ULL * 1024ULL * 1024ULL)
+        : m_cacheDir(std::move(cacheDir)), m_maxEntries(maxEntries), m_maxBytes(maxBytes) {}
 
     [[nodiscard]] std::string computeKey(const IncrementalCacheKeyInput& input) const;
     [[nodiscard]] std::optional<CachedBuildArtifact> lookup(const std::string& keyHex) const;
@@ -44,10 +49,13 @@ public:
                      bool needsGui,
                      bool needsAsync,
                      bool needsCompat) const;
+    void evictIfNeeded() const;
     [[nodiscard]] const std::filesystem::path& getCacheDir() const noexcept { return m_cacheDir; }
 
 private:
     std::filesystem::path m_cacheDir;
+    size_t m_maxEntries;
+    uint64_t m_maxBytes;
 };
 
 } // namespace sph

@@ -2,7 +2,7 @@
   "name": "santientphp",
   "displayName": "SantientPHP",
   "description": "Rich language support for SantientPHP (SPH) with Language Server Protocol, syntax highlighting, diagnostics, and build tools.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "santientphp",
   "license": "MIT",
   "engines": {
@@ -112,6 +112,16 @@
               "stopOnEntry": {
                 "type": "boolean",
                 "default": false
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "default": [],
+                "description": "Command-line arguments passed to the debugged program"
+              },
+              "compilerPath": {
+                "type": "string",
+                "description": "Optional path to sphc compiler binary for building .sph sources"
               }
             }
           }

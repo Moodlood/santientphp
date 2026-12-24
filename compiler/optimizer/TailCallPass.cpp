@@ -1,4 +1,5 @@
 #include "TailCallPass.hpp"
+#include "Dominance.hpp"
 #include "compiler/ir/IRBasicBlock.hpp"
 #include "compiler/ir/IRInstruction.hpp"
 #include <algorithm>
@@ -26,30 +27,34 @@ bool tryRewriteAdditiveRecursion(IRFunction& fn) {
         for (size_t i = 0; i < insts.size(); ++i) {
             const auto& inst = insts[i];
             if (!inst) continue;
-            if (inst->getOpcode() == IROpcode::Alloca || inst->getOpcode() == IROpcode::SetJmp) {
+            IROpcode op = inst->getOpcode();
+            if (op == IROpcode::Alloca || op == IROpcode::SetJmp || op == IROpcode::Store ||
+                op == IROpcode::RcAlloc || op == IROpcode::RcRetain || op == IROpcode::RcRelease ||
+                op == IROpcode::ArcAlloc || op == IROpcode::ArcRetain || op == IROpcode::ArcRelease) {
                 return false;
             }
-            if (inst->getOpcode() == IROpcode::Call) {
+            if (op == IROpcode::Call) {
                 const auto& c = static_cast<const CallInst&>(*inst);
-                if (!c.isIndirect() && c.getCallee() == fn.getName()) {
-                    ++selfCalls;
-                    if (selfCalls > 1) return false;
-                    if (i + 2 < insts.size() &&
-                        insts[i + 1]->getOpcode() == IROpcode::Add &&
-                        insts[i + 2]->getOpcode() == IROpcode::Ret) {
-                        auto addInst = std::static_pointer_cast<BinaryInst>(insts[i + 1]);
-                        const auto& ret = static_cast<const RetInst&>(*insts[i + 2]);
-                        if (ret.hasValue() && ret.getValue().get() == addInst.get() && fn.hasSingleUse(inst.get())) {
-                            if (addInst->getLhs().get() == inst.get()) {
-                                addTerm = addInst->getRhs();
-                            } else if (addInst->getRhs().get() == inst.get()) {
-                                addTerm = addInst->getLhs();
-                            }
-                            if (addTerm && recCall == nullptr) {
-                                recBb = bb.get();
-                                recCall = std::static_pointer_cast<CallInst>(inst);
-                                recAdd = std::move(addInst);
-                            }
+                if (c.isIndirect() || c.getCallee() != fn.getName()) {
+                    return false;
+                }
+                ++selfCalls;
+                if (selfCalls > 1) return false;
+                if (i + 2 < insts.size() &&
+                    insts[i + 1]->getOpcode() == IROpcode::Add &&
+                    insts[i + 2]->getOpcode() == IROpcode::Ret) {
+                    auto addInst = std::static_pointer_cast<BinaryInst>(insts[i + 1]);
+                    const auto& ret = static_cast<const RetInst&>(*insts[i + 2]);
+                    if (ret.hasValue() && ret.getValue().get() == addInst.get() && fn.hasSingleUse(inst.get())) {
+                        if (addInst->getLhs().get() == inst.get()) {
+                            addTerm = addInst->getRhs();
+                        } else if (addInst->getRhs().get() == inst.get()) {
+                            addTerm = addInst->getLhs();
+                        }
+                        if (addTerm && recCall == nullptr) {
+                            recBb = bb.get();
+                            recCall = std::static_pointer_cast<CallInst>(inst);
+                            recAdd = std::move(addInst);
                         }
                     }
                 }
@@ -59,6 +64,8 @@ bool tryRewriteAdditiveRecursion(IRFunction& fn) {
 
     if (selfCalls != 1 || !recBb || !recCall || !recAdd || !addTerm) return false;
     if (recCall->getArgs().size() != params.size()) return false;
+    DominatorTree dt(fn);
+    if (!dt.isReachable(recBb)) return false;
     // Reject if entry block itself is the recursive return block (would need preheader split; ensure safe CFG)
     IRBasicBlock* oldEntry = fn.getEntryBlock();
     if (!oldEntry || oldEntry == recBb) return false;
@@ -169,6 +176,18 @@ bool TailCallPass::runOnFunction(IRFunction& function) {
         changed = true;
     }
 
+    bool hasSetJmp = false;
+    for (const auto& bb : function.getBlocks()) {
+        for (const auto& inst : bb->getInstructions()) {
+            if (inst && inst->getOpcode() == IROpcode::SetJmp) {
+                hasSetJmp = true;
+                break;
+            }
+        }
+        if (hasSetJmp) break;
+    }
+    if (hasSetJmp) return changed;
+
     for (const auto& bb : function.getBlocks()) {
         const auto& insts = bb->getInstructions();
         if (insts.size() < 2) continue;
@@ -183,7 +202,23 @@ bool TailCallPass::runOnFunction(IRFunction& function) {
         const auto& ret = static_cast<const RetInst&>(*lastInst);
         auto call = std::static_pointer_cast<CallInst>(prevInst);
 
-        if (call->isTailCall()) continue;
+        if (call->isTailCall() || call->isIndirect()) continue;
+
+        // Do not mark self-tail-call if a stack alloca pointer flows into arguments (unsafe frame reuse)
+        bool unsafeAllocaArg = false;
+        if (call->getCallee() == function.getName()) {
+            for (const auto& arg : call->getArgs()) {
+                if (arg && arg->isInstruction()) {
+                    IROpcode aop = static_cast<const IRInstruction*>(arg.get())->getOpcode();
+                    if (aop == IROpcode::Alloca || aop == IROpcode::AddressOf ||
+                        aop == IROpcode::GetFieldPtr || aop == IROpcode::GetElementPtr) {
+                        unsafeAllocaArg = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (unsafeAllocaArg) continue;
 
         // If function returns void, call must be void
         if (function.getReturnType()->isVoid()) {

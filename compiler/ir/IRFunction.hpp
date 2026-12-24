@@ -43,6 +43,7 @@ public:
     void setInternal(bool internal) noexcept { m_isInternal = internal; }
 
     // O(1) lazy def-use cache
+    [[nodiscard]] bool isDefUseValid() const noexcept { return m_defUseValid; }
     void invalidateDefUse() const noexcept { m_defUseValid = false; }
     void ensureDefUse() const;
     [[nodiscard]] const std::vector<IRInstruction*>& getUsers(const IRValue* val) const;

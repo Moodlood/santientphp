@@ -1625,6 +1625,35 @@ std::shared_ptr<IRValue> IRGenerator::boxToDynamic(std::shared_ptr<IRValue> val)
         }
         return call;
     }
+    if (val->getType()->isArray()) {
+        auto arrCall = std::make_shared<CallInst>("sph_value_create_array_empty",
+                                                 std::vector<std::shared_ptr<IRValue>>{},
+                                                 Type::getDynamic(), nextTemp());
+        emitInst(arrCall);
+        auto arrTy = std::static_pointer_cast<ArrayType>(val->getType());
+        auto elemTy = arrTy->getElementType();
+        if (elemTy && !elemTy->isVoid()) {
+            size_t elemSize = elemTy->getSize();
+            for (size_t i = 0; i < arrTy->getElementCount(); ++i) {
+                auto idxVal = ConstantInt::get(static_cast<int64_t>(i), Type::getI32());
+                auto gep = std::make_shared<GetElementPtrInst>(val, idxVal, elemSize, elemTy, nextTemp());
+                emitInst(gep);
+                std::shared_ptr<IRValue> loaded;
+                if (isValueAggregate(elemTy)) {
+                    loaded = gep;
+                } else {
+                    auto ld = std::make_shared<LoadInst>(gep, nextTemp());
+                    emitInst(ld);
+                    loaded = ld;
+                }
+                auto boxed = boxToDynamic(loaded);
+                emitInst(std::make_shared<CallInst>("sph_array_append",
+                                                    std::vector<std::shared_ptr<IRValue>>{arrCall, boxed},
+                                                    Type::getVoid(), nextTemp()));
+            }
+        }
+        return arrCall;
+    }
     auto call = std::make_shared<CallInst>("sph_value_create_null",
                                           std::vector<std::shared_ptr<IRValue>>{},
                                           Type::getDynamic(), nextTemp());

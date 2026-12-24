@@ -54,6 +54,20 @@ std::string CompileProfiler::formatSummary() const {
 
 std::string CompileProfiler::formatChromeTraceJson() const {
     lsp::JsonValue::Array arr;
+    arr.push_back(lsp::JsonValue::Object{
+        {"name", lsp::JsonValue("process_name")},
+        {"ph", lsp::JsonValue("M")},
+        {"pid", lsp::JsonValue(1)},
+        {"tid", lsp::JsonValue(1)},
+        {"args", lsp::JsonValue::Object{{"name", lsp::JsonValue("sphc")}}}
+    });
+    arr.push_back(lsp::JsonValue::Object{
+        {"name", lsp::JsonValue("thread_name")},
+        {"ph", lsp::JsonValue("M")},
+        {"pid", lsp::JsonValue(1)},
+        {"tid", lsp::JsonValue(1)},
+        {"args", lsp::JsonValue::Object{{"name", lsp::JsonValue("CompilerPipeline")}}}
+    });
     for (const auto& ev : m_events) {
         arr.push_back(lsp::JsonValue::Object{
             {"name", lsp::JsonValue(ev.name)},

@@ -20,6 +20,11 @@ void trigger_negative_alloc_panic() {
         (void)sph_alloc(INT64_MAX);
     } else if (g_panic_test_kind == 3) {
         (void)sph_vec_create(1024, INT64_MAX / 8);
+    } else if (g_panic_test_kind == 4) {
+        void* arena = sph_arena_create(64);
+        (void)sph_arena_alloc(arena, 8, 3);
+    } else if (g_panic_test_kind == 5) {
+        (void)sph_rc_alloc(INT64_MAX);
     }
 }
 
@@ -82,6 +87,10 @@ TEST_CASE("Allocator v0.3: 64-bit size overflow and negative size trap cleanly")
     CHECK_EQ(sph_test_exec("overflow_alloc", trigger_negative_alloc_panic, 1), 1);
     g_panic_test_kind = 3;
     CHECK_EQ(sph_test_exec("vec_overflow", trigger_negative_alloc_panic, 1), 1);
+    g_panic_test_kind = 4;
+    CHECK_EQ(sph_test_exec("arena_bad_align", trigger_negative_alloc_panic, 1), 1);
+    g_panic_test_kind = 5;
+    CHECK_EQ(sph_test_exec("rc_overflow", trigger_negative_alloc_panic, 1), 1);
 }
 
 TEST_CASE("Allocator v0.3: Slab-backed Rc<T>/Arc<T> and Weak<T> cycle-safe lifecycle") {
@@ -175,6 +184,116 @@ TEST_CASE("Allocator v0.3: sph_string_concat_n joins multiple segments in single
         CHECK_EQ(std::string(joined), "SantientPHP-v0.3.0");
         sph_ffi_free(joined);
     }
+}
+
+TEST_CASE("Allocator v0.3: Arc/Weak drop race, remote-free live stats, untracked large, and Arena reset") {
+    sph_mem_reset_stats();
+
+    // 1. Concurrent Arc::release vs Arc::weak_release race (implicit-weak-ref protocol)
+    for (int iter = 0; iter < 500; ++iter) {
+        void* arc = sph_arc_alloc(24);
+        CHECK(arc != nullptr);
+        void* weak = sph_arc_downgrade(arc);
+        CHECK_EQ(sph_arc_weak_count(arc), 1);
+        std::thread t_weak([weak]() { sph_arc_weak_release(weak); });
+        sph_arc_release(arc);
+        t_weak.join();
+    }
+    CHECK_EQ(sph_current_bytes(), 0);
+
+    // 2. Cross-thread producer/consumer remote frees keep global current/peak accurate
+    const int64_t beforeCur = sph_current_bytes();
+    std::vector<void*> crossPtrs(400, nullptr);
+    std::thread producer([&crossPtrs]() {
+        for (int i = 0; i < 400; ++i) {
+            crossPtrs[i] = sph_alloc(64);
+        }
+    });
+    producer.join();
+    CHECK_EQ(sph_current_bytes(), beforeCur + 400 * 64);
+
+    std::thread consumer([&crossPtrs]() {
+        for (void* p : crossPtrs) {
+            sph_free(p);
+        }
+    });
+    consumer.join();
+    CHECK_EQ(sph_current_bytes(), beforeCur);
+
+    // 3. Large untracked allocations do not skew tracked free_count or current_bytes
+    const int64_t freesBefore = sph_free_count();
+    void* untrackedLarge = sph_slab_alloc_untracked(4096);
+    CHECK(untrackedLarge != nullptr);
+    CHECK_EQ(sph_current_bytes(), beforeCur);
+    sph_free(untrackedLarge);
+    CHECK_EQ(sph_free_count(), freesBefore);
+    CHECK_EQ(sph_current_bytes(), beforeCur);
+
+    // 4. Arena reset preserves tail chunks when growing intermediate chunks
+    void* arena = sph_arena_create(64);
+    CHECK(arena != nullptr);
+    (void)sph_arena_alloc(arena, 48, 8);
+    (void)sph_arena_alloc(arena, 48, 8);
+    sph_arena_reset(arena);
+    (void)sph_arena_alloc(arena, 32, 8);
+    (void)sph_arena_alloc(arena, 128, 16);
+    sph_arena_destroy(arena);
+}
+
+TEST_CASE("Allocator v0.3: i61 boundaries, immediate null, SSO strings, and dynamic edge safety") {
+    sph_mem_reset_stats();
+    const int64_t i61Min = -(INT64_C(1) << 60);
+    const int64_t i61Max = (INT64_C(1) << 60) - 1;
+    void* vMin = sph_value_create_int(i61Min);
+    void* vMax = sph_value_create_int(i61Max);
+    void* vOutLo = sph_value_create_int(i61Min - 1);
+    void* vOutHi = sph_value_create_int(i61Max + 1);
+    void* vI64Min = sph_value_create_int(INT64_MIN);
+    void* vNull = sph_value_create_null();
+
+    CHECK_EQ(sph_alloc_count(), 0);
+    CHECK_EQ(sph_value_to_int(vMin), i61Min);
+    CHECK_EQ(sph_value_to_int(vMax), i61Max);
+    CHECK_EQ(sph_value_to_int(vOutLo), i61Min - 1);
+    CHECK_EQ(sph_value_to_int(vOutHi), i61Max + 1);
+    CHECK_EQ(sph_value_to_int(vI64Min), INT64_MIN);
+    CHECK_EQ(sph_value_get_type(vNull), SPH_TYPE_NULL);
+
+    // Inline SSO vs heap string in sph_value + independent sph_array_values ownership
+    void* shortStr = sph_value_create_string("short-sso");
+    void* longStr = sph_value_create_string("this-string-exceeds-inline-sso-16");
+    char* shortOut = sph_value_to_string(shortStr);
+    char* longOut = sph_value_to_string(longStr);
+    CHECK_EQ(std::string(shortOut), "short-sso");
+    CHECK_EQ(std::string(longOut), "this-string-exceeds-inline-sso-16");
+    free(shortOut);
+    free(longOut);
+
+    void* arr = sph_value_create_array_empty();
+    sph_array_set(arr, sph_value_create_string("k"), shortStr);
+    void* vals = sph_array_values(arr);
+    sph_value_destroy(arr);
+    CHECK_EQ(sph_array_count(vals), 1);
+    sph_value_destroy(vals);
+
+    // Dynamic modulo INT64_MIN % -1 must not crash with SIGFPE
+    void* modSafe = sph_dynamic_mod(vI64Min, sph_value_create_int(-1));
+    CHECK_EQ(sph_value_to_int(modSafe), 0);
+    sph_value_destroy(modSafe);
+
+    // String append MRU cache invalidation on sph_ffi_free
+    char* s = sph_string_append_len(nullptr, 0, "abc", 3);
+    s = sph_string_append_len(s, 3, "def", 3);
+    CHECK_EQ(std::string(s), "abcdef");
+    sph_ffi_free(s);
+
+    sph_value_destroy(vMin);
+    sph_value_destroy(vMax);
+    sph_value_destroy(vOutLo);
+    sph_value_destroy(vOutHi);
+    sph_value_destroy(vI64Min);
+    sph_value_destroy(vNull);
+    sph_value_destroy(longStr);
 }
 
 } // namespace sph

@@ -30,6 +30,7 @@ typedef struct sph_value {
         double f;
         char* s;
         void* a;
+        char sso[16];
     } data;
 } sph_value;
 

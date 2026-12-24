@@ -3,6 +3,7 @@
 #include "compiler/ir/IRBasicBlock.hpp"
 #include "compiler/ir/IRFunction.hpp"
 #include "compiler/ir/IRInstruction.hpp"
+#include <algorithm>
 #include <unordered_set>
 #include <vector>
 
@@ -230,6 +231,13 @@ bool StringConcatOptPass::runOnFunction(IRFunction& fn) {
                 insts.insert(insts.begin() + static_cast<ptrdiff_t>(i), replacement.begin(), replacement.end());
                 // Remove old tailCall which shifted to i + replacement.size()
                 insts.erase(insts.begin() + static_cast<ptrdiff_t>(i + replacement.size()));
+                if (!deadIntermediate.empty()) {
+                    std::unordered_set<const IRInstruction*> deadSet(deadIntermediate.begin(), deadIntermediate.end());
+                    insts.erase(std::remove_if(insts.begin(), insts.end(),
+                        [&](const std::shared_ptr<IRInstruction>& candidate) {
+                            return candidate && deadSet.count(candidate.get()) > 0;
+                        }), insts.end());
+                }
                 fn.invalidateDefUse();
                 changed = true;
                 blockModified = true;

@@ -134,31 +134,51 @@ bool PassManager::run(IRModule& module) {
         return false;
     }
 
-    auto verifyPass = [&](std::string_view passName, const std::string& context) {
-        if (!m_verifyEachPass) return;
+    auto verifyModuleAfterPass = [&](std::string_view passName) -> bool {
+        if (!m_verifyEachPass) return true;
         std::vector<std::string> verifierErrors;
         IRVerifier verifier;
         if (!verifier.verify(module, verifierErrors)) {
             m_verificationFailed = true;
-            std::cerr << "[PassManager Error] IR verification failed after " << passName
-                      << " on " << context << " (" << verifierErrors.size() << " errors):\n";
+            std::cerr << "[PassManager Error] IR verification failed after pass '" << passName
+                      << "' on module (" << verifierErrors.size() << " errors):\n";
             for (const auto& err : verifierErrors) {
                 std::cerr << "  - " << err << "\n";
             }
+            return false;
         }
+        return true;
+    };
+
+    auto verifyFunctionAfterPass = [&](std::string_view passName, const IRFunction& fn) -> bool {
+        if (!m_verifyEachPass) return true;
+        std::vector<std::string> verifierErrors;
+        IRVerifier verifier;
+        if (!verifier.verify(fn, verifierErrors)) {
+            m_verificationFailed = true;
+            std::cerr << "[PassManager Error] IR verification failed after pass '" << passName
+                      << "' on function '@" << fn.getName() << "' (" << verifierErrors.size()
+                      << " errors):\n";
+            for (const auto& err : verifierErrors) {
+                std::cerr << "  - " << err << "\n";
+            }
+            return false;
+        }
+        return true;
     };
 
     bool anyChanged = false;
 
     auto syncParents = [&]() {
         for (auto& fn : module.getFunctions()) {
-            if (fn->isDeclaration()) continue;
+            if (!fn || fn->isDeclaration()) continue;
             for (auto& bb : fn->getBlocks()) {
                 if (!bb) continue;
                 for (auto& inst : bb->getInstructions()) {
                     if (inst) inst->setParent(bb.get());
                 }
             }
+            fn->invalidateDefUse();
         }
     };
     syncParents();
@@ -169,7 +189,9 @@ bool PassManager::run(IRModule& module) {
             anyChanged = true;
             syncParents();
         }
-        verifyPass(mp->getName(), "module");
+        if (!verifyModuleAfterPass(mp->getName())) {
+            return anyChanged;
+        }
     }
 
     // Run function passes iteratively until fixed point or max iterations
@@ -178,7 +200,7 @@ bool PassManager::run(IRModule& module) {
     for (size_t iter = 0; iter < maxIterations; ++iter) {
         bool iterChanged = false;
         for (auto& fn : module.getFunctions()) {
-            if (fn->isDeclaration()) continue;
+            if (!fn || fn->isDeclaration()) continue;
             for (auto& fp : m_functionPasses) {
                 if (fp->runOnFunction(*fn)) {
                     iterChanged = true;
@@ -189,8 +211,11 @@ bool PassManager::run(IRModule& module) {
                             if (inst) inst->setParent(bb.get());
                         }
                     }
+                    fn->invalidateDefUse();
                 }
-                verifyPass(fp->getName(), "function '@" + fn->getName() + "'");
+                if (!verifyFunctionAfterPass(fp->getName(), *fn)) {
+                    return anyChanged;
+                }
             }
         }
         if (!iterChanged) break;

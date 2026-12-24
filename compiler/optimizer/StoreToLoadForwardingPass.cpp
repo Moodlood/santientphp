@@ -87,7 +87,9 @@ bool StoreToLoadForwardingPass::runOnFunction(IRFunction& function) {
                     auto it = currentVal.find(ptr.get());
                     if (it != currentVal.end()) {
                         auto replacement = it->second;
-                        if (replacement.get() != load.get()) {
+                        if (replacement.get() != load.get() &&
+                            load->getType() && replacement->getType() &&
+                            load->getType()->isEqual(*replacement->getType())) {
                             const IRValue* target = load.get();
                             for (auto& otherBb : function.getBlocks()) {
                                 for (auto& otherInst : otherBb->getInstructions()) {
@@ -105,7 +107,7 @@ bool StoreToLoadForwardingPass::runOnFunction(IRFunction& function) {
                     }
                 }
             } else if (inst->getOpcode() == IROpcode::Call || inst->getOpcode() == IROpcode::RcRelease ||
-                       inst->getOpcode() == IROpcode::ArcRelease) {
+                       inst->getOpcode() == IROpcode::ArcRelease || inst->getOpcode() == IROpcode::SetJmp) {
                 // Function calls and RcRelease can invoke arbitrary code or callbacks that read/write
                 // any escaped memory or global state. Invalidate all escaped allocas!
                 for (auto it = currentVal.begin(); it != currentVal.end(); ) {
@@ -182,7 +184,9 @@ bool StoreToLoadForwardingPass::runOnFunction(IRFunction& function) {
                     auto it = singleStoreValues.find(ptr);
                     if (it != singleStoreValues.end()) {
                         auto replacement = it->second;
-                        if (replacement.get() != load.get()) {
+                        if (replacement.get() != load.get() &&
+                            load->getType() && replacement->getType() &&
+                            load->getType()->isEqual(*replacement->getType())) {
                             const IRValue* target = load.get();
                             for (auto& otherBb : function.getBlocks()) {
                                 for (auto& otherInst : otherBb->getInstructions()) {

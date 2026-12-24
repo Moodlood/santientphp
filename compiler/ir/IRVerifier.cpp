@@ -9,6 +9,11 @@ namespace sph {
 bool IRVerifier::verify(const IRModule& module, std::vector<std::string>& errors) const {
     bool ok = true;
     for (const auto& fn : module.getFunctions()) {
+        if (!fn) {
+            errors.push_back("module contains null function pointer");
+            ok = false;
+            continue;
+        }
         if (!verify(*fn, errors)) {
             ok = false;
         }
@@ -48,6 +53,39 @@ bool IRVerifier::verify(const IRFunction& fn, std::vector<std::string>& errors) 
     DominatorTree domTree(fn);
     if (!verifySSA(fn, domTree, errors)) {
         ok = false;
+    }
+
+    // Step 3: If def-use cache is marked valid, verify it matches live operands
+    if (fn.isDefUseValid()) {
+        std::unordered_map<const IRValue*, size_t> actualCounts;
+        for (const auto& bb : fn.getBlocks()) {
+            if (!bb) continue;
+            for (const auto& inst : bb->getInstructions()) {
+                if (!inst) continue;
+                for (const IRValue* op : getInstructionOperands(*inst)) {
+                    if (op) actualCounts[op]++;
+                }
+            }
+        }
+        for (const auto& [val, count] : actualCounts) {
+            if (fn.getUseCount(val) != count) {
+                errors.push_back("stale def-use cache count in function '@" + fn.getName() + "'");
+                ok = false;
+                break;
+            }
+        }
+        for (const auto& bb : fn.getBlocks()) {
+            if (!bb) continue;
+            for (const auto& inst : bb->getInstructions()) {
+                if (inst && actualCounts.find(inst.get()) == actualCounts.end() &&
+                    fn.getUseCount(inst.get()) != 0) {
+                    errors.push_back("stale non-zero def-use entry in function '@" + fn.getName() + "'");
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) break;
+        }
     }
 
     return ok;

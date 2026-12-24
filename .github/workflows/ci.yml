@@ -171,7 +171,7 @@ jobs:
 
       - name: Build Sanitized Targets
         run: |
-          ninja -C build sph_tests sphc sph_diff_fuzz
+          ninja -C build sph_tests sphc sph_diff_fuzz sph_fuzz_lp
 
       - name: Run Test Suite & Fuzzer under ASan + UBSan
         env:
@@ -179,6 +179,8 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           xvfb-run -a ./build/bin/sph_tests
+          ./build/bin/sphc test tests/sph
+          ./build/bin/sphc build -O3 --verify-each-pass examples/hello.sph -o /tmp/v031_san_hello && /tmp/v031_san_hello
           ./build/bin/sph_diff_fuzz --iterations 100 --native 0
           ./build/bin/sph_fuzz_lp
 
@@ -212,6 +214,7 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           ./build/bin/sph_tests -f "Concurrency"
+          ./build/bin/sph_tests -f "Allocator v0.3"
           ./build/bin/sph_tests -f "Slab"
           ./build/bin/sph_tests -f "Memory Safety"
 

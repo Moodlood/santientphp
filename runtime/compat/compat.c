@@ -18,11 +18,14 @@
 #define SPH_TAG_TOP_MASK UINT64_C(0xE000000000000000)
 #define SPH_TAG_INT      UINT64_C(0x8000000000000000)
 #define SPH_TAG_BOOL     UINT64_C(0xC000000000000000)
+#define SPH_TAG_NULL     UINT64_C(0xE000000000000000)
 #define SPH_I61_MIN      (-(INT64_C(1) << 60))
 #define SPH_I61_MAX      ((INT64_C(1) << 60) - 1)
 #else
 #define SPH_HAS_TAGGED_VALUES 0
 #endif
+
+#define SPH_VAL_STR_INLINE 1
 
 #define SPH_VAL_EMPTY     ((uintptr_t)0)
 #define SPH_VAL_TOMBSTONE ((uintptr_t)1)
@@ -43,7 +46,11 @@ static inline size_t sph_val_shard_index(uintptr_t key) {
 }
 
 static inline void sph_val_shard_lock(sph_val_shard* sh) {
-    while (__atomic_exchange_n(&sh->lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+    while (__atomic_exchange_n(&sh->lock, 1, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
 }
 
 static inline void sph_val_shard_unlock(sph_val_shard* sh) {
@@ -60,7 +67,7 @@ static inline size_t sph_val_hash(uintptr_t k, size_t mask) {
 
 static void sph_val_shard_rehash(sph_val_shard* sh, size_t new_cap) {
     uintptr_t* next = (uintptr_t*)calloc(new_cap, sizeof(uintptr_t));
-    if (!next) return;
+    if (!next) sph_panic("out of memory growing dynamic value registry");
     size_t mask = new_cap - 1;
     if (sh->slots) {
         for (size_t i = 0; i < sh->cap; ++i) {
@@ -157,9 +164,12 @@ static inline int sph_try_decode_tagged(const void* ptr, sph_value* out_tmp) {
     if ((raw & UINT64_C(0x8000000000000000)) == 0) return 0;
     uint64_t tag = raw & SPH_TAG_TOP_MASK;
     if (tag == SPH_TAG_INT) {
+        uint64_t payload = raw & UINT64_C(0x1FFFFFFFFFFFFFFF);
         out_tmp->type = SPH_TYPE_INT;
         out_tmp->_reserved = 0;
-        out_tmp->data.i = ((int64_t)(raw << 3)) >> 3;
+        out_tmp->data.i = (payload < (UINT64_C(1) << 60))
+            ? (int64_t)payload
+            : -(int64_t)(UINT64_C(0x2000000000000000) - payload);
         return 1;
     }
     if (tag == SPH_TAG_BOOL) {
@@ -168,10 +178,29 @@ static inline int sph_try_decode_tagged(const void* ptr, sph_value* out_tmp) {
         out_tmp->data.b = (raw & 1ULL) ? 1 : 0;
         return 1;
     }
+    if (tag == SPH_TAG_NULL) {
+        out_tmp->type = SPH_TYPE_NULL;
+        out_tmp->_reserved = 0;
+        out_tmp->data.i = 0;
+        return 1;
+    }
 #else
     (void)ptr; (void)out_tmp;
 #endif
     return 0;
+}
+
+static inline const char* sph_val_str_ptr(const sph_value* v) {
+    if (!v || v->type != SPH_TYPE_STRING) return "";
+    if (v->_reserved == SPH_VAL_STR_INLINE) return v->data.sso;
+    return v->data.s ? v->data.s : "";
+}
+
+static inline int64_t sph_safe_float_to_i64(double d) {
+    if (isnan(d) || isinf(d)) return 0;
+    if (d >= 9223372036854775808.0) return INT64_MAX;
+    if (d < -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)d;
 }
 
 static inline sph_value* sph_as_heap_value(const void* ptr) {
@@ -218,7 +247,11 @@ static sph_value* sph_value_alloc(int32_t type) {
 }
 
 void* sph_value_create_null(void) {
+#if SPH_HAS_TAGGED_VALUES
+    return (void*)(uintptr_t)SPH_TAG_NULL;
+#else
     return (void*)sph_value_alloc(SPH_TYPE_NULL);
+#endif
 }
 
 void* sph_value_create_bool(int32_t val) {
@@ -252,11 +285,17 @@ void* sph_value_create_string(const char* val) {
     sph_value* v = sph_value_alloc(SPH_TYPE_STRING);
     if (val) {
         size_t len = strlen(val);
-        v->data.s = (char*)malloc(len + 1);
-        if (v->data.s) memcpy(v->data.s, val, len + 1);
+        if (len < sizeof(v->data.sso)) {
+            v->_reserved = SPH_VAL_STR_INLINE;
+            memcpy(v->data.sso, val, len + 1);
+        } else {
+            v->_reserved = 0;
+            v->data.s = (char*)malloc(len + 1);
+            if (v->data.s) memcpy(v->data.s, val, len + 1);
+        }
     } else {
-        v->data.s = (char*)malloc(1);
-        if (v->data.s) v->data.s[0] = '\0';
+        v->_reserved = SPH_VAL_STR_INLINE;
+        v->data.sso[0] = '\0';
     }
     return (void*)v;
 }
@@ -264,14 +303,22 @@ void* sph_value_create_string(const char* val) {
 void* sph_value_create_string_len(const char* val, int64_t len) {
     sph_value* v = sph_value_alloc(SPH_TYPE_STRING);
     if (val && len > 0) {
-        v->data.s = (char*)malloc((size_t)len + 1);
-        if (v->data.s) {
-            memcpy(v->data.s, val, (size_t)len);
-            v->data.s[len] = '\0';
+        size_t ulen = (size_t)len;
+        if (ulen < sizeof(v->data.sso)) {
+            v->_reserved = SPH_VAL_STR_INLINE;
+            memcpy(v->data.sso, val, ulen);
+            v->data.sso[ulen] = '\0';
+        } else {
+            v->_reserved = 0;
+            v->data.s = (char*)malloc(ulen + 1);
+            if (v->data.s) {
+                memcpy(v->data.s, val, ulen);
+                v->data.s[ulen] = '\0';
+            }
         }
     } else {
-        v->data.s = (char*)malloc(1);
-        if (v->data.s) v->data.s[0] = '\0';
+        v->_reserved = SPH_VAL_STR_INLINE;
+        v->data.sso[0] = '\0';
     }
     return (void*)v;
 }
@@ -339,7 +386,10 @@ static uint64_t sph_hash_int(int64_t key) {
 static int sph_is_numeric_int_key(const char* str, int64_t* out_val) {
     if (!str || !*str) return 0;
     const char* p = str;
-    if (*p == '-') p++;
+    if (*p == '-') {
+        p++;
+        if (*p == '0') return 0; // "-0" is not a numeric canonical PHP integer key
+    }
     if (!*p) return 0;
     if (*p == '0' && *(p + 1) != '\0') return 0;
     while (*p) {
@@ -380,6 +430,9 @@ void* sph_value_create_array_empty(void) {
 
 static sph_array* sph_get_or_vivify_array(void* arr_or_val, int vivify) {
     if (!arr_or_val) return NULL;
+#if SPH_HAS_TAGGED_VALUES
+    if (((uintptr_t)arr_or_val & SPH_TAG_TOP_MASK) != 0) return NULL;
+#endif
     sph_value* v = sph_as_value(arr_or_val);
     if (v) {
         if (v->type == SPH_TYPE_ARRAY) {
@@ -425,16 +478,17 @@ static void sph_extract_key(void* key_val_ptr, int* out_is_str, int64_t* out_int
                 return;
             case SPH_TYPE_FLOAT:
                 *out_is_str = 0;
-                *out_int = (int64_t)v->data.f;
+                *out_int = sph_safe_float_to_i64(v->data.f);
                 return;
             case SPH_TYPE_STRING: {
                 int64_t num = 0;
-                if (sph_is_numeric_int_key(v->data.s, &num)) {
+                const char* vs = sph_val_str_ptr(v);
+                if (sph_is_numeric_int_key(vs, &num)) {
                     *out_is_str = 0;
                     *out_int = num;
                 } else {
                     *out_is_str = 1;
-                    *out_str = v->data.s ? v->data.s : "";
+                    *out_str = vs;
                 }
                 return;
             }
@@ -513,7 +567,7 @@ static void sph_array_set_kv(sph_array* arr, int is_str, int64_t int_k, const ch
         entry->str_key = NULL;
         entry->int_key = int_k;
         if (int_k >= arr->next_int_key) {
-            arr->next_int_key = int_k + 1;
+            arr->next_int_key = (int_k < INT64_MAX) ? (int_k + 1) : INT64_MAX;
         }
     }
     entry->val = val;
@@ -830,13 +884,50 @@ void* sph_array_keys(void* arr_or_val) {
     return result;
 }
 
+static void* sph_value_clone_for_copy(void* val_ptr, int depth) {
+    if (!val_ptr || depth > 64) return sph_value_create_null();
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val_ptr, &tmp);
+    if (!v) {
+        return sph_value_create_string((const char*)val_ptr);
+    }
+    switch (v->type) {
+        case SPH_TYPE_NULL: return sph_value_create_null();
+        case SPH_TYPE_BOOL: return sph_value_create_bool(v->data.b);
+        case SPH_TYPE_INT: return sph_value_create_int(v->data.i);
+        case SPH_TYPE_FLOAT: return sph_value_create_float(v->data.f);
+        case SPH_TYPE_STRING: return sph_value_create_string(sph_val_str_ptr(v));
+        case SPH_TYPE_ARRAY: {
+            void* copy_arr = sph_value_create_array_empty();
+            sph_array* src_arr = sph_get_or_vivify_array(v->data.a, 0);
+            if (src_arr) {
+                for (sph_array_entry* c = src_arr->head; c != NULL; c = c->next) {
+                    void* cloned_elem = sph_value_clone_for_copy(c->val, depth + 1);
+                    if (c->is_string_key) {
+                        void* k = sph_value_create_string(c->str_key);
+                        sph_array_set(copy_arr, k, cloned_elem);
+                        sph_value_destroy(k);
+                    } else {
+                        void* k = sph_value_create_int(c->int_key);
+                        sph_array_set(copy_arr, k, cloned_elem);
+                        sph_value_destroy(k);
+                    }
+                }
+            }
+            return copy_arr;
+        }
+        default:
+            return val_ptr;
+    }
+}
+
 void* sph_array_values(void* arr_or_val) {
     void* result = sph_value_create_array_empty();
     sph_array* src = sph_get_or_vivify_array(arr_or_val, 0);
     if (!src) return result;
     sph_array_entry* cur = src->head;
     while (cur) {
-        sph_array_append(result, cur->val);
+        sph_array_append(result, sph_value_clone_for_copy(cur->val, 0));
         cur = cur->next;
     }
     return result;
@@ -890,20 +981,29 @@ char* sph_php_substr(void* val_or_str, int64_t start, int64_t length) {
         return empty;
     }
     if (length < 0) {
-        length = (str_len + length) - start;
+        int64_t end = str_len + length;
+        length = (end > start) ? (end - start) : 0;
     }
-    if (length <= 0 || start + length > str_len) {
-        length = str_len - start;
+    int64_t avail = str_len - start;
+    if (length > avail) {
+        length = avail;
     }
-    if (length < 0) length = 0;
+    if (length <= 0) {
+        length = 0;
+    }
 
     char* res = (char*)malloc((size_t)length + 1);
     if (res) {
-        memcpy(res, str + start, (size_t)length);
+        if (length > 0) memcpy(res, str + start, (size_t)length);
         res[length] = '\0';
     }
     free(str);
-    return res ? res : "";
+    if (!res) {
+        char* empty = (char*)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    return res;
 }
 
 int64_t sph_php_strpos(void* haystack_val, void* needle_val) {
@@ -1013,7 +1113,7 @@ void sph_value_destroy(void* val_ptr) {
 #endif
     if (!sph_val_registry_remove(val_ptr)) return;
     sph_value* v = (sph_value*)val_ptr;
-    if (v->type == SPH_TYPE_STRING && v->data.s) {
+    if (v->type == SPH_TYPE_STRING && v->_reserved != SPH_VAL_STR_INLINE && v->data.s) {
         free(v->data.s);
     } else if (v->type == SPH_TYPE_ARRAY && v->data.a) {
         sph_array_destroy(v->data.a);
@@ -1043,10 +1143,11 @@ int32_t sph_value_to_bool(void* val_ptr) {
         case SPH_TYPE_BOOL: return v->data.b != 0 ? 1 : 0;
         case SPH_TYPE_INT: return v->data.i != 0 ? 1 : 0;
         case SPH_TYPE_FLOAT: return v->data.f != 0.0 ? 1 : 0;
-        case SPH_TYPE_STRING:
-            if (!v->data.s || v->data.s[0] == '\0') return 0;
-            if (strcmp(v->data.s, "0") == 0) return 0;
+        case SPH_TYPE_STRING: {
+            const char* vs = sph_val_str_ptr(v);
+            if (vs[0] == '\0' || strcmp(vs, "0") == 0) return 0;
             return 1;
+        }
         case SPH_TYPE_ARRAY: {
             sph_array* arr = sph_get_or_vivify_array(v->data.a, 0);
             return (arr && arr->count > 0) ? 1 : 0;
@@ -1067,10 +1168,12 @@ int64_t sph_value_to_int(void* val_ptr) {
         case SPH_TYPE_NULL: return 0;
         case SPH_TYPE_BOOL: return v->data.b ? 1 : 0;
         case SPH_TYPE_INT: return v->data.i;
-        case SPH_TYPE_FLOAT: return (int64_t)v->data.f;
-        case SPH_TYPE_STRING:
-            if (!v->data.s) return 0;
-            return (int64_t)strtoll(v->data.s, NULL, 10);
+        case SPH_TYPE_FLOAT: return sph_safe_float_to_i64(v->data.f);
+        case SPH_TYPE_STRING: {
+            const char* vs = sph_val_str_ptr(v);
+            if (!vs[0]) return 0;
+            return (int64_t)strtoll(vs, NULL, 10);
+        }
         case SPH_TYPE_ARRAY: return v->data.a != NULL ? 1 : 0;
         default: return 0;
     }
@@ -1088,9 +1191,11 @@ double sph_value_to_float(void* val_ptr) {
         case SPH_TYPE_BOOL: return v->data.b ? 1.0 : 0.0;
         case SPH_TYPE_INT: return (double)v->data.i;
         case SPH_TYPE_FLOAT: return v->data.f;
-        case SPH_TYPE_STRING:
-            if (!v->data.s) return 0.0;
-            return strtod(v->data.s, NULL);
+        case SPH_TYPE_STRING: {
+            const char* vs = sph_val_str_ptr(v);
+            if (!vs[0]) return 0.0;
+            return strtod(vs, NULL);
+        }
         case SPH_TYPE_ARRAY: return v->data.a != NULL ? 1.0 : 0.0;
         default: return 0.0;
     }
@@ -1129,15 +1234,13 @@ char* sph_value_to_string(void* val_ptr) {
         case SPH_TYPE_FLOAT:
             snprintf(buf, sizeof(buf), "%g", v->data.f);
             break;
-        case SPH_TYPE_STRING:
-            if (v->data.s) {
-                size_t len = strlen(v->data.s);
-                char* copy = (char*)malloc(len + 1);
-                if (copy) memcpy(copy, v->data.s, len + 1);
-                return copy;
-            }
-            buf[0] = '\0';
-            break;
+        case SPH_TYPE_STRING: {
+            const char* vs = sph_val_str_ptr(v);
+            size_t len = strlen(vs);
+            char* copy = (char*)malloc(len + 1);
+            if (copy) memcpy(copy, vs, len + 1);
+            return copy;
+        }
         case SPH_TYPE_ARRAY: {
             char* arrStr = (char*)malloc(6);
             if (arrStr) memcpy(arrStr, "Array", 6);
@@ -1161,24 +1264,38 @@ char* sph_value_to_string(void* val_ptr) {
     return copy;
 }
 
-static const char* sph_to_raw_string(const void* str_or_val) {
-    if (!str_or_val) return "";
-    sph_value* v = sph_as_value(str_or_val);
+static char* sph_dup_raw_string(const void* str_or_val) {
+    if (!str_or_val) {
+        char* empty = (char*)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    sph_value tmp;
+    sph_value* v = sph_decode_value(str_or_val, &tmp);
     if (v) {
-        if (v->type == SPH_TYPE_STRING && v->data.s) {
-            return v->data.s;
+        if (v->type == SPH_TYPE_STRING) {
+            const char* vs = sph_val_str_ptr(v);
+            size_t len = strlen(vs);
+            char* copy = (char*)malloc(len + 1);
+            if (copy) memcpy(copy, vs, len + 1);
+            return copy;
         }
         return sph_value_to_string((void*)str_or_val);
     }
-    return (const char*)str_or_val;
+    const char* raw = (const char*)str_or_val;
+    size_t len = strlen(raw);
+    char* copy = (char*)malloc(len + 1);
+    if (copy) memcpy(copy, raw, len + 1);
+    return copy;
 }
 
 
 static int sph_is_val_float(sph_value* v) {
     if (!v) return 0;
     if (v->type == SPH_TYPE_FLOAT) return 1;
-    if (v->type == SPH_TYPE_STRING && v->data.s) {
-        if (strchr(v->data.s, '.') != NULL || strchr(v->data.s, 'e') != NULL || strchr(v->data.s, 'E') != NULL) {
+    if (v->type == SPH_TYPE_STRING) {
+        const char* vs = sph_val_str_ptr(v);
+        if (strchr(vs, '.') != NULL || strchr(vs, 'e') != NULL || strchr(vs, 'E') != NULL) {
             return 1;
         }
     }
@@ -1192,8 +1309,9 @@ void* sph_dynamic_add(void* a_ptr, void* b_ptr) {
         double res = sph_value_to_float(a_ptr) + sph_value_to_float(b_ptr);
         return sph_value_create_float(res);
     }
-    int64_t res = sph_value_to_int(a_ptr) + sph_value_to_int(b_ptr);
-    return sph_value_create_int(res);
+    uint64_t ua = (uint64_t)sph_value_to_int(a_ptr);
+    uint64_t ub = (uint64_t)sph_value_to_int(b_ptr);
+    return sph_value_create_int((int64_t)(ua + ub));
 }
 
 void* sph_dynamic_sub(void* a_ptr, void* b_ptr) {
@@ -1203,8 +1321,9 @@ void* sph_dynamic_sub(void* a_ptr, void* b_ptr) {
         double res = sph_value_to_float(a_ptr) - sph_value_to_float(b_ptr);
         return sph_value_create_float(res);
     }
-    int64_t res = sph_value_to_int(a_ptr) - sph_value_to_int(b_ptr);
-    return sph_value_create_int(res);
+    uint64_t ua = (uint64_t)sph_value_to_int(a_ptr);
+    uint64_t ub = (uint64_t)sph_value_to_int(b_ptr);
+    return sph_value_create_int((int64_t)(ua - ub));
 }
 
 void* sph_dynamic_mul(void* a_ptr, void* b_ptr) {
@@ -1214,8 +1333,9 @@ void* sph_dynamic_mul(void* a_ptr, void* b_ptr) {
         double res = sph_value_to_float(a_ptr) * sph_value_to_float(b_ptr);
         return sph_value_create_float(res);
     }
-    int64_t res = sph_value_to_int(a_ptr) * sph_value_to_int(b_ptr);
-    return sph_value_create_int(res);
+    uint64_t ua = (uint64_t)sph_value_to_int(a_ptr);
+    uint64_t ub = (uint64_t)sph_value_to_int(b_ptr);
+    return sph_value_create_int((int64_t)(ua * ub));
 }
 
 void* sph_dynamic_div(void* a_ptr, void* b_ptr) {
@@ -1234,12 +1354,15 @@ void* sph_dynamic_mod(void* a_ptr, void* b_ptr) {
     sph_value* a = sph_as_value(a_ptr);
     sph_value* b = sph_as_value(b_ptr);
     (void)a; (void)b;
+    int64_t dividend = sph_value_to_int(a_ptr);
     int64_t divisor = sph_value_to_int(b_ptr);
     if (divisor == 0) {
         sph_panic("Modulo by zero in dynamic modulo");
     }
-    int64_t res = sph_value_to_int(a_ptr) % divisor;
-    return sph_value_create_int(res);
+    if (dividend == INT64_MIN && divisor == -1) {
+        return sph_value_create_int(0);
+    }
+    return sph_value_create_int(dividend % divisor);
 }
 
 void* sph_dynamic_concat(void* a_ptr, void* b_ptr) {
@@ -1263,17 +1386,15 @@ int32_t sph_dynamic_eq(void* a_ptr, void* b_ptr) {
         return strcmp((const char*)a_ptr, (const char*)b_ptr) == 0 ? 1 : 0;
     }
     if (!a || !b) {
-        const char* s1 = a ? (a->type == SPH_TYPE_STRING && a->data.s ? a->data.s : "") : (const char*)a_ptr;
-        const char* s2 = b ? (b->type == SPH_TYPE_STRING && b->data.s ? b->data.s : "") : (const char*)b_ptr;
+        const char* s1 = a ? (a->type == SPH_TYPE_STRING ? sph_val_str_ptr(a) : "") : (const char*)a_ptr;
+        const char* s2 = b ? (b->type == SPH_TYPE_STRING ? sph_val_str_ptr(b) : "") : (const char*)b_ptr;
         if ((a && a->type == SPH_TYPE_STRING) || (b && b->type == SPH_TYPE_STRING)) {
             return strcmp(s1, s2) == 0 ? 1 : 0;
         }
         return sph_value_to_int(a_ptr) == sph_value_to_int(b_ptr) ? 1 : 0;
     }
     if (a->type == SPH_TYPE_STRING && b->type == SPH_TYPE_STRING) {
-        const char* sa = a->data.s ? a->data.s : "";
-        const char* sb = b->data.s ? b->data.s : "";
-        return strcmp(sa, sb) == 0 ? 1 : 0;
+        return strcmp(sph_val_str_ptr(a), sph_val_str_ptr(b)) == 0 ? 1 : 0;
     }
     if (sph_is_val_float(a) || sph_is_val_float(b)) {
         return sph_value_to_float(a_ptr) == sph_value_to_float(b_ptr) ? 1 : 0;
@@ -1388,8 +1509,8 @@ void sph_var_dump(void* val_ptr) {
             printf("float(%g)\n", v->data.f);
             break;
         case SPH_TYPE_STRING: {
-            size_t len = v->data.s ? strlen(v->data.s) : 0;
-            printf("string(%zu) \"%s\"\n", len, v->data.s ? v->data.s : "");
+            const char* vs = sph_val_str_ptr(v);
+            printf("string(%zu) \"%s\"\n", strlen(vs), vs);
             break;
         }
         case SPH_TYPE_ARRAY: {
@@ -1733,18 +1854,22 @@ void* sph_pdo_open(const char* dsn, const char* username, const char* password) 
     if (!sph_sqlite_ensure_loaded()) {
         sph_panic("PDO: SQLite library (winsqlite3.dll / sqlite3.dll) not available");
     }
-    const char* raw_dsn = sph_to_raw_string(dsn);
+    char* raw_dsn = sph_dup_raw_string(dsn);
     const char* path = raw_dsn && raw_dsn[0] != '\0' ? raw_dsn : ":memory:";
     if (strncmp(path, "sqlite:", 7) == 0) {
         path += 7;
     }
     sph_pdo* pdo = (sph_pdo*)malloc(sizeof(sph_pdo));
-    if (!pdo) sph_panic("out of memory creating PDO instance");
+    if (!pdo) {
+        free(raw_dsn);
+        sph_panic("out of memory creating PDO instance");
+    }
     pdo->db = NULL;
     pdo->dsn = strdup(raw_dsn && raw_dsn[0] != '\0' ? raw_dsn : ":memory:");
     pdo->is_closed = 0;
 
     int rc = fn_sqlite3_open(path, &pdo->db);
+    free(raw_dsn);
     if (rc != SQLITE_OK) {
         const char* err = fn_sqlite3_errmsg ? fn_sqlite3_errmsg(pdo->db) : "failed to open database";
         char buf[256];
@@ -1768,11 +1893,15 @@ int64_t sph_pdo_exec(void* pdo_ptr, const char* sql) {
     sph_pdo* pdo = (sph_pdo*)sph_object_get_native(pdo_ptr);
     if (!pdo) pdo = (sph_pdo*)pdo_ptr;
     if (!pdo || !pdo->db || pdo->is_closed) return -1;
-    const char* raw_sql = sph_to_raw_string(sql);
-    if (!raw_sql || !raw_sql[0]) return 0;
+    char* raw_sql = sph_dup_raw_string(sql);
+    if (!raw_sql || !raw_sql[0]) {
+        free(raw_sql);
+        return 0;
+    }
 
     char* errmsg = NULL;
     int rc = fn_sqlite3_exec(pdo->db, raw_sql, NULL, NULL, &errmsg);
+    free(raw_sql);
     if (rc != SQLITE_OK) {
         return -1;
     }
@@ -1782,20 +1911,27 @@ int64_t sph_pdo_exec(void* pdo_ptr, const char* sql) {
 void* sph_pdo_prepare(void* pdo_ptr, const char* sql) {
     sph_pdo* pdo = (sph_pdo*)sph_object_get_native(pdo_ptr);
     if (!pdo) pdo = (sph_pdo*)pdo_ptr;
-    const char* raw_sql = sph_to_raw_string(sql);
-    if (!pdo || !pdo->db || pdo->is_closed || !raw_sql || !raw_sql[0]) return sph_value_create_null();
+    char* raw_sql = sph_dup_raw_string(sql);
+    if (!pdo || !pdo->db || pdo->is_closed || !raw_sql || !raw_sql[0]) {
+        free(raw_sql);
+        return sph_value_create_null();
+    }
 
     void* stmt = NULL;
     int rc = fn_sqlite3_prepare_v2(pdo->db, raw_sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK || !stmt) {
+        free(raw_sql);
         return sph_value_create_null();
     }
 
     sph_pdo_statement* pdo_stmt = (sph_pdo_statement*)malloc(sizeof(sph_pdo_statement));
-    if (!pdo_stmt) sph_panic("out of memory creating PDOStatement");
+    if (!pdo_stmt) {
+        free(raw_sql);
+        sph_panic("out of memory creating PDOStatement");
+    }
     pdo_stmt->pdo = pdo;
     pdo_stmt->stmt = stmt;
-    pdo_stmt->sql = strdup(raw_sql);
+    pdo_stmt->sql = raw_sql;
     pdo_stmt->has_stepped = 0;
     pdo_stmt->done = 0;
     pdo_stmt->row_count = 0;
@@ -1847,15 +1983,16 @@ int32_t sph_pdostatement_execute(void* stmt_ptr, void* params_arr_or_val) {
                     }
                 }
                 if (idx > 0) {
-                    sph_value* val = sph_as_value(cur->val);
+                    sph_value tmp_val;
+                    sph_value* val = sph_decode_value(cur->val, &tmp_val);
                     if (!cur->val || (val && val->type == SPH_TYPE_NULL)) {
                         if (fn_sqlite3_bind_null) fn_sqlite3_bind_null(stmt->stmt, idx);
                     } else if (val && val->type == SPH_TYPE_INT) {
-                        if (fn_sqlite3_bind_int64) fn_sqlite3_bind_int64(stmt->stmt, idx, sph_value_to_int(val));
+                        if (fn_sqlite3_bind_int64) fn_sqlite3_bind_int64(stmt->stmt, idx, val->data.i);
                     } else if (val && val->type == SPH_TYPE_FLOAT) {
-                        if (fn_sqlite3_bind_double) fn_sqlite3_bind_double(stmt->stmt, idx, sph_value_to_float(val));
+                        if (fn_sqlite3_bind_double) fn_sqlite3_bind_double(stmt->stmt, idx, val->data.f);
                     } else if (val && val->type == SPH_TYPE_BOOL) {
-                        if (fn_sqlite3_bind_int64) fn_sqlite3_bind_int64(stmt->stmt, idx, sph_value_to_bool(val));
+                        if (fn_sqlite3_bind_int64) fn_sqlite3_bind_int64(stmt->stmt, idx, val->data.b ? 1 : 0);
                     } else {
                         char* s = sph_value_to_string(cur->val);
                         if (fn_sqlite3_bind_text) fn_sqlite3_bind_text(stmt->stmt, idx, s ? s : "", -1, SQLITE_TRANSIENT);
@@ -2000,8 +2137,12 @@ typedef struct sph_curl_handle {
 void* sph_curl_init(const char* url) {
     sph_curl_handle* h = (sph_curl_handle*)calloc(1, sizeof(sph_curl_handle));
     if (!h) sph_panic("out of memory creating cURL handle");
-    const char* raw_url = url ? sph_to_raw_string(url) : NULL;
-    if (raw_url && raw_url[0]) h->url = strdup(raw_url);
+    char* raw_url = url ? sph_dup_raw_string(url) : NULL;
+    if (raw_url && raw_url[0]) {
+        h->url = raw_url;
+    } else {
+        free(raw_url);
+    }
     h->return_transfer = 0;
     h->timeout_sec = 30;
     h->http_code = 0;
@@ -2016,7 +2157,7 @@ int32_t sph_curl_setopt(void* ch, int32_t opt, void* val_ptr) {
     switch (opt) {
         case SPH_CURLOPT_URL:
             if (h->url) free(h->url);
-            h->url = strdup(sph_to_raw_string(val_ptr));
+            h->url = sph_dup_raw_string(val_ptr);
             break;
         case SPH_CURLOPT_RETURNTRANSFER:
             h->return_transfer = sph_value_to_bool(val_ptr);
@@ -2026,7 +2167,7 @@ int32_t sph_curl_setopt(void* ch, int32_t opt, void* val_ptr) {
             break;
         case SPH_CURLOPT_POSTFIELDS:
             if (h->post_fields) free(h->post_fields);
-            h->post_fields = strdup(sph_to_raw_string(val_ptr));
+            h->post_fields = sph_dup_raw_string(val_ptr);
             h->is_post = 1;
             break;
         case SPH_CURLOPT_TIMEOUT:
@@ -2034,7 +2175,7 @@ int32_t sph_curl_setopt(void* ch, int32_t opt, void* val_ptr) {
             break;
         case SPH_CURLOPT_CUSTOMREQUEST:
             if (h->custom_request) free(h->custom_request);
-            h->custom_request = strdup(sph_to_raw_string(val_ptr));
+            h->custom_request = sph_dup_raw_string(val_ptr);
             break;
         case SPH_CURLOPT_HTTPHEADER: {
             sph_array* arr = sph_get_or_vivify_array(val_ptr, 0);

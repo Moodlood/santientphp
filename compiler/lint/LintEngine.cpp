@@ -53,7 +53,8 @@ public:
         pushScope();
         for (const auto& p : node.getParams()) {
             if (p.name != "this") {
-                declareVar(p.name, p.isByRef, true, p.span);
+                bool isFlt = (p.type == "f32" || p.type == "f64" || p.type == "float");
+                declareVar(p.name, p.isByRef, true, isFlt, p.span);
             }
         }
         node.getBody().accept(*this);
@@ -94,12 +95,21 @@ public:
 
     void visit(VarDeclStmt& node) override {
         node.getInitializer().accept(*this);
-        if (hasOuterVar(node.getName()) && !node.getName().empty() && node.getName()[0] != '_') {
+        if (hasOuterVar(node.getName()) && !isUnusedPrefixed(node.getName())) {
             emit("L004", LintSeverity::Note,
                  "Variable '" + node.getName() + "' shadows an outer binding",
                  node.getSpan(), "Rename variable to avoid shadowing");
         }
-        declareVar(node.getName(), node.isMut(), false, node.getSpan());
+        bool isFlt = false;
+        if (node.getTypeAnnotation().has_value()) {
+            const std::string& ty = *node.getTypeAnnotation();
+            isFlt = (ty == "f32" || ty == "f64" || ty == "float");
+        } else if (dynamic_cast<const FloatLiteralExpr*>(&node.getInitializer())) {
+            isFlt = true;
+        } else if (const auto* ce = dynamic_cast<const CastExpr*>(&node.getInitializer())) {
+            isFlt = (ce->getTargetType() == "f32" || ce->getTargetType() == "f64");
+        }
+        declareVar(node.getName(), node.isMut(), false, isFlt, node.getSpan());
     }
 
     void visit(ReturnStmt& node) override {
@@ -142,9 +152,9 @@ public:
         node.getCollection().accept(*this);
         pushScope();
         if (node.hasKeyVar()) {
-            declareVar(node.getKeyVar(), false, false, node.getSpan());
+            declareVar(node.getKeyVar(), false, false, false, node.getSpan());
         }
-        declareVar(node.getValVar(), false, false, node.getSpan());
+        declareVar(node.getValVar(), false, false, false, node.getSpan());
         node.getBody().accept(*this);
         popScope();
     }
@@ -152,12 +162,28 @@ public:
     void visit(BreakStmt&) override {}
     void visit(ContinueStmt&) override {}
 
+    static bool isPureNoSideEffectExpr(const ExprAST& expr) {
+        if (dynamic_cast<const IntegerLiteralExpr*>(&expr) ||
+            dynamic_cast<const FloatLiteralExpr*>(&expr) ||
+            dynamic_cast<const StringLiteralExpr*>(&expr) ||
+            dynamic_cast<const BoolLiteralExpr*>(&expr) ||
+            dynamic_cast<const VariableExpr*>(&expr)) {
+            return true;
+        }
+        if (const auto* ue = dynamic_cast<const UnaryExpr*>(&expr)) {
+            return ue->getOp() != UnaryOp::AddressOf && isPureNoSideEffectExpr(ue->getOperand());
+        }
+        if (const auto* be = dynamic_cast<const BinaryExpr*>(&expr)) {
+            return isPureNoSideEffectExpr(be->getLhs()) && isPureNoSideEffectExpr(be->getRhs());
+        }
+        return false;
+    }
+
     void visit(ExprStmt& node) override {
-        // L008: Warn if discarding a try/call result via bare variable or literal
-        if (const auto* lit = dynamic_cast<const IntegerLiteralExpr*>(&node.getExpr())) {
-            (void)lit;
+        // L008: Warn if discarding an obviously pure / side-effect-free expression result
+        if (isPureNoSideEffectExpr(node.getExpr())) {
             emit("L008", LintSeverity::Note,
-                 "Statement expression evaluates to a constant with no side effects",
+                 "Statement expression has no side effects and discards its value",
                  node.getSpan(), "");
         }
         node.getExpr().accept(*this);
@@ -184,7 +210,7 @@ public:
             }
             pushScope();
             if (!c.varName.empty()) {
-                declareVar(c.varName, false, true, c.span);
+                declareVar(c.varName, false, true, false, c.span);
             }
             c.body->accept(*this);
             popScope();
@@ -215,9 +241,13 @@ public:
             const auto* lhsVar = dynamic_cast<const VariableExpr*>(&node.getLhs());
             const auto* rhsVar = dynamic_cast<const VariableExpr*>(&node.getRhs());
             if (lhsVar && rhsVar && lhsVar->getName() == rhsVar->getName()) {
-                emit("L006", LintSeverity::Warning,
-                     "Self-comparison of '" + lhsVar->getName() + "' with itself",
-                     node.getSpan(), "");
+                // Canonical float NaN check `x != x` is intentional; warn otherwise
+                bool isNanCheck = (node.getOp() == BinaryOp::NotEqual) && isFloatVar(lhsVar->getName());
+                if (!isNanCheck) {
+                    emit("L006", LintSeverity::Warning,
+                         "Self-comparison of '" + lhsVar->getName() + "' with itself",
+                         node.getSpan(), "");
+                }
             }
         }
         node.getLhs().accept(*this);
@@ -234,29 +264,42 @@ public:
     }
 
     void visit(CallExpr& node) override {
-        for (const auto& a : node.getArgs()) {
+        static const std::unordered_set<std::string> mutatingBuiltins = {
+            "array_push", "array_pop", "array_shift", "array_unshift",
+            "array_splice", "sort", "rsort", "asort", "ksort", "usort",
+            "preg_match", "preg_match_all"
+        };
+        const auto& callee = node.getCallee();
+        bool firstArgMut = mutatingBuiltins.count(callee) > 0;
+        const auto& args = node.getArgs();
+        for (size_t i = 0; i < args.size(); ++i) {
+            const auto& a = args[i];
             if (a) {
-                if (const auto* v = dynamic_cast<const VariableExpr*>(a.get())) {
-                    markMutated(v->getName()); // might pass by-ref
+                if (firstArgMut && i == 0) {
+                    if (const auto* v = dynamic_cast<const VariableExpr*>(a.get())) {
+                        markMutated(v->getName());
+                    }
                 }
                 a->accept(*this);
             }
         }
     }
 
-    void visit(AssignExpr& node) override {
-        if (const auto* v = dynamic_cast<const VariableExpr*>(&node.getTarget())) {
+    void markBaseTargetMutated(const ExprAST& target) {
+        if (const auto* v = dynamic_cast<const VariableExpr*>(&target)) {
             markUsed(v->getName());
             markMutated(v->getName());
-        } else if (const auto* m = dynamic_cast<const MemberAccessExpr*>(&node.getTarget())) {
-            if (const auto* bv = dynamic_cast<const VariableExpr*>(&m->getBase())) {
-                markMutated(bv->getName());
-            }
-        } else if (const auto* idx = dynamic_cast<const IndexExpr*>(&node.getTarget())) {
-            if (const auto* bv = dynamic_cast<const VariableExpr*>(&idx->getBase())) {
-                markMutated(bv->getName());
-            }
+        } else if (const auto* m = dynamic_cast<const MemberAccessExpr*>(&target)) {
+            markBaseTargetMutated(m->getBase());
+        } else if (const auto* idx = dynamic_cast<const IndexExpr*>(&target)) {
+            markBaseTargetMutated(idx->getBase());
+        } else if (const auto* u = dynamic_cast<const UnaryExpr*>(&target)) {
+            markBaseTargetMutated(u->getOperand());
         }
+    }
+
+    void visit(AssignExpr& node) override {
+        markBaseTargetMutated(node.getTarget());
         node.getTarget().accept(*this);
         node.getValue().accept(*this);
     }
@@ -347,7 +390,8 @@ public:
     void visit(ClosureExpr& node) override {
         pushScope();
         for (const auto& p : node.getParams()) {
-            declareVar(p.name, p.isByRef, true, p.span);
+            bool isFlt = (p.type == "f32" || p.type == "f64" || p.type == "float");
+            declareVar(p.name, p.isByRef, true, isFlt, p.span);
         }
         node.getBody().accept(*this);
         popScope();
@@ -359,15 +403,30 @@ private:
         bool isParam = false;
         bool used = false;
         bool mutated = false;
+        bool isFloat = false;
         SourceSpan span;
     };
+
+    static bool isUnusedPrefixed(const std::string& name) {
+        return name.empty() || name[0] == '_' || name.rfind("$_", 0) == 0;
+    }
+
+    bool isFloatVar(const std::string& name) const {
+        for (auto it = m_scopes.rbegin(); it != m_scopes.rend(); ++it) {
+            auto found = it->find(name);
+            if (found != it->end()) {
+                return found->second.isFloat;
+            }
+        }
+        return false;
+    }
 
     void pushScope() { m_scopes.emplace_back(); }
 
     void popScope() {
         if (m_scopes.empty()) return;
         for (const auto& [name, info] : m_scopes.back()) {
-            if (name.empty() || name[0] == '_') continue;
+            if (isUnusedPrefixed(name)) continue;
             if (!info.used && !info.isParam) {
                 emit("L001", LintSeverity::Warning,
                      "Unused local variable '" + name + "'",
@@ -384,16 +443,16 @@ private:
     void declarePatternVars(const Pattern* p) {
         if (!p) return;
         if (p->kind == PatternKind::Variable && !p->name.empty()) {
-            declareVar(p->name, false, false, p->span);
+            declareVar(p->name, false, false, false, p->span);
         }
         for (const auto& sub : p->subPatterns) {
             declarePatternVars(sub.get());
         }
     }
 
-    void declareVar(const std::string& name, bool isMut, bool isParam, const SourceSpan& span) {
+    void declareVar(const std::string& name, bool isMut, bool isParam, bool isFloat, const SourceSpan& span) {
         if (m_scopes.empty()) pushScope();
-        m_scopes.back()[name] = VarInfo{isMut, isParam, false, false, span};
+        m_scopes.back()[name] = VarInfo{isMut, isParam, false, false, isFloat, span};
     }
 
     bool hasOuterVar(const std::string& name) const {
@@ -424,18 +483,45 @@ private:
         }
     }
 
+    bool isSuppressedByComment(uint32_t line, const std::string& code) const {
+        if (line == 0) return false;
+        auto checkLine = [&](uint32_t ln) -> bool {
+            if (ln == 0) return false;
+            std::string_view text = m_sm.getLineContent(m_fileId, ln);
+            size_t pos = text.find("sphc-lint-ignore");
+            if (pos == std::string_view::npos) return false;
+            size_t restStart = pos + 16;
+            while (restStart < text.size() && (text[restStart] == ' ' || text[restStart] == '\t')) {
+                ++restStart;
+            }
+            if (restStart >= text.size() || text[restStart] != '(') {
+                return true; // Blanket ignore for line
+            }
+            size_t close = text.find(')', restStart + 1);
+            if (close == std::string_view::npos) return true;
+            std::string_view inner = text.substr(restStart + 1, close - (restStart + 1));
+            if (inner.find('*') != std::string_view::npos || inner.find("all") != std::string_view::npos) {
+                return true;
+            }
+            return inner.find(code) != std::string_view::npos;
+        };
+        return checkLine(line) || (line > 1 && checkLine(line - 1));
+    }
+
     void emit(const std::string& code, LintSeverity sev, const std::string& msg,
               const SourceSpan& span, const std::string& fixHint) {
         if (span.start.fileId != m_fileId && span.start.fileId != 0) return;
+        uint32_t lineNo = span.start.line > 0 ? span.start.line : 1;
+        if (isSuppressedByComment(lineNo, code)) return;
         std::string filename = "<unknown>";
         if (const auto* sf = m_sm.getFile(m_fileId)) {
             filename = sf->getFilename();
         }
         m_issues.push_back(LintIssue{
             code, sev, msg, filename,
-            span.start.line > 0 ? span.start.line : 1,
+            lineNo,
             span.start.column > 0 ? span.start.column : 1,
-            span.end.line > 0 ? span.end.line : (span.start.line > 0 ? span.start.line : 1),
+            span.end.line > 0 ? span.end.line : lineNo,
             span.end.column > 0 ? span.end.column : (span.start.column > 0 ? span.start.column + 1 : 2),
             fixHint
         });

@@ -1,4 +1,5 @@
 #include "IRBasicBlock.hpp"
+#include "IRFunction.hpp"
 
 namespace sph {
 
@@ -6,6 +7,7 @@ void IRBasicBlock::addInstruction(std::shared_ptr<IRInstruction> inst) {
     if (inst) {
         inst->setParent(this);
         m_instructions.push_back(std::move(inst));
+        if (m_parent) m_parent->invalidateDefUse();
     }
 }
 
@@ -21,6 +23,7 @@ void IRBasicBlock::insertInstruction(size_t index, std::shared_ptr<IRInstruction
     } else {
         m_instructions.insert(m_instructions.begin() + index, std::move(inst));
     }
+    if (m_parent) m_parent->invalidateDefUse();
 }
 
 void IRBasicBlock::replaceInstruction(size_t index, std::shared_ptr<IRInstruction> inst) {
@@ -30,6 +33,7 @@ void IRBasicBlock::replaceInstruction(size_t index, std::shared_ptr<IRInstructio
         m_instructions[index]->setParent(nullptr);
     }
     m_instructions[index] = std::move(inst);
+    if (m_parent) m_parent->invalidateDefUse();
 }
 
 void IRBasicBlock::removeInstruction(size_t index) {
@@ -38,6 +42,7 @@ void IRBasicBlock::removeInstruction(size_t index) {
             m_instructions[index]->setParent(nullptr);
         }
         m_instructions.erase(m_instructions.begin() + index);
+        if (m_parent) m_parent->invalidateDefUse();
     }
 }
 
@@ -45,7 +50,13 @@ void IRBasicBlock::moveInstructionTo(IRBasicBlock& targetBlock, size_t fromIdx, 
     if (fromIdx >= m_instructions.size()) return;
     auto inst = m_instructions[fromIdx];
     m_instructions.erase(m_instructions.begin() + fromIdx);
+    if (m_parent) m_parent->invalidateDefUse();
     targetBlock.insertInstruction(toIdx, inst);
+}
+
+std::vector<std::shared_ptr<IRInstruction>>& IRBasicBlock::getInstructions() noexcept {
+    if (m_parent) m_parent->invalidateDefUse();
+    return m_instructions;
 }
 
 bool IRBasicBlock::hasTerminator() const noexcept {

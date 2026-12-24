@@ -96,6 +96,7 @@ typedef struct sph_arena_chunk {
     struct sph_arena_chunk* next;
     int64_t capacity;
     int64_t offset;
+    uint64_t _pad_align;
 } sph_arena_chunk;
 
 typedef struct {

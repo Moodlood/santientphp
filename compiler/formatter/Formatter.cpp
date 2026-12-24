@@ -337,10 +337,12 @@ std::string Formatter::formatTokensAndWhitespace(std::string_view source) const 
 
         // Lookahead to see if next non-whitespace token is closing brace/bracket
         // To dedent the current line BEFORE printing it if the line starts with closing brace
+        bool didDedentBefore = false;
         if (atStartOfLine) {
             if (tok.text == "}" || tok.text == "]" || tok.text == ")") {
                 if (indentLevel > 0) {
                     indentLevel--;
+                    didDedentBefore = true;
                 }
             } else if (tok.kind == RawTokenKind::Identifier && tok.text == "else") {
                 // else or catch starts on its own line after a closing brace
@@ -443,9 +445,13 @@ std::string Formatter::formatTokensAndWhitespace(std::string_view source) const 
         // Append token text
         result += tok.text;
 
-        // Increase indent level AFTER opening brace/bracket
-        if (tok.text == "{" || tok.text == "[") {
+        // Increase indent level AFTER opening delimiter, and close mid-line delimiters
+        if (tok.text == "{" || tok.text == "[" || tok.text == "(") {
             indentLevel++;
+        } else if (!didDedentBefore && (tok.text == "}" || tok.text == "]" || tok.text == ")")) {
+            if (indentLevel > 0) {
+                indentLevel--;
+            }
         }
 
         lastNonWsToken = tok;

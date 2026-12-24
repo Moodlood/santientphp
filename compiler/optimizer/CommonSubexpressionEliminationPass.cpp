@@ -20,7 +20,7 @@ bool CommonSubexpressionEliminationPass::isCommutative(IROpcode op) noexcept {
 
 bool CommonSubexpressionEliminationPass::areEquivalent(const IRInstruction& a, const IRInstruction& b) noexcept {
     if (a.getOpcode() != b.getOpcode()) return false;
-    if (a.getType() != b.getType()) return false;
+    if (!a.getType() || !b.getType() || !a.getType()->isEqual(*b.getType())) return false;
 
     if (a.getOpcode() >= IROpcode::Add && a.getOpcode() <= IROpcode::ShiftRight) {
         const auto& binA = static_cast<const BinaryInst&>(a);
@@ -70,6 +70,14 @@ bool CommonSubexpressionEliminationPass::runOnFunction(IRFunction& fn) {
             // Dynamic types (sph_value) may have implicit coercion side effects or allocate memory
             if (curr->getType() && curr->getType()->isDynamic()) {
                 isPure = false;
+            }
+            if (isPure) {
+                for (const IRValue* op : getInstructionOperands(*curr)) {
+                    if (op && op->getType() && op->getType()->isDynamic()) {
+                        isPure = false;
+                        break;
+                    }
+                }
             }
 
             if (!isPure) continue;

@@ -422,6 +422,26 @@ bool EscapeAnalysisPass::runOnFunction(IRFunction& function) {
 
         auto* entryBlock = function.getBlocks().front().get();
         auto allocaInst = std::make_shared<AllocaInst>(innerType, call->getName());
+        if (allocInst->getType() && !allocaInst->getType()->isEqual(*allocInst->getType())) {
+            bool unsafeTypeUse = false;
+            for (const auto& bb : function.getBlocks()) {
+                if (!bb) continue;
+                for (const auto& otherInst : bb->getInstructions()) {
+                    if (!otherInst || otherInst.get() == call.get()) continue;
+                    if (otherInst->getOpcode() == IROpcode::Phi || otherInst->getOpcode() == IROpcode::Ret) {
+                        for (const IRValue* op : getInstructionOperands(*otherInst)) {
+                            if (op == call.get()) {
+                                unsafeTypeUse = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (unsafeTypeUse) break;
+                }
+                if (unsafeTypeUse) break;
+            }
+            if (unsafeTypeUse) continue;
+        }
         size_t insertPos = 0;
         const auto& entryInsts = entryBlock->getInstructions();
         while (insertPos < entryInsts.size() && entryInsts[insertPos]->getOpcode() == IROpcode::Alloca) {

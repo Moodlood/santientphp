@@ -74,7 +74,8 @@ private:
 
         if (val->isConstant()) {
             if (const auto* ci = dynamic_cast<const ConstantInt*>(val)) {
-                auto key = std::make_pair(ci->getType().get(), ci->getValue());
+                size_t tk = ci->getType() ? static_cast<size_t>(ci->getType()->getKind()) : 999ULL;
+                auto key = std::make_pair(tk, ci->getValue());
                 auto cit = m_constIntNums.find(key);
                 if (cit != m_constIntNums.end()) {
                     m_valNums[val] = cit->second;
@@ -89,7 +90,8 @@ private:
                 uint64_t bits = 0;
                 double d = cf->getValue();
                 std::memcpy(&bits, &d, sizeof(bits));
-                auto key = std::make_pair(cf->getType().get(), bits);
+                size_t tk = cf->getType() ? static_cast<size_t>(cf->getType()->getKind()) : 999ULL;
+                auto key = std::make_pair(tk, bits);
                 auto cit = m_constFloatNums.find(key);
                 if (cit != m_constFloatNums.end()) {
                     m_valNums[val] = cit->second;
@@ -100,11 +102,33 @@ private:
                 m_valNums[val] = vn;
                 return vn;
             }
+            if (const auto* cb = dynamic_cast<const ConstantBool*>(val)) {
+                size_t tk = cb->getType() ? static_cast<size_t>(cb->getType()->getKind()) : 999ULL;
+                auto key = std::make_pair(tk, static_cast<int64_t>(cb->getValue() ? 1 : 0));
+                auto cit = m_constIntNums.find(key);
+                if (cit != m_constIntNums.end()) {
+                    m_valNums[val] = cit->second;
+                    return cit->second;
+                }
+                uint32_t vn = m_nextVN++;
+                m_constIntNums[key] = vn;
+                m_valNums[val] = vn;
+                return vn;
+            }
         }
 
         uint32_t vn = m_nextVN++;
         m_valNums[val] = vn;
         return vn;
+    }
+
+    static bool hasDynamicOperand(const IRInstruction& inst) {
+        for (const IRValue* op : getInstructionOperands(inst)) {
+            if (op && op->getType() && op->getType()->isDynamic()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void visitBlock(IRBasicBlock* bb) {
@@ -115,7 +139,7 @@ private:
         for (size_t i = 0; i < insts.size(); ++i) {
             auto inst = insts[i];
             if (!inst) continue;
-            if (inst->getType() && inst->getType()->isDynamic()) {
+            if ((inst->getType() && inst->getType()->isDynamic()) || hasDynamicOperand(*inst)) {
                 getValueNumber(inst.get());
                 continue;
             }
@@ -190,17 +214,17 @@ private:
     std::unordered_map<ExprKey, std::pair<uint32_t, std::shared_ptr<IRValue>>, ExprKeyHash> m_exprTable;
 
     struct ConstIntHash {
-        size_t operator()(const std::pair<const Type*, int64_t>& p) const noexcept {
-            return std::hash<const Type*>{}(p.first) ^ (std::hash<int64_t>{}(p.second) * 0x9e3779b97f4a7c15ULL);
+        size_t operator()(const std::pair<size_t, int64_t>& p) const noexcept {
+            return std::hash<size_t>{}(p.first) ^ (std::hash<int64_t>{}(p.second) * 0x9e3779b97f4a7c15ULL);
         }
     };
     struct ConstFloatHash {
-        size_t operator()(const std::pair<const Type*, uint64_t>& p) const noexcept {
-            return std::hash<const Type*>{}(p.first) ^ (std::hash<uint64_t>{}(p.second) * 0x517cc1b727220a95ULL);
+        size_t operator()(const std::pair<size_t, uint64_t>& p) const noexcept {
+            return std::hash<size_t>{}(p.first) ^ (std::hash<uint64_t>{}(p.second) * 0x517cc1b727220a95ULL);
         }
     };
-    std::unordered_map<std::pair<const Type*, int64_t>, uint32_t, ConstIntHash> m_constIntNums;
-    std::unordered_map<std::pair<const Type*, uint64_t>, uint32_t, ConstFloatHash> m_constFloatNums;
+    std::unordered_map<std::pair<size_t, int64_t>, uint32_t, ConstIntHash> m_constIntNums;
+    std::unordered_map<std::pair<size_t, uint64_t>, uint32_t, ConstFloatHash> m_constFloatNums;
 };
 
 } // namespace

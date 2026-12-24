@@ -6,6 +6,7 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <unordered_set>
@@ -96,6 +97,10 @@ std::string LspServer::handleMessage(const std::string& rawJson, std::ostream* o
     }
     if (method == "textDocument/didClose") {
         handleDidClose(params, out);
+        return "";
+    }
+    if (method == "workspace/didChangeWatchedFiles") {
+        handleDidChangeWatchedFiles(params);
         return "";
     }
     if (method == "textDocument/hover") {
@@ -229,6 +234,16 @@ void LspServer::handleDidClose(const JsonValue& params, std::ostream* out) {
             {"diagnostics", JsonValue(JsonValue::Array{})}
         };
         sendFramedMessage(*out, formatNotification("textDocument/publishDiagnostics", emptyDiag));
+    }
+}
+
+void LspServer::handleDidChangeWatchedFiles(const JsonValue& params) {
+    const auto& changes = params["changes"].asArray();
+    for (const auto& ch : changes) {
+        std::string changedUri = ch["uri"].asString();
+        if (!changedUri.empty()) {
+            m_astCache.erase(changedUri);
+        }
     }
 }
 
@@ -444,12 +459,8 @@ JsonValue LspServer::handleHover(const JsonValue& /*id*/, const JsonValue& param
     } else if (word == "GuiEvent") {
         markdown = "```santientphp\n#[repr(C)] struct GuiEvent\n```\nLow-level C-compatible GUI event structure for Win32 message procedure hooks.";
     } else {
-        // 2. Check AST for declared symbols
-        SourceManager sm;
-        uint32_t fileId = sm.addSource(uri, it->second.text);
-        DiagnosticEmitter emitter(sm, nullptr);
-        Parser parser(fileId, sm, &emitter);
-        auto program = parser.parseProgram();
+        // 2. Check AST for declared symbols (via AST cache)
+        auto program = getOrParseProgram(uri, it->second.text);
 
         if (program) {
             for (const auto& fn : program->getFunctions()) {
@@ -745,11 +756,7 @@ JsonValue LspServer::handleDefinition(const JsonValue& /*id*/, const JsonValue& 
 
     auto docs = collectWorkspaceDocuments(uri);
     for (const auto& [docUri, docText] : docs) {
-        SourceManager sm;
-        uint32_t fileId = sm.addSource(docUri, docText);
-        DiagnosticEmitter emitter(sm, nullptr);
-        Parser parser(fileId, sm, &emitter);
-        auto program = parser.parseProgram();
+        auto program = getOrParseProgram(docUri, docText);
         if (!program) continue;
 
         for (const auto& fn : program->getFunctions()) {
@@ -961,11 +968,7 @@ JsonValue LspServer::handleSignatureHelp(const JsonValue& /*id*/, const JsonValu
 
     auto docs = collectWorkspaceDocuments(uri);
     for (const auto& [docUri, docText] : docs) {
-        SourceManager sm;
-        uint32_t fid = sm.addSource(docUri, docText);
-        DiagnosticEmitter emitter(sm, nullptr);
-        Parser parser(fid, sm, &emitter);
-        auto prog = parser.parseProgram();
+        auto prog = getOrParseProgram(docUri, docText);
         if (!prog) continue;
         for (const auto& fn : prog->getFunctions()) {
             if (fn && fn->getName() == callee) {
@@ -1026,11 +1029,7 @@ JsonValue LspServer::handleDocumentSymbol(const JsonValue& /*id*/, const JsonVal
         return JsonValue(JsonValue::Array{});
     }
 
-    SourceManager sm;
-    uint32_t fileId = sm.addSource(uri, it->second.text);
-    DiagnosticEmitter emitter(sm, nullptr);
-    Parser parser(fileId, sm, &emitter);
-    auto program = parser.parseProgram();
+    auto program = getOrParseProgram(uri, it->second.text);
 
     if (!program) {
         return JsonValue(JsonValue::Array{});
@@ -1141,39 +1140,108 @@ JsonValue LspServer::handleReferences(const JsonValue& /*id*/, const JsonValue& 
         return JsonValue(JsonValue::Array{});
     }
 
-    auto isIdentChar = [](unsigned char c) {
-        return std::isalnum(c) || c == '_' || c == '$';
-    };
+    // Determine if cursor refers to a local binding within a function body
+    bool isLocalSymbol = false;
+    uint32_t scopeStartLine = 0;
+    uint32_t scopeEndLine = 0;
+    if (auto primaryProg = getOrParseProgram(uri, it->second.text)) {
+        bool isTopDecl = false;
+        for (const auto& fn : primaryProg->getFunctions()) {
+            if (fn && fn->getName() == word) { isTopDecl = true; break; }
+        }
+        if (!isTopDecl) {
+            for (const auto& st : primaryProg->getStructs()) {
+                if (st && st->getName() == word) { isTopDecl = true; break; }
+            }
+        }
+        if (!isTopDecl) {
+            for (const auto& cl : primaryProg->getClasses()) {
+                if (cl && cl->getName() == word) { isTopDecl = true; break; }
+            }
+        }
+        if (!isTopDecl) {
+            uint32_t cursorLine1 = static_cast<uint32_t>(line + 1);
+            std::function<bool(const StmtAST*)> hasLocalVar = [&](const StmtAST* s) -> bool {
+                if (!s) return false;
+                if (const auto* vd = dynamic_cast<const VarDeclStmt*>(s)) {
+                    if (vd->getName() == word) return true;
+                } else if (const auto* blk = dynamic_cast<const BlockStmt*>(s)) {
+                    for (const auto& sub : blk->getStatements()) {
+                        if (hasLocalVar(sub.get())) return true;
+                    }
+                } else if (const auto* ifs = dynamic_cast<const IfStmt*>(s)) {
+                    if (hasLocalVar(&ifs->getThenBranch())) return true;
+                    if (ifs->hasElse() && hasLocalVar(ifs->getElseBranch())) return true;
+                } else if (const auto* wh = dynamic_cast<const WhileStmt*>(s)) {
+                    if (hasLocalVar(&wh->getBody())) return true;
+                } else if (const auto* fe = dynamic_cast<const ForeachStmt*>(s)) {
+                    if (fe->getValVar() == word || (fe->hasKeyVar() && fe->getKeyVar() == word)) return true;
+                    if (hasLocalVar(&fe->getBody())) return true;
+                } else if (const auto* tr = dynamic_cast<const TryStmt*>(s)) {
+                    if (hasLocalVar(&tr->getTryBlock())) return true;
+                    for (const auto& cc : tr->getCatchClauses()) {
+                        if (cc.varName == word) return true;
+                        if (hasLocalVar(cc.body.get())) return true;
+                    }
+                    if (tr->hasFinally() && hasLocalVar(tr->getFinallyBlock())) return true;
+                }
+                return false;
+            };
+            for (const auto& fn : primaryProg->getFunctions()) {
+                if (!fn || fn->isExtern()) continue;
+                const auto& sp = fn->getSpan();
+                if (cursorLine1 >= sp.start.line && cursorLine1 <= sp.end.line) {
+                    bool foundInFn = hasLocalVar(&fn->getBody());
+                    if (!foundInFn) {
+                        for (const auto& p : fn->getParams()) {
+                            if (p.name == word) { foundInFn = true; break; }
+                        }
+                    }
+                    if (foundInFn) {
+                        isLocalSymbol = true;
+                        scopeStartLine = sp.start.line;
+                        scopeEndLine = sp.end.line;
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     JsonValue::Array locations;
-    auto docs = collectWorkspaceDocuments(uri);
-    for (const auto& [docUri, docText] : docs) {
-        int curLine = 0;
-        size_t pos = 0;
-        while (pos <= docText.size()) {
-            size_t nl = docText.find('\n', pos);
-            std::string lineStr = (nl == std::string::npos) ? docText.substr(pos) : docText.substr(pos, nl - pos);
-            size_t scan = 0;
-            while (scan < lineStr.size()) {
-                size_t hit = lineStr.find(word, scan);
-                if (hit == std::string::npos) break;
-                bool leftOk = (hit == 0) || !isIdentChar(static_cast<unsigned char>(lineStr[hit - 1]));
-                size_t rightIdx = hit + word.size();
-                bool rightOk = (rightIdx >= lineStr.size()) || !isIdentChar(static_cast<unsigned char>(lineStr[rightIdx]));
-                if (leftOk && rightOk) {
-                    locations.push_back(JsonValue::Object{
-                        {"uri", JsonValue(docUri)},
-                        {"range", JsonValue::Object{
-                            {"start", JsonValue::Object{{"line", JsonValue(curLine)}, {"character", JsonValue(static_cast<int>(hit))}}},
-                            {"end", JsonValue::Object{{"line", JsonValue(curLine)}, {"character", JsonValue(static_cast<int>(rightIdx))}}}
-                        }}
-                    });
+    auto scanDocTokens = [&](const std::string& docUri, const std::string& docText,
+                             uint32_t minLine1, uint32_t maxLine1) {
+        SourceManager sm;
+        uint32_t fid = sm.addSource(docUri, docText);
+        DiagnosticEmitter emitter(sm, nullptr);
+        Lexer lexer(fid, sm, &emitter);
+        while (true) {
+            auto tok = lexer.nextToken();
+            if (tok.is(TokenKind::EndOfFile)) break;
+            if (tok.is(TokenKind::Identifier) && tok.text == word) {
+                if (minLine1 > 0 && (tok.span.start.line < minLine1 || tok.span.start.line > maxLine1)) {
+                    continue;
                 }
-                scan = hit + word.size();
+                int tLine = tok.span.start.line > 0 ? static_cast<int>(tok.span.start.line - 1) : 0;
+                int tStart = tok.span.start.column > 0 ? static_cast<int>(tok.span.start.column - 1) : 0;
+                int tEnd = tStart + static_cast<int>(tok.text.size());
+                locations.push_back(JsonValue::Object{
+                    {"uri", JsonValue(docUri)},
+                    {"range", JsonValue::Object{
+                        {"start", JsonValue::Object{{"line", JsonValue(tLine)}, {"character", JsonValue(tStart)}}},
+                        {"end", JsonValue::Object{{"line", JsonValue(tLine)}, {"character", JsonValue(tEnd)}}}
+                    }}
+                });
             }
-            if (nl == std::string::npos) break;
-            pos = nl + 1;
-            ++curLine;
+        }
+    };
+
+    if (isLocalSymbol) {
+        scanDocTokens(uri, it->second.text, scopeStartLine, scopeEndLine);
+    } else {
+        auto docs = collectWorkspaceDocuments(uri);
+        for (const auto& [docUri, docText] : docs) {
+            scanDocTokens(docUri, docText, 0, 0);
         }
     }
     return JsonValue(std::move(locations));
@@ -1181,15 +1249,41 @@ JsonValue LspServer::handleReferences(const JsonValue& /*id*/, const JsonValue& 
 
 JsonValue LspServer::handleCodeAction(const JsonValue& /*id*/, const JsonValue& params) {
     std::string uri = params["textDocument"]["uri"].asString();
+    auto docIt = m_documents.find(uri);
+    const std::string& docText = (docIt != m_documents.end()) ? docIt->second.text : "";
+
     JsonValue::Array actions;
     const auto& diags = params["context"]["diagnostics"].asArray();
     for (const auto& diag : diags) {
         std::string code = diag["code"].asString();
         const JsonValue& range = diag["range"];
+        int diagLine = static_cast<int>(range["start"]["line"].asInt(0));
+        int diagChar = static_cast<int>(range["start"]["character"].asInt(0));
+
         if (code == "L001") {
+            int insertLine = diagLine;
+            int insertChar = diagChar;
+            if (!docText.empty()) {
+                SourceManager sm;
+                uint32_t fid = sm.addSource(uri, docText);
+                DiagnosticEmitter emitter(sm, nullptr);
+                Lexer lexer(fid, sm, &emitter);
+                while (true) {
+                    auto tok = lexer.nextToken();
+                    if (tok.is(TokenKind::EndOfFile)) break;
+                    int tLine = tok.span.start.line > 0 ? static_cast<int>(tok.span.start.line - 1) : 0;
+                    int tStart = tok.span.start.column > 0 ? static_cast<int>(tok.span.start.column - 1) : 0;
+                    if (tLine == diagLine && tStart >= diagChar) {
+                        if (tok.is(TokenKind::Identifier)) {
+                            insertChar = (!tok.text.empty() && tok.text[0] == '$') ? (tStart + 1) : tStart;
+                            break;
+                        }
+                    }
+                }
+            }
             JsonValue editRange = JsonValue::Object{
-                {"start", range["start"]},
-                {"end", range["start"]}
+                {"start", JsonValue::Object{{"line", JsonValue(insertLine)}, {"character", JsonValue(insertChar)}}},
+                {"end", JsonValue::Object{{"line", JsonValue(insertLine)}, {"character", JsonValue(insertChar)}}}
             };
             actions.push_back(JsonValue::Object{
                 {"title", JsonValue("Prefix unused variable with '_'")},
@@ -1203,10 +1297,47 @@ JsonValue LspServer::handleCodeAction(const JsonValue& /*id*/, const JsonValue& 
                 }}
             });
         } else if (code == "L002") {
-            actions.push_back(JsonValue::Object{
-                {"title", JsonValue("Variable does not need 'mut'")},
+            JsonValue::Object actionObj{
+                {"title", JsonValue("Remove unneeded 'mut'")},
                 {"kind", JsonValue("quickfix")}
-            });
+            };
+            if (!docText.empty()) {
+                SourceManager sm;
+                uint32_t fid = sm.addSource(uri, docText);
+                DiagnosticEmitter emitter(sm, nullptr);
+                Lexer lexer(fid, sm, &emitter);
+                int mutStart = -1;
+                while (true) {
+                    auto tok = lexer.nextToken();
+                    if (tok.is(TokenKind::EndOfFile)) break;
+                    int tLine = tok.span.start.line > 0 ? static_cast<int>(tok.span.start.line - 1) : 0;
+                    int tStart = tok.span.start.column > 0 ? static_cast<int>(tok.span.start.column - 1) : 0;
+                    if (tLine == diagLine && tStart >= diagChar && tok.is(TokenKind::KwMut)) {
+                        mutStart = tStart;
+                        break;
+                    }
+                }
+                if (mutStart >= 0) {
+                    std::string lineStr = getLine(docText, diagLine);
+                    int mutEnd = mutStart + 3;
+                    while (mutEnd < static_cast<int>(lineStr.size()) &&
+                           (lineStr[mutEnd] == ' ' || lineStr[mutEnd] == '\t')) {
+                        ++mutEnd;
+                    }
+                    JsonValue delRange = JsonValue::Object{
+                        {"start", JsonValue::Object{{"line", JsonValue(diagLine)}, {"character", JsonValue(mutStart)}}},
+                        {"end", JsonValue::Object{{"line", JsonValue(diagLine)}, {"character", JsonValue(mutEnd)}}}
+                    };
+                    actionObj["edit"] = JsonValue::Object{
+                        {"changes", JsonValue::Object{
+                            {uri, JsonValue::Array{
+                                JsonValue::Object{{"range", delRange}, {"newText", JsonValue("")}}
+                            }}
+                        }}
+                    };
+                }
+            }
+            actions.push_back(JsonValue(std::move(actionObj)));
         }
     }
     return JsonValue(std::move(actions));
@@ -1223,32 +1354,100 @@ JsonValue LspServer::handleInlayHint(const JsonValue& /*id*/, const JsonValue& p
         return JsonValue(JsonValue::Array{});
     }
 
-    JsonValue::Array hints;
+    std::unordered_map<std::string, std::string> fnReturnTypes;
     for (const auto& fn : prog->getFunctions()) {
-        if (!fn || fn->isExtern()) continue;
-        for (const auto& st : fn->getBody().getStatements()) {
-            const auto* vd = dynamic_cast<const VarDeclStmt*>(st.get());
-            if (!vd || vd->getTypeAnnotation().has_value()) continue;
-            std::string inferred;
-            if (dynamic_cast<const IntegerLiteralExpr*>(&vd->getInitializer())) inferred = ": i32";
-            else if (dynamic_cast<const FloatLiteralExpr*>(&vd->getInitializer())) inferred = ": f64";
-            else if (dynamic_cast<const StringLiteralExpr*>(&vd->getInitializer())) inferred = ": string";
-            else if (dynamic_cast<const BoolLiteralExpr*>(&vd->getInitializer())) inferred = ": bool";
-            if (!inferred.empty() && vd->getSpan().start.line > 0) {
-                int ln = static_cast<int>(vd->getSpan().start.line - 1);
-                std::string lineStr = getLine(it->second.text, ln);
-                size_t namePos = lineStr.find(vd->getName());
-                if (namePos != std::string::npos) {
-                    hints.push_back(JsonValue::Object{
-                        {"position", JsonValue::Object{
-                            {"line", JsonValue(ln)},
-                            {"character", JsonValue(static_cast<int>(namePos + vd->getName().size()))}
-                        }},
-                        {"label", JsonValue(inferred)},
-                        {"kind", JsonValue(1)}
-                    });
+        if (fn && !fn->getReturnType().empty()) {
+            fnReturnTypes[fn->getName()] = fn->getReturnType();
+        }
+    }
+
+    std::function<std::string(const ExprAST&)> inferType = [&](const ExprAST& e) -> std::string {
+        if (dynamic_cast<const IntegerLiteralExpr*>(&e)) return "i32";
+        if (dynamic_cast<const FloatLiteralExpr*>(&e)) return "f64";
+        if (dynamic_cast<const StringLiteralExpr*>(&e)) return "string";
+        if (dynamic_cast<const BoolLiteralExpr*>(&e)) return "bool";
+        if (const auto* ce = dynamic_cast<const CastExpr*>(&e)) return ce->getTargetType();
+        if (const auto* si = dynamic_cast<const StructInitExpr*>(&e)) return si->getStructName();
+        if (const auto* ne = dynamic_cast<const NewExpr*>(&e)) return ne->getClassName();
+        if (const auto* call = dynamic_cast<const CallExpr*>(&e)) {
+            auto rIt = fnReturnTypes.find(call->getCallee());
+            if (rIt != fnReturnTypes.end() && rIt->second != "void") return rIt->second;
+            return "";
+        }
+        if (const auto* ue = dynamic_cast<const UnaryExpr*>(&e)) {
+            if (ue->getOp() == UnaryOp::LogicalNot) return "bool";
+            return inferType(ue->getOperand());
+        }
+        if (const auto* be = dynamic_cast<const BinaryExpr*>(&e)) {
+            auto op = be->getOp();
+            if (op == BinaryOp::Equal || op == BinaryOp::NotEqual ||
+                op == BinaryOp::Less || op == BinaryOp::LessEqual ||
+                op == BinaryOp::Greater || op == BinaryOp::GreaterEqual ||
+                op == BinaryOp::LogicalAnd || op == BinaryOp::LogicalOr) {
+                return "bool";
+            }
+            std::string lt = inferType(be->getLhs());
+            std::string rt = inferType(be->getRhs());
+            if (lt == "string" || rt == "string") return "string";
+            if (lt == "f64" || rt == "f64") return "f64";
+            if (!lt.empty()) return lt;
+            return rt;
+        }
+        return "";
+    };
+
+    JsonValue::Array hints;
+    std::function<void(const StmtAST*)> walkStmt = [&](const StmtAST* st) {
+        if (!st) return;
+        if (const auto* vd = dynamic_cast<const VarDeclStmt*>(st)) {
+            if (!vd->getTypeAnnotation().has_value()) {
+                std::string inferred = inferType(vd->getInitializer());
+                if (!inferred.empty() && vd->getSpan().start.line > 0) {
+                    int ln = static_cast<int>(vd->getSpan().start.line - 1);
+                    std::string lineStr = getLine(it->second.text, ln);
+                    size_t namePos = lineStr.find(vd->getName());
+                    if (namePos != std::string::npos) {
+                        hints.push_back(JsonValue::Object{
+                            {"position", JsonValue::Object{
+                                {"line", JsonValue(ln)},
+                                {"character", JsonValue(static_cast<int>(namePos + vd->getName().size()))}
+                            }},
+                            {"label", JsonValue(": " + inferred)},
+                            {"kind", JsonValue(1)}
+                        });
+                    }
                 }
             }
+        } else if (const auto* blk = dynamic_cast<const BlockStmt*>(st)) {
+            for (const auto& sub : blk->getStatements()) walkStmt(sub.get());
+        } else if (const auto* ifs = dynamic_cast<const IfStmt*>(st)) {
+            walkStmt(&ifs->getThenBranch());
+            if (ifs->hasElse()) walkStmt(ifs->getElseBranch());
+        } else if (const auto* wh = dynamic_cast<const WhileStmt*>(st)) {
+            walkStmt(&wh->getBody());
+        } else if (const auto* fe = dynamic_cast<const ForeachStmt*>(st)) {
+            walkStmt(&fe->getBody());
+        } else if (const auto* ub = dynamic_cast<const UnsafeBlockStmt*>(st)) {
+            walkStmt(&ub->getBlock());
+        } else if (const auto* df = dynamic_cast<const DeferStmt*>(st)) {
+            walkStmt(&df->getStatement());
+        } else if (const auto* tr = dynamic_cast<const TryStmt*>(st)) {
+            walkStmt(&tr->getTryBlock());
+            for (const auto& cc : tr->getCatchClauses()) {
+                walkStmt(cc.body.get());
+            }
+            if (tr->hasFinally()) walkStmt(tr->getFinallyBlock());
+        }
+    };
+
+    for (const auto& fn : prog->getFunctions()) {
+        if (!fn || fn->isExtern()) continue;
+        walkStmt(&fn->getBody());
+    }
+    for (const auto& cl : prog->getClasses()) {
+        if (!cl) continue;
+        for (const auto& m : cl->getMethods()) {
+            if (m && !m->isExtern()) walkStmt(&m->getBody());
         }
     }
     return JsonValue(std::move(hints));

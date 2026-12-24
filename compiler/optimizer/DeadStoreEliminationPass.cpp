@@ -107,6 +107,11 @@ bool DeadStoreEliminationPass::runOnFunction(IRFunction& fn) {
             }
             if (auto* store = dynamic_cast<const StoreInst*>(inst.get())) {
                 if (store->getValue()) markPtrChain(store->getValue().get(), readOrEscapedAllocas);
+            } else if (inst->getOpcode() != IROpcode::Alloca &&
+                       inst->getOpcode() != IROpcode::Store) {
+                for (const IRValue* op : getInstructionOperands(*inst)) {
+                    if (op) markPtrChain(op, readOrEscapedAllocas);
+                }
             }
         }
     }
@@ -146,14 +151,14 @@ bool DeadStoreEliminationPass::runOnFunction(IRFunction& fn) {
                     deadStoreIndices.insert(it->second);
                     activeStoreToPtr.erase(it);
                 }
-                // If storing to a derived pointer or base alloca, invalidate aliasing entries
-                // without killing them (e.g., partial field store doesn't kill whole struct zero-init,
-                // and storing to a non-alloca pointer might alias another non-alloca pointer).
+                // Invalidate aliasing entries on indirect or partial stores
                 for (auto sit = activeStoreToPtr.begin(); sit != activeStoreToPtr.end(); ) {
                     const IRValue* sBase = unwrapBasePtr(sit->first);
                     bool sameBase = (base && sBase && base == sBase);
-                    bool bothUnknown = (!dynamic_cast<const AllocaInst*>(base) && !dynamic_cast<const AllocaInst*>(sBase));
-                    if (sameBase || bothUnknown) {
+                    bool anyNonAlloca = (!dynamic_cast<const AllocaInst*>(base) || !dynamic_cast<const AllocaInst*>(sBase));
+                    bool eitherEscaped = ((base && readOrEscapedAllocas.count(base)) || (sBase && readOrEscapedAllocas.count(sBase)));
+                    if (sameBase || (anyNonAlloca && eitherEscaped) ||
+                        (!dynamic_cast<const AllocaInst*>(base) && !dynamic_cast<const AllocaInst*>(sBase))) {
                         sit = activeStoreToPtr.erase(sit);
                     } else {
                         ++sit;
@@ -178,7 +183,8 @@ bool DeadStoreEliminationPass::runOnFunction(IRFunction& fn) {
                 }
             } else if (inst->getOpcode() == IROpcode::Call ||
                        inst->getOpcode() == IROpcode::RcRelease ||
-                       inst->getOpcode() == IROpcode::ArcRelease) {
+                       inst->getOpcode() == IROpcode::ArcRelease ||
+                       inst->getOpcode() == IROpcode::SetJmp) {
                 activeStoreToPtr.clear();
             }
         }

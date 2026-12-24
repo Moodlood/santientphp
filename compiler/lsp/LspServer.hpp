@@ -59,6 +59,7 @@ private:
     void handleDidOpen(const JsonValue& params, std::ostream* out);
     void handleDidChange(const JsonValue& params, std::ostream* out);
     void handleDidClose(const JsonValue& params, std::ostream* out);
+    void handleDidChangeWatchedFiles(const JsonValue& params);
     JsonValue handleHover(const JsonValue& id, const JsonValue& params);
     JsonValue handleCompletion(const JsonValue& id, const JsonValue& params);
     JsonValue handleDefinition(const JsonValue& id, const JsonValue& params);

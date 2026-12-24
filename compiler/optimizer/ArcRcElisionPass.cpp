@@ -45,7 +45,8 @@ bool ArcRcElisionPass::runOnFunction(IRFunction& fn) {
 
             if (op == IROpcode::RcRetain) {
                 const IRValue* p = static_cast<const RcRetainInst&>(*inst).getPtr().get();
-                if (!p || p->isConstant()) {
+                if (!p || (dynamic_cast<const ConstantInt*>(p) &&
+                           static_cast<const ConstantInt*>(p)->getValue() == 0)) {
                     toErase.insert(i);
                     continue;
                 }
@@ -54,7 +55,8 @@ bool ArcRcElisionPass::runOnFunction(IRFunction& fn) {
             }
             if (op == IROpcode::RcRelease) {
                 const IRValue* p = static_cast<const RcReleaseInst&>(*inst).getPtr().get();
-                if (!p || p->isConstant()) {
+                if (!p || (dynamic_cast<const ConstantInt*>(p) &&
+                           static_cast<const ConstantInt*>(p)->getValue() == 0)) {
                     toErase.insert(i);
                     continue;
                 }
@@ -64,12 +66,16 @@ bool ArcRcElisionPass::runOnFunction(IRFunction& fn) {
                     it->second.pop_back();
                     toErase.insert(retainIdx);
                     toErase.insert(i);
+                } else {
+                    // Unmatched RcRelease may drop an aliased/parent reference holding p alive
+                    activeRcRetains.clear();
                 }
                 continue;
             }
             if (op == IROpcode::ArcRetain) {
                 const IRValue* p = static_cast<const ArcRetainInst&>(*inst).getPtr().get();
-                if (!p || p->isConstant()) {
+                if (!p || (dynamic_cast<const ConstantInt*>(p) &&
+                           static_cast<const ConstantInt*>(p)->getValue() == 0)) {
                     toErase.insert(i);
                     continue;
                 }
@@ -78,7 +84,8 @@ bool ArcRcElisionPass::runOnFunction(IRFunction& fn) {
             }
             if (op == IROpcode::ArcRelease) {
                 const IRValue* p = static_cast<const ArcReleaseInst&>(*inst).getPtr().get();
-                if (!p || p->isConstant()) {
+                if (!p || (dynamic_cast<const ConstantInt*>(p) &&
+                           static_cast<const ConstantInt*>(p)->getValue() == 0)) {
                     toErase.insert(i);
                     continue;
                 }
@@ -88,6 +95,9 @@ bool ArcRcElisionPass::runOnFunction(IRFunction& fn) {
                     it->second.pop_back();
                     toErase.insert(retainIdx);
                     toErase.insert(i);
+                } else {
+                    // Unmatched ArcRelease may decrement an aliased strong reference
+                    activeArcRetains.clear();
                 }
                 continue;
             }

@@ -1,6 +1,8 @@
 #include "DapServer.hpp"
 #include "compiler/common/Process.hpp"
 #include <algorithm>
+#include <chrono>
+#include <cctype>
 #include <filesystem>
 #include <iostream>
 #include <sstream>
@@ -9,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -16,6 +19,195 @@
 #endif
 
 namespace sph::dap {
+
+namespace {
+
+struct MiNode {
+    enum class Kind { String, Tuple, List };
+    Kind kind = Kind::String;
+    std::string str;
+    std::vector<std::pair<std::string, MiNode>> fields;
+    std::vector<MiNode> items;
+
+    [[nodiscard]] const MiNode* get(const std::string& key) const {
+        if (kind == Kind::Tuple) {
+            for (const auto& [k, v] : fields) {
+                if (k == key) return &v;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] std::string getStr(const std::string& key, const std::string& def = "") const {
+        const MiNode* n = get(key);
+        return (n && n->kind == Kind::String) ? n->str : def;
+    }
+};
+
+void skipWs(const std::string& s, size_t& pos) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r')) {
+        ++pos;
+    }
+}
+
+std::string parseMiCString(const std::string& s, size_t& pos) {
+    std::string out;
+    if (pos >= s.size() || s[pos] != '"') return out;
+    ++pos;
+    while (pos < s.size()) {
+        char c = s[pos++];
+        if (c == '"') break;
+        if (c == '\\' && pos < s.size()) {
+            char esc = s[pos++];
+            switch (esc) {
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case '\\': out.push_back('\\'); break;
+                case '"': out.push_back('"'); break;
+                default: out.push_back(esc); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string parseMiKey(const std::string& s, size_t& pos) {
+    size_t start = pos;
+    while (pos < s.size() && (std::isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '-' || s[pos] == '_')) {
+        ++pos;
+    }
+    return s.substr(start, pos - start);
+}
+
+MiNode parseMiValue(const std::string& s, size_t& pos);
+
+MiNode parseMiValue(const std::string& s, size_t& pos) {
+    skipWs(s, pos);
+    MiNode node;
+    if (pos >= s.size()) return node;
+    if (s[pos] == '"') {
+        node.kind = MiNode::Kind::String;
+        node.str = parseMiCString(s, pos);
+        return node;
+    }
+    if (s[pos] == '{') {
+        node.kind = MiNode::Kind::Tuple;
+        ++pos;
+        while (pos < s.size()) {
+            skipWs(s, pos);
+            if (pos >= s.size() || s[pos] == '}') {
+                if (pos < s.size()) ++pos;
+                break;
+            }
+            if (s[pos] == ',') { ++pos; continue; }
+            std::string key = parseMiKey(s, pos);
+            skipWs(s, pos);
+            if (pos < s.size() && s[pos] == '=') {
+                ++pos;
+                MiNode val = parseMiValue(s, pos);
+                node.fields.emplace_back(std::move(key), std::move(val));
+            } else {
+                break;
+            }
+        }
+        return node;
+    }
+    if (s[pos] == '[') {
+        node.kind = MiNode::Kind::List;
+        ++pos;
+        while (pos < s.size()) {
+            skipWs(s, pos);
+            if (pos >= s.size() || s[pos] == ']') {
+                if (pos < s.size()) ++pos;
+                break;
+            }
+            if (s[pos] == ',') { ++pos; continue; }
+            // Check whether list element is `key=val` (as in `[frame={...},...]`) or bare value
+            size_t look = pos;
+            std::string maybeKey = parseMiKey(s, look);
+            skipWs(s, look);
+            if (!maybeKey.empty() && look < s.size() && s[look] == '=') {
+                pos = look + 1;
+                MiNode val = parseMiValue(s, pos);
+                if (val.kind == MiNode::Kind::Tuple) {
+                    node.items.push_back(std::move(val));
+                } else {
+                    MiNode wrapped;
+                    wrapped.kind = MiNode::Kind::Tuple;
+                    wrapped.fields.emplace_back(std::move(maybeKey), std::move(val));
+                    node.items.push_back(std::move(wrapped));
+                }
+            } else {
+                node.items.push_back(parseMiValue(s, pos));
+            }
+        }
+        return node;
+    }
+    // Unquoted token fallback
+    size_t start = pos;
+    while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' && s[pos] != '\n') {
+        ++pos;
+    }
+    node.kind = MiNode::Kind::String;
+    node.str = s.substr(start, pos - start);
+    return node;
+}
+
+MiNode parseMiRecordTuple(const std::string& line, size_t startAfterComma) {
+    MiNode tuple;
+    tuple.kind = MiNode::Kind::Tuple;
+    size_t pos = startAfterComma;
+    while (pos < line.size()) {
+        skipWs(line, pos);
+        if (pos >= line.size()) break;
+        if (line[pos] == ',') { ++pos; continue; }
+        std::string key = parseMiKey(line, pos);
+        skipWs(line, pos);
+        if (pos < line.size() && line[pos] == '=') {
+            ++pos;
+            MiNode val = parseMiValue(line, pos);
+            tuple.fields.emplace_back(std::move(key), std::move(val));
+        } else {
+            break;
+        }
+    }
+    return tuple;
+}
+
+std::string escapeMiArg(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string normalizeMiSourcePath(const std::string& path) {
+    std::string p = path;
+    for (char& c : p) {
+        if (c == '\\') c = '/';
+    }
+    return p;
+}
+
+bool isGdbPromptLine(const std::string& line) {
+    size_t end = line.size();
+    while (end > 0 && (line[end - 1] == '\r' || line[end - 1] == ' ' || line[end - 1] == '\t')) {
+        --end;
+    }
+    return end == 5 && line.compare(0, 5, "(gdb)") == 0;
+}
+
+} // namespace
 
 struct DapServer::MiPipeState {
 #if defined(_WIN32)
@@ -29,6 +221,7 @@ struct DapServer::MiPipeState {
     pid_t pid = -1;
     bool active = false;
 #endif
+    std::string readBuf;
 };
 
 DapServer::DapServer() : m_mi(new MiPipeState()) {}
@@ -92,11 +285,55 @@ lsp::JsonValue DapServer::makeEvent(const std::string& event, const lsp::JsonVal
     return lsp::JsonValue(std::move(obj));
 }
 
-bool DapServer::spawnGdbMi(const std::string& executablePath, const std::vector<std::string>& /*args*/) {
+std::string DapServer::resolveCompilerPath(const std::string& overridePath) const {
+    if (!overridePath.empty()) {
+        std::string found = Process::findExecutable(overridePath);
+        if (!found.empty()) return found;
+        if (std::filesystem::exists(overridePath)) return overridePath;
+    }
+    if (!m_compilerPath.empty()) {
+        std::string found = Process::findExecutable(m_compilerPath);
+        if (!found.empty()) return found;
+        if (std::filesystem::exists(m_compilerPath)) return m_compilerPath;
+    }
+#if defined(_WIN32)
+    wchar_t selfPath[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::filesystem::path self(selfPath);
+        std::string stem = self.stem().string();
+        if (stem == "sphc") {
+            return self.string();
+        }
+        std::filesystem::path sib = self.parent_path() / "sphc.exe";
+        if (std::filesystem::exists(sib)) {
+            return sib.string();
+        }
+    }
+#else
+    std::error_code ec;
+    auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !self.empty()) {
+        if (self.filename() == "sphc") {
+            return self.string();
+        }
+        auto sib = self.parent_path() / "sphc";
+        if (std::filesystem::exists(sib)) {
+            return sib.string();
+        }
+    }
+#endif
+    std::string inPath = Process::findExecutable("sphc");
+    if (!inPath.empty()) return inPath;
+    return "sphc";
+}
+
+bool DapServer::spawnGdbMi(const std::string& executablePath, const std::vector<std::string>& args) {
     stopGdb();
     std::string gdbExe = Process::findExecutable("gdb");
     if (gdbExe.empty()) return false;
 
+    m_mi->readBuf.clear();
 #if defined(_WIN32)
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -140,7 +377,6 @@ bool DapServer::spawnGdbMi(const std::string& executablePath, const std::vector<
     m_mi->childInWrite = inWrite;
     m_mi->childOutRead = outRead;
     m_mi->active = true;
-    return true;
 #else
     if (pipe(m_mi->toChild) != 0 || pipe(m_mi->fromChild) != 0) return false;
     pid_t pid = fork();
@@ -159,38 +395,114 @@ bool DapServer::spawnGdbMi(const std::string& executablePath, const std::vector<
     if (pid < 0) return false;
     m_mi->pid = pid;
     m_mi->active = true;
-    return true;
 #endif
+    // Consume initial GDB banner up to first (gdb) prompt
+    readMiUntil(false, 5000);
+    if (!args.empty()) {
+        std::string argCmd = "-exec-arguments";
+        for (const auto& a : args) {
+            argCmd += " " + escapeMiArg(a);
+        }
+        sendMiCommand(argCmd);
+    }
+    return true;
 }
 
-std::string DapServer::sendMiCommand(const std::string& miCmd) {
+std::string DapServer::readMiUntil(bool waitForStop, uint32_t timeoutMs) {
     if (!m_mi || !m_mi->active) return "";
-    std::string line = miCmd + "\n";
-    std::string out;
+    std::string result;
+    bool seenTerminalStop = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+
+    auto processBufferedLines = [&]() -> bool {
+        while (true) {
+            size_t nl = m_mi->readBuf.find('\n');
+            if (nl == std::string::npos) return false;
+            std::string line = m_mi->readBuf.substr(0, nl);
+            m_mi->readBuf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            result += line + "\n";
+
+            if (line.rfind("*stopped", 0) == 0 || line.rfind("^error", 0) == 0) {
+                seenTerminalStop = true;
+            }
+            if (isGdbPromptLine(line)) {
+                if (!waitForStop || seenTerminalStop) {
+                    return true;
+                }
+            }
+        }
+    };
+
+    if (processBufferedLines()) return result;
+
+    char chunk[4096];
+    while (std::chrono::steady_clock::now() < deadline) {
 #if defined(_WIN32)
-    DWORD written = 0;
-    WriteFile(m_mi->childInWrite, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
-    char buf[1024];
-    DWORD avail = 0;
-    for (int tries = 0; tries < 50; ++tries) {
-        if (!PeekNamedPipe(m_mi->childOutRead, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) {
-            if (out.find("(gdb)") != std::string::npos) break;
-            Sleep(15);
+        DWORD avail = 0;
+        if (!PeekNamedPipe(m_mi->childOutRead, nullptr, 0, nullptr, &avail, nullptr)) {
+            break;
+        }
+        if (avail == 0) {
+            if (seenTerminalStop && m_mi->readBuf.find("(gdb)") != std::string::npos) {
+                result += m_mi->readBuf;
+                m_mi->readBuf.clear();
+                break;
+            }
+            Sleep(2);
             continue;
         }
         DWORD readBytes = 0;
-        if (ReadFile(m_mi->childOutRead, buf, sizeof(buf) - 1, &readBytes, nullptr) && readBytes > 0) {
-            out.append(buf, readBytes);
-            if (out.find("(gdb)") != std::string::npos) break;
+        DWORD toRead = avail < sizeof(chunk) ? avail : static_cast<DWORD>(sizeof(chunk));
+        if (!ReadFile(m_mi->childOutRead, chunk, toRead, &readBytes, nullptr) || readBytes == 0) {
+            break;
         }
+        m_mi->readBuf.append(chunk, readBytes);
+#else
+        struct pollfd pfd{};
+        pfd.fd = m_mi->fromChild[0];
+        pfd.events = POLLIN;
+        int rc = poll(&pfd, 1, 5);
+        if (rc < 0) break;
+        if (rc == 0) {
+            if (seenTerminalStop && m_mi->readBuf.find("(gdb)") != std::string::npos) {
+                result += m_mi->readBuf;
+                m_mi->readBuf.clear();
+                break;
+            }
+            continue;
+        }
+        ssize_t n = read(m_mi->fromChild[0], chunk, sizeof(chunk));
+        if (n <= 0) break;
+        m_mi->readBuf.append(chunk, static_cast<size_t>(n));
+#endif
+        if (processBufferedLines()) return result;
     }
+    return result;
+}
+
+std::string DapServer::sendMiCommand(const std::string& miCmd, uint32_t timeoutMs) {
+    if (!m_mi || !m_mi->active) return "";
+    std::string line = miCmd + "\n";
+#if defined(_WIN32)
+    DWORD written = 0;
+    WriteFile(m_mi->childInWrite, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
 #else
     (void)write(m_mi->toChild[1], line.data(), line.size());
-    char buf[1024];
-    ssize_t n = read(m_mi->fromChild[0], buf, sizeof(buf) - 1);
-    if (n > 0) out.append(buf, static_cast<size_t>(n));
 #endif
-    return out;
+    return readMiUntil(false, timeoutMs);
+}
+
+std::string DapServer::runMiExecAndWait(const std::string& miCmd, uint32_t timeoutMs) {
+    if (!m_mi || !m_mi->active) return "";
+    std::string line = miCmd + "\n";
+#if defined(_WIN32)
+    DWORD written = 0;
+    WriteFile(m_mi->childInWrite, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+#else
+    (void)write(m_mi->toChild[1], line.data(), line.size());
+#endif
+    return readMiUntil(true, timeoutMs);
 }
 
 void DapServer::stopGdb() {
@@ -215,6 +527,151 @@ void DapServer::stopGdb() {
     m_mi->active = false;
 }
 
+lsp::JsonValue DapServer::applyFileBreakpoints(const std::string& srcPath, const std::vector<int>& lines) {
+    lsp::JsonValue::Array bpResp;
+    if (m_mi && m_mi->active) {
+        auto prevIt = m_gdbBpIdsByFile.find(srcPath);
+        if (prevIt != m_gdbBpIdsByFile.end()) {
+            for (int id : prevIt->second) {
+                sendMiCommand("-break-delete " + std::to_string(id));
+            }
+            m_gdbBpIdsByFile.erase(prevIt);
+        }
+    }
+
+    std::string normSrc = normalizeMiSourcePath(srcPath);
+    std::vector<int> newIds;
+    bool gdbActive = (m_mi && m_mi->active);
+    for (int ln : lines) {
+        if (ln <= 0) continue;
+        bool verified = !gdbActive; // Provisional true until GDB attaches/resolves
+        int actualLine = ln;
+        int gdbId = 0;
+        std::string errMsg;
+        if (gdbActive && !normSrc.empty()) {
+            std::string loc = escapeMiArg(normSrc + ":" + std::to_string(ln));
+            std::string mi = sendMiCommand("-break-insert " + loc);
+            std::istringstream iss(mi);
+            std::string rec;
+            while (std::getline(iss, rec)) {
+                if (rec.rfind("^done,", 0) == 0) {
+                    MiNode root = parseMiRecordTuple(rec, 6);
+                    if (const MiNode* bkpt = root.get("bkpt")) {
+                        verified = true;
+                        std::string numStr = bkpt->getStr("number");
+                        std::string lineStr = bkpt->getStr("line");
+                        try { if (!numStr.empty()) gdbId = std::stoi(numStr); } catch (...) {}
+                        try { if (!lineStr.empty()) actualLine = std::stoi(lineStr); } catch (...) {}
+                        if (gdbId > 0) newIds.push_back(gdbId);
+                    }
+                } else if (rec.rfind("^error,", 0) == 0) {
+                    MiNode root = parseMiRecordTuple(rec, 7);
+                    errMsg = root.getStr("msg", "Failed to set breakpoint");
+                }
+            }
+        }
+        lsp::JsonValue::Object bpObj{
+            {"verified", lsp::JsonValue(verified)},
+            {"line", lsp::JsonValue(actualLine)}
+        };
+        if (gdbId > 0) bpObj["id"] = lsp::JsonValue(gdbId);
+        if (!errMsg.empty()) bpObj["message"] = lsp::JsonValue(errMsg);
+        bpResp.push_back(lsp::JsonValue(std::move(bpObj)));
+    }
+    if (!newIds.empty()) {
+        m_gdbBpIdsByFile[srcPath] = std::move(newIds);
+    }
+    return lsp::JsonValue(std::move(bpResp));
+}
+
+void DapServer::handleMiStopOutput(const std::string& miOut, std::vector<std::string>& replies) {
+    std::istringstream iss(miOut);
+    std::string rec;
+    bool stoppedEmitted = false;
+    while (std::getline(iss, rec)) {
+        if (!rec.empty() && rec.back() == '\r') rec.pop_back();
+        if (rec.empty() || isGdbPromptLine(rec)) continue;
+
+        if (rec[0] == '@' && rec.size() >= 2 && rec[1] == '"') {
+            size_t p = 1;
+            std::string targetOut = parseMiCString(rec, p);
+            replies.push_back(makeEvent("output", lsp::JsonValue::Object{
+                {"category", lsp::JsonValue("stdout")},
+                {"output", lsp::JsonValue(targetOut)}
+            }).serialize());
+            continue;
+        }
+        if (rec.rfind("^error,", 0) == 0) {
+            MiNode err = parseMiRecordTuple(rec, 7);
+            replies.push_back(makeEvent("output", lsp::JsonValue::Object{
+                {"category", lsp::JsonValue("stderr")},
+                {"output", lsp::JsonValue(err.getStr("msg") + "\n")}
+            }).serialize());
+            continue;
+        }
+        if (rec[0] != '~' && rec[0] != '&' && rec[0] != '=' && rec[0] != '*' && rec[0] != '^') {
+            replies.push_back(makeEvent("output", lsp::JsonValue::Object{
+                {"category", lsp::JsonValue("stdout")},
+                {"output", lsp::JsonValue(rec + "\n")}
+            }).serialize());
+            continue;
+        }
+
+        if (rec.rfind("*stopped,", 0) == 0) {
+            MiNode st = parseMiRecordTuple(rec, 9);
+            std::string reason = st.getStr("reason");
+            int threadId = 1;
+            try {
+                std::string tidStr = st.getStr("thread-id", "1");
+                threadId = std::stoi(tidStr);
+            } catch (...) {}
+
+            if (reason == "exited-normally") {
+                replies.push_back(makeEvent("exited", lsp::JsonValue::Object{
+                    {"exitCode", lsp::JsonValue(0)}
+                }).serialize());
+                replies.push_back(makeEvent("terminated", lsp::JsonValue::Object{}).serialize());
+                stoppedEmitted = true;
+            } else if (reason == "exited") {
+                int exitCode = 0;
+                try {
+                    std::string ec = st.getStr("exit-code", "0");
+                    exitCode = std::stoi(ec, nullptr, 0);
+                } catch (...) {}
+                replies.push_back(makeEvent("exited", lsp::JsonValue::Object{
+                    {"exitCode", lsp::JsonValue(exitCode)}
+                }).serialize());
+                replies.push_back(makeEvent("terminated", lsp::JsonValue::Object{}).serialize());
+                stoppedEmitted = true;
+            } else {
+                std::string dapReason = "pause";
+                if (reason == "breakpoint-hit") {
+                    dapReason = m_entryStopPending ? "entry" : "breakpoint";
+                    m_entryStopPending = false;
+                } else if (reason == "end-stepping-range" || reason == "function-finished") {
+                    dapReason = "step";
+                } else if (reason == "signal-received") {
+                    dapReason = "exception";
+                }
+                lsp::JsonValue::Object body{
+                    {"reason", lsp::JsonValue(dapReason)},
+                    {"threadId", lsp::JsonValue(threadId)},
+                    {"allThreadsStopped", lsp::JsonValue(true)}
+                };
+                std::string bkptNo = st.getStr("bkptno");
+                if (!bkptNo.empty()) {
+                    try {
+                        body["hitBreakpointIds"] = lsp::JsonValue::Array{lsp::JsonValue(std::stoi(bkptNo))};
+                    } catch (...) {}
+                }
+                replies.push_back(makeEvent("stopped", lsp::JsonValue(std::move(body))).serialize());
+                stoppedEmitted = true;
+            }
+        }
+    }
+    (void)stoppedEmitted;
+}
+
 std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
     std::vector<std::string> replies;
     lsp::JsonValue req = lsp::JsonValue::parse(rawJson);
@@ -230,6 +687,7 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
             {"supportsConfigurationDoneRequest", lsp::JsonValue(true)},
             {"supportsFunctionBreakpoints", lsp::JsonValue(false)},
             {"supportsTerminateRequest", lsp::JsonValue(true)},
+            {"supportsEvaluateForHovers", lsp::JsonValue(true)},
             {"supportsStepBack", lsp::JsonValue(false)}
         };
         replies.push_back(makeResponse(reqSeq, cmd, true, caps).serialize());
@@ -239,25 +697,79 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
 
     if (cmd == "launch") {
         m_stopOnEntry = args["stopOnEntry"].asBool(false);
+        m_entryStopPending = false;
+        m_gdbBpIdsByFile.clear();
         std::string prog = args["program"].asString();
         m_executablePath = args["executable"].asString();
-        if (m_executablePath.empty() && !prog.empty()) {
-            std::filesystem::path p(prog);
-            std::filesystem::path candidate = p.parent_path() / (p.stem().string() +
-#if defined(_WIN32)
-                ".exe"
-#else
-                ""
-#endif
-            );
-            m_executablePath = candidate.string();
-        }
-        if (!m_executablePath.empty() && std::filesystem::exists(m_executablePath)) {
-            spawnGdbMi(m_executablePath, {});
-            if (m_stopOnEntry) {
-                sendMiCommand("-break-insert main");
+        std::string compilerOverride = args["compilerPath"].asString();
+        std::vector<std::string> progArgs;
+        if (args["args"].isArray()) {
+            for (const auto& a : args["args"].asArray()) {
+                progArgs.push_back(a.asString());
             }
         }
+
+        if (m_executablePath.empty() && !prog.empty()) {
+            std::filesystem::path p(prog);
+            if (p.extension() == ".sph") {
+                if (!std::filesystem::exists(p)) {
+                    replies.push_back(makeResponse(reqSeq, cmd, false, lsp::JsonValue::Object{},
+                        "Source program not found: " + prog).serialize());
+                    return replies;
+                }
+                std::filesystem::path candidate = p.parent_path() / (p.stem().string() +
+#if defined(_WIN32)
+                    ".exe"
+#else
+                    ""
+#endif
+                );
+                m_executablePath = candidate.string();
+                std::string sphcExe = resolveCompilerPath(compilerOverride);
+                replies.push_back(makeEvent("output", lsp::JsonValue::Object{
+                    {"category", lsp::JsonValue("console")},
+                    {"output", lsp::JsonValue("Compiling " + prog + " with debug symbols (-g)...\n")}
+                }).serialize());
+                ProcessOptions opts;
+                opts.captureStdout = true;
+                opts.captureStderr = true;
+                ProcessResult buildRes = Process::run(sphcExe, {"build", "-g", prog, "-o", m_executablePath}, opts);
+                if (!buildRes.started || buildRes.exitCode != 0) {
+                    std::string errMsg = buildRes.stderrData + buildRes.stdoutData;
+                    if (errMsg.empty()) {
+                        errMsg = "Failed to compile " + prog + " (exit code " + std::to_string(buildRes.exitCode) + ")";
+                    }
+                    replies.push_back(makeEvent("output", lsp::JsonValue::Object{
+                        {"category", lsp::JsonValue("stderr")},
+                        {"output", lsp::JsonValue(errMsg + "\n")}
+                    }).serialize());
+                    replies.push_back(makeResponse(reqSeq, cmd, false, lsp::JsonValue::Object{}, errMsg).serialize());
+                    return replies;
+                }
+            } else {
+                m_executablePath = prog;
+            }
+        }
+
+        if (m_executablePath.empty() || !std::filesystem::exists(m_executablePath)) {
+            replies.push_back(makeResponse(reqSeq, cmd, false, lsp::JsonValue::Object{},
+                "Debug executable not found: " + m_executablePath).serialize());
+            return replies;
+        }
+
+        if (!spawnGdbMi(m_executablePath, progArgs)) {
+            replies.push_back(makeResponse(reqSeq, cmd, false, lsp::JsonValue::Object{},
+                "Failed to launch GDB MI2 debugger for: " + m_executablePath).serialize());
+            return replies;
+        }
+
+        if (m_stopOnEntry) {
+            std::string entryBkpt = sendMiCommand("-break-insert -t main");
+            if (entryBkpt.find("^done") != std::string::npos) {
+                m_entryStopPending = true;
+            }
+        }
+
         replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{}).serialize());
         return replies;
     }
@@ -265,38 +777,36 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
     if (cmd == "setBreakpoints") {
         std::string srcPath = args["source"]["path"].asString();
         std::vector<int> lines;
-        lsp::JsonValue::Array bpResp;
         for (const auto& bp : args["breakpoints"].asArray()) {
             int ln = static_cast<int>(bp["line"].asInt(0));
-            if (ln > 0) {
-                lines.push_back(ln);
-                if (m_mi && m_mi->active && !srcPath.empty()) {
-                    sendMiCommand("-break-insert " + srcPath + ":" + std::to_string(ln));
-                }
-                bpResp.push_back(lsp::JsonValue::Object{
-                    {"verified", lsp::JsonValue(true)},
-                    {"line", lsp::JsonValue(ln)}
-                });
-            }
+            if (ln > 0) lines.push_back(ln);
         }
         if (!srcPath.empty()) {
-            m_breakpoints[srcPath] = std::move(lines);
+            m_breakpoints[srcPath] = lines;
         }
+        lsp::JsonValue bpArr = applyFileBreakpoints(srcPath, lines);
         replies.push_back(makeResponse(reqSeq, cmd, true,
-            lsp::JsonValue::Object{{"breakpoints", lsp::JsonValue(std::move(bpResp))}}).serialize());
+            lsp::JsonValue::Object{{"breakpoints", std::move(bpArr)}}).serialize());
         return replies;
     }
 
     if (cmd == "configurationDone") {
-        if (m_mi && m_mi->active) {
-            sendMiCommand("-exec-run");
+        // Apply any breakpoints registered before launch completed and emit breakpoint status updates
+        for (const auto& [srcPath, lines] : m_breakpoints) {
+            if (m_gdbBpIdsByFile.find(srcPath) == m_gdbBpIdsByFile.end()) {
+                lsp::JsonValue resolved = applyFileBreakpoints(srcPath, lines);
+                for (const auto& bpItem : resolved.asArray()) {
+                    replies.push_back(makeEvent("breakpoint", lsp::JsonValue::Object{
+                        {"reason", lsp::JsonValue("changed")},
+                        {"breakpoint", bpItem}
+                    }).serialize());
+                }
+            }
         }
         replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{}).serialize());
-        if (m_stopOnEntry) {
-            replies.push_back(makeEvent("stopped", lsp::JsonValue::Object{
-                {"reason", lsp::JsonValue("entry")},
-                {"threadId", lsp::JsonValue(1)}
-            }).serialize());
+        if (m_mi && m_mi->active) {
+            std::string runOut = runMiExecAndWait("-exec-run");
+            handleMiStopOutput(runOut, replies);
         }
         return replies;
     }
@@ -313,27 +823,55 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
 
     if (cmd == "stackTrace") {
         std::string mi = sendMiCommand("-stack-list-frames");
-        (void)mi;
         lsp::JsonValue::Array frames;
-        frames.push_back(lsp::JsonValue::Object{
-            {"id", lsp::JsonValue(0)},
-            {"name", lsp::JsonValue("main")},
-            {"line", lsp::JsonValue(1)},
-            {"column", lsp::JsonValue(1)}
-        });
+        std::istringstream iss(mi);
+        std::string rec;
+        while (std::getline(iss, rec)) {
+            if (rec.rfind("^done,", 0) == 0) {
+                MiNode root = parseMiRecordTuple(rec, 6);
+                if (const MiNode* stack = root.get("stack")) {
+                    for (const auto& fr : stack->items) {
+                        int level = 0;
+                        int lineNum = 1;
+                        try { level = std::stoi(fr.getStr("level", "0")); } catch (...) {}
+                        try { lineNum = std::max(1, std::stoi(fr.getStr("line", "1"))); } catch (...) {}
+                        std::string funcName = fr.getStr("func", "<unknown>");
+                        std::string file = fr.getStr("fullname");
+                        if (file.empty()) file = fr.getStr("file");
+
+                        lsp::JsonValue::Object frameObj{
+                            {"id", lsp::JsonValue(level)},
+                            {"name", lsp::JsonValue(funcName)},
+                            {"line", lsp::JsonValue(lineNum)},
+                            {"column", lsp::JsonValue(1)}
+                        };
+                        if (!file.empty()) {
+                            frameObj["source"] = lsp::JsonValue::Object{
+                                {"name", lsp::JsonValue(std::filesystem::path(file).filename().string())},
+                                {"path", lsp::JsonValue(file)}
+                            };
+                        }
+                        frames.push_back(lsp::JsonValue(std::move(frameObj)));
+                    }
+                }
+                break;
+            }
+        }
+        int totalFrames = static_cast<int>(frames.size());
         replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{
             {"stackFrames", lsp::JsonValue(std::move(frames))},
-            {"totalFrames", lsp::JsonValue(1)}
+            {"totalFrames", lsp::JsonValue(totalFrames)}
         }).serialize());
         return replies;
     }
 
     if (cmd == "scopes") {
+        int frameId = static_cast<int>(args["frameId"].asInt(0));
         replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{
             {"scopes", lsp::JsonValue::Array{
                 lsp::JsonValue::Object{
                     {"name", lsp::JsonValue("Locals")},
-                    {"variablesReference", lsp::JsonValue(1)},
+                    {"variablesReference", lsp::JsonValue(frameId + 1)},
                     {"expensive", lsp::JsonValue(false)}
                 }
             }}
@@ -342,27 +880,88 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
     }
 
     if (cmd == "variables") {
+        int varRef = static_cast<int>(args["variablesReference"].asInt(1));
+        if (varRef >= 1 && m_mi && m_mi->active) {
+            sendMiCommand("-stack-select-frame " + std::to_string(varRef - 1));
+        }
         std::string mi = sendMiCommand("-stack-list-variables --all-values");
-        (void)mi;
+        lsp::JsonValue::Array vars;
+        std::istringstream iss(mi);
+        std::string rec;
+        while (std::getline(iss, rec)) {
+            if (rec.rfind("^done,", 0) == 0) {
+                MiNode root = parseMiRecordTuple(rec, 6);
+                if (const MiNode* vlist = root.get("variables")) {
+                    for (const auto& v : vlist->items) {
+                        std::string vName = v.getStr("name");
+                        if (vName.empty()) continue;
+                        std::string vVal = v.getStr("value", "<unavailable>");
+                        std::string vType = v.getStr("type");
+                        lsp::JsonValue::Object obj{
+                            {"name", lsp::JsonValue(vName)},
+                            {"value", lsp::JsonValue(vVal)},
+                            {"variablesReference", lsp::JsonValue(0)}
+                        };
+                        if (!vType.empty()) obj["type"] = lsp::JsonValue(vType);
+                        vars.push_back(lsp::JsonValue(std::move(obj)));
+                    }
+                }
+                break;
+            }
+        }
         replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{
-            {"variables", lsp::JsonValue::Array{}}
+            {"variables", lsp::JsonValue(std::move(vars))}
         }).serialize());
         return replies;
     }
 
-    if (cmd == "continue" || cmd == "next" || cmd == "stepIn" || cmd == "stepOut") {
-        if (m_mi && m_mi->active) {
-            if (cmd == "continue") sendMiCommand("-exec-continue");
-            else if (cmd == "next") sendMiCommand("-exec-next");
-            else if (cmd == "stepIn") sendMiCommand("-exec-step");
-            else sendMiCommand("-exec-finish");
+    if (cmd == "evaluate") {
+        std::string expr = args["expression"].asString();
+        if (expr.empty() || !m_mi || !m_mi->active) {
+            replies.push_back(makeResponse(reqSeq, cmd, false, lsp::JsonValue::Object{},
+                "No active debug session or empty expression").serialize());
+            return replies;
         }
+        if (args["frameId"].isNumber()) {
+            sendMiCommand("-stack-select-frame " + std::to_string(args["frameId"].asInt(0)));
+        }
+        std::string mi = sendMiCommand("-data-evaluate-expression " + escapeMiArg(expr));
+        std::istringstream iss(mi);
+        std::string rec;
+        while (std::getline(iss, rec)) {
+            if (rec.rfind("^done,", 0) == 0) {
+                MiNode root = parseMiRecordTuple(rec, 6);
+                replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{
+                    {"result", lsp::JsonValue(root.getStr("value"))},
+                    {"variablesReference", lsp::JsonValue(0)}
+                }).serialize());
+                return replies;
+            }
+            if (rec.rfind("^error,", 0) == 0) {
+                MiNode root = parseMiRecordTuple(rec, 7);
+                replies.push_back(makeResponse(reqSeq, cmd, false, lsp::JsonValue::Object{},
+                    root.getStr("msg", "Evaluation failed")).serialize());
+                return replies;
+            }
+        }
+        replies.push_back(makeResponse(reqSeq, cmd, false, lsp::JsonValue::Object{},
+            "No response from GDB").serialize());
+        return replies;
+    }
+
+    if (cmd == "continue" || cmd == "next" || cmd == "stepIn" || cmd == "stepOut") {
         replies.push_back(makeResponse(reqSeq, cmd, true,
             lsp::JsonValue::Object{{"allThreadsContinued", lsp::JsonValue(true)}}).serialize());
-        replies.push_back(makeEvent("stopped", lsp::JsonValue::Object{
-            {"reason", lsp::JsonValue("step")},
-            {"threadId", lsp::JsonValue(1)}
-        }).serialize());
+        if (m_mi && m_mi->active) {
+            std::string miCmd = (cmd == "continue") ? "-exec-continue"
+                              : (cmd == "next")     ? "-exec-next"
+                              : (cmd == "stepIn")   ? "-exec-step"
+                                                    : "-exec-finish";
+            std::string stopOut = runMiExecAndWait(miCmd);
+            handleMiStopOutput(stopOut, replies);
+        } else {
+            replies.push_back(makeEvent("terminated", lsp::JsonValue::Object{}).serialize());
+        }
         return replies;
     }
 

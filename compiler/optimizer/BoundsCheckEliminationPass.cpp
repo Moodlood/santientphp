@@ -21,19 +21,28 @@ struct BoundsCheckInfo {
     const IRValue* lenVal = nullptr;
 };
 
-const IRValue* unwrapCastToI64(const IRValue* v) {
+const IRValue* unwrapWideningToI64(const IRValue* v) {
     if (!v) return nullptr;
     if (v->isInstruction()) {
         const auto* inst = static_cast<const IRInstruction*>(v);
         if (inst->getOpcode() == IROpcode::Cast) {
-            return static_cast<const CastInst*>(inst)->getOperand().get();
+            const auto& op = static_cast<const CastInst*>(inst)->getOperand();
+            const auto& dstTy = inst->getType();
+            const auto& srcTy = op ? op->getType() : nullptr;
+            if (op && dstTy && srcTy && dstTy->isInteger() && srcTy->isInteger()) {
+                if (dstTy->getSize() > srcTy->getSize() ||
+                    (dstTy->getSize() == srcTy->getSize() && dstTy->isEqual(*srcTy))) {
+                    return op.get();
+                }
+            }
         }
     }
     return v;
 }
 
 IRBasicBlock* unwrapTrampoline(IRBasicBlock* bb) {
-    for (int depth = 0; bb && depth < 8; ++depth) {
+    std::unordered_set<const IRBasicBlock*> visited;
+    for (int depth = 0; bb && depth < 8 && visited.insert(bb).second; ++depth) {
         const auto& insts = bb->getInstructions();
         if (insts.size() == 1 && insts[0] && insts[0]->getOpcode() == IROpcode::Br) {
             IRBasicBlock* next = static_cast<const BranchInst&>(*insts[0]).getTarget();
@@ -47,7 +56,62 @@ IRBasicBlock* unwrapTrampoline(IRBasicBlock* bb) {
     return bb;
 }
 
-bool matchTrapBlock(IRBasicBlock* bb, IRBasicBlock* okBb, const IRValue*& outIdx, const IRValue*& outLen) {
+bool tryConstInt(const IRValue* v, int64_t& out);
+bool isProvenNonNegative(const IRValue* v, const std::unordered_set<const IRValue*>& visited = {});
+
+bool isBoundsCmp(const IRValue* condVal, const IRValue* idxVal, const IRValue* lenVal) {
+    if (!condVal || !condVal->isInstruction()) return false;
+    const auto* inst = static_cast<const IRInstruction*>(condVal);
+
+    auto matchesVal = [](const IRValue* a, const IRValue* b) {
+        return a == b || unwrapWideningToI64(a) == unwrapWideningToI64(b);
+    };
+
+    auto isLt0 = [&](const IRValue* v) -> bool {
+        if (!v || !v->isInstruction()) return false;
+        const auto* vi = static_cast<const IRInstruction*>(v);
+        int64_t z = -1;
+        if (vi->getOpcode() == IROpcode::Less) {
+            const auto& cmp = static_cast<const BinaryInst&>(*vi);
+            return matchesVal(cmp.getLhs().get(), idxVal) && tryConstInt(cmp.getRhs().get(), z) && z == 0;
+        }
+        if (vi->getOpcode() == IROpcode::Greater) {
+            const auto& cmp = static_cast<const BinaryInst&>(*vi);
+            return matchesVal(cmp.getRhs().get(), idxVal) && tryConstInt(cmp.getLhs().get(), z) && z == 0;
+        }
+        return false;
+    };
+
+    auto isGeLen = [&](const IRValue* v) -> bool {
+        if (!v || !v->isInstruction()) return false;
+        const auto* vi = static_cast<const IRInstruction*>(v);
+        if (vi->getOpcode() == IROpcode::GreaterEqual) {
+            const auto& cmp = static_cast<const BinaryInst&>(*vi);
+            return matchesVal(cmp.getLhs().get(), idxVal) && matchesVal(cmp.getRhs().get(), lenVal);
+        }
+        if (vi->getOpcode() == IROpcode::LessEqual) {
+            const auto& cmp = static_cast<const BinaryInst&>(*vi);
+            return matchesVal(cmp.getRhs().get(), idxVal) && matchesVal(cmp.getLhs().get(), lenVal);
+        }
+        return false;
+    };
+
+    if (inst->getOpcode() == IROpcode::LogicalOr) {
+        const auto& orInst = static_cast<const BinaryInst&>(*inst);
+        return (isLt0(orInst.getLhs().get()) && isGeLen(orInst.getRhs().get())) ||
+               (isLt0(orInst.getRhs().get()) && isGeLen(orInst.getLhs().get()));
+    }
+    if (isGeLen(condVal) && isProvenNonNegative(idxVal)) {
+        return true;
+    }
+    return false;
+}
+
+bool matchTrapBlock(const CondBranchInst& condBr,
+                    IRBasicBlock* bb,
+                    IRBasicBlock* okBb,
+                    const IRValue*& outIdx,
+                    const IRValue*& outLen) {
     if (!bb) return false;
     const auto& insts = bb->getInstructions();
     if (insts.size() != 2) return false;
@@ -59,7 +123,8 @@ bool matchTrapBlock(IRBasicBlock* bb, IRBasicBlock* okBb, const IRValue*& outIdx
     if (call.getArgs().size() < 4) return false;
     outIdx = call.getArgs()[2].get();
     outLen = call.getArgs()[3].get();
-    return outIdx != nullptr && outLen != nullptr;
+    if (!outIdx || !outLen) return false;
+    return isBoundsCmp(condBr.getCondition().get(), outIdx, outLen);
 }
 
 bool tryConstInt(const IRValue* v, int64_t& out) {
@@ -73,13 +138,26 @@ bool tryConstInt(const IRValue* v, int64_t& out) {
     if (v->isInstruction()) {
         const auto* inst = static_cast<const IRInstruction*>(v);
         if (inst->getOpcode() == IROpcode::Cast) {
-            return tryConstInt(static_cast<const CastInst*>(inst)->getOperand().get(), out);
+            const auto& op = static_cast<const CastInst*>(inst)->getOperand();
+            const auto& dstTy = inst->getType();
+            const auto& srcTy = op ? op->getType() : nullptr;
+            if (op && dstTy && srcTy && dstTy->isInteger() && srcTy->isInteger() &&
+                dstTy->getSize() >= srcTy->getSize()) {
+                int64_t c = 0;
+                if (tryConstInt(op.get(), c)) {
+                    bool isSignedSrc = srcTy->isI32() || srcTy->isI64();
+                    if (isSignedSrc || c >= 0) {
+                        out = c;
+                        return true;
+                    }
+                }
+            }
         }
     }
     return false;
 }
 
-bool isProvenNonNegative(const IRValue* v, const std::unordered_set<const IRValue*>& visited = {}) {
+bool isProvenNonNegative(const IRValue* v, const std::unordered_set<const IRValue*>& visited) {
     int64_t c = 0;
     if (tryConstInt(v, c)) return c >= 0;
     if (!v || !v->isInstruction() || visited.count(v)) return false;
@@ -102,8 +180,8 @@ bool checkLoopGuardedIndex(const IRValue* idxVal,
                            const IRBasicBlock* checkBb,
                            const std::vector<NaturalLoop>& loops,
                            const DominatorTree& dt) {
-    const IRValue* rawIdx = unwrapCastToI64(idxVal);
-    const IRValue* rawLen = unwrapCastToI64(lenVal);
+    const IRValue* rawIdx = unwrapWideningToI64(idxVal);
+    const IRValue* rawLen = unwrapWideningToI64(lenVal);
 
     auto matchIndVarInLoop = [&](const NaturalLoop& loop, const IRValue* cand) -> const PhiInst* {
         if (!cand || !cand->isInstruction()) return nullptr;
@@ -119,29 +197,41 @@ bool checkLoopGuardedIndex(const IRValue* idxVal,
 
         const PhiInst* iv = matchIndVarInLoop(loop, idxVal);
         if (!iv) iv = matchIndVarInLoop(loop, rawIdx);
-        if (!iv) continue;
+        if (!iv || !iv->getType() || !iv->getType()->isInteger()) continue;
 
-        // Verify IV starts >= 0 in preheader and advances monotonically by +1 in latch
-        bool initNonNeg = false;
-        bool stepOne = false;
+        // Verify ALL outside incoming edges start >= 0 and ALL in-loop edges step strictly by +1
+        bool hasOutside = false;
+        bool allOutsideNonNeg = true;
+        bool hasInLoop = false;
+        bool allInLoopStepOne = true;
         for (const auto& [inBb, inVal] : iv->getIncoming()) {
-            if (!inBb || !inVal) continue;
+            if (!inBb || !inVal) {
+                allOutsideNonNeg = false;
+                allInLoopStepOne = false;
+                continue;
+            }
             if (!loop.blocks.count(inBb)) {
+                hasOutside = true;
                 int64_t initC = 0;
-                if (tryConstInt(inVal.get(), initC) && initC >= 0) {
-                    initNonNeg = true;
+                if (!(tryConstInt(inVal.get(), initC) && initC >= 0)) {
+                    allOutsideNonNeg = false;
                 }
-            } else if (inVal->isInstruction() && static_cast<const IRInstruction*>(inVal.get())->getOpcode() == IROpcode::Add) {
-                const auto& add = static_cast<const BinaryInst&>(*inVal);
-                int64_t stepC = 0;
-                if (add.getLhs().get() == iv && tryConstInt(add.getRhs().get(), stepC) && stepC == 1) {
-                    stepOne = true;
-                } else if (add.getRhs().get() == iv && tryConstInt(add.getLhs().get(), stepC) && stepC == 1) {
-                    stepOne = true;
+            } else {
+                hasInLoop = true;
+                bool edgeStepOne = false;
+                if (inVal->isInstruction() && static_cast<const IRInstruction*>(inVal.get())->getOpcode() == IROpcode::Add) {
+                    const auto& add = static_cast<const BinaryInst&>(*inVal);
+                    int64_t stepC = 0;
+                    if (add.getLhs().get() == iv && tryConstInt(add.getRhs().get(), stepC) && stepC == 1) {
+                        edgeStepOne = true;
+                    } else if (add.getRhs().get() == iv && tryConstInt(add.getLhs().get(), stepC) && stepC == 1) {
+                        edgeStepOne = true;
+                    }
                 }
+                if (!edgeStepOne) allInLoopStepOne = false;
             }
         }
-        if (!initNonNeg || !stepOne) continue;
+        if (!hasOutside || !allOutsideNonNeg || !hasInLoop || !allInLoopStepOne) continue;
 
         // Check header (or dominating block inside loop) compares iv < lenVal
         const auto* hdrTerm = loop.header ? loop.header->getTerminator() : nullptr;
@@ -155,21 +245,31 @@ bool checkLoopGuardedIndex(const IRValue* idxVal,
         const auto* condInst = static_cast<const IRInstruction*>(condVal);
 
         auto matchesBound = [&](const IRValue* upper) -> bool {
-            if (upper == lenVal || unwrapCastToI64(upper) == rawLen) return true;
+            if (!upper || !upper->getType() || !upper->getType()->isEqual(*iv->getType())) {
+                // Allow matching widened upper if widening preserved signedness/value
+                if (unwrapWideningToI64(upper) == rawLen && rawLen && rawLen->getType() &&
+                    rawLen->getType()->isEqual(*iv->getType())) {
+                    return true;
+                }
+                int64_t uC = 0, lC = 0;
+                if (tryConstInt(upper, uC) && tryConstInt(lenVal, lC) && uC >= 0 && uC <= lC) return true;
+                return false;
+            }
+            if (upper == lenVal || unwrapWideningToI64(upper) == rawLen) return true;
             int64_t uC = 0, lC = 0;
-            if (tryConstInt(upper, uC) && tryConstInt(lenVal, lC) && uC <= lC) return true;
+            if (tryConstInt(upper, uC) && tryConstInt(lenVal, lC) && uC >= 0 && uC <= lC) return true;
             return false;
         };
 
         if (condInst->getOpcode() == IROpcode::Less) {
             const auto& cmp = static_cast<const BinaryInst&>(*condInst);
-            if ((cmp.getLhs().get() == iv || unwrapCastToI64(cmp.getLhs().get()) == iv) &&
+            if ((cmp.getLhs().get() == iv || unwrapWideningToI64(cmp.getLhs().get()) == iv) &&
                 matchesBound(cmp.getRhs().get())) {
                 return true;
             }
         } else if (condInst->getOpcode() == IROpcode::Greater) {
             const auto& cmp = static_cast<const BinaryInst&>(*condInst);
-            if ((cmp.getRhs().get() == iv || unwrapCastToI64(cmp.getRhs().get()) == iv) &&
+            if ((cmp.getRhs().get() == iv || unwrapWideningToI64(cmp.getRhs().get()) == iv) &&
                 matchesBound(cmp.getLhs().get())) {
                 return true;
             }
@@ -208,7 +308,7 @@ bool BoundsCheckEliminationPass::runOnFunction(IRFunction& fn) {
         IRBasicBlock* okBb = condBr.getFalseTarget();
         const IRValue* idxVal = nullptr;
         const IRValue* lenVal = nullptr;
-        if (matchTrapBlock(trapBb, okBb, idxVal, lenVal)) {
+        if (matchTrapBlock(condBr, trapBb, okBb, idxVal, lenVal)) {
             checks.push_back(BoundsCheckInfo{bb.get(), trapBb, okBb, idxVal, lenVal});
         }
     }
@@ -231,7 +331,7 @@ bool BoundsCheckEliminationPass::runOnFunction(IRFunction& fn) {
         if (it != blockToCheck.end()) {
             const BoundsCheckInfo& c = it->second;
             CheckKey k{c.idxVal, c.lenVal};
-            CheckKey rawK{unwrapCastToI64(c.idxVal), unwrapCastToI64(c.lenVal)};
+            CheckKey rawK{unwrapWideningToI64(c.idxVal), unwrapWideningToI64(c.lenVal)};
 
             bool proven = false;
             int64_t idxC = 0, lenC = 0;
@@ -271,9 +371,9 @@ bool BoundsCheckEliminationPass::runOnFunction(IRFunction& fn) {
     if (toEliminate.empty()) return false;
 
     for (const auto& c : toEliminate) {
-        auto& insts = c.checkBb->getInstructions();
+        const auto& insts = c.checkBb->getInstructions();
         if (!insts.empty() && insts.back()->getOpcode() == IROpcode::CondBr) {
-            insts.back() = std::make_shared<BranchInst>(c.okBb);
+            c.checkBb->replaceInstruction(insts.size() - 1, std::make_shared<BranchInst>(c.okBb));
         }
     }
     fn.invalidateDefUse();

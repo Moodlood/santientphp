@@ -26,23 +26,51 @@ bool SROAPass::runOnFunction(IRFunction& function) {
     IRBasicBlock* entryBB = function.getEntryBlock();
     if (!entryBB) return false;
 
-    std::vector<std::shared_ptr<AllocaInst>> candidates;
-    for (const auto& inst : entryBB->getInstructions()) {
-        if (!inst || inst->getOpcode() != IROpcode::Alloca) continue;
-        auto allocaInst = std::static_pointer_cast<AllocaInst>(inst);
-        const auto& allocTy = allocaInst->getAllocatedType();
-        if (!allocTy || !allocTy->isStruct()) continue;
-        auto st = std::static_pointer_cast<StructType>(allocTy);
-        if (st->isPacked() || st->getMembers().empty()) continue;
-        bool allScalar = true;
-        for (const auto& m : st->getMembers()) {
-            if (!isPromotableScalarFieldType(m.type)) {
-                allScalar = false;
-                break;
+    struct CandidateAggregate {
+        std::shared_ptr<AllocaInst> allocaInst;
+        IRBasicBlock* ownerBlock = nullptr;
+        std::vector<std::shared_ptr<Type>> fieldTypes;
+        std::vector<size_t> fieldOffsets;
+    };
+
+    std::vector<CandidateAggregate> candidates;
+    for (const auto& bb : function.getBlocks()) {
+        if (!bb) continue;
+        for (const auto& inst : bb->getInstructions()) {
+            if (!inst || inst->getOpcode() != IROpcode::Alloca) continue;
+            auto allocaInst = std::static_pointer_cast<AllocaInst>(inst);
+            const auto& allocTy = allocaInst->getAllocatedType();
+            if (!allocTy) continue;
+            if (allocTy->isStruct()) {
+                auto st = std::static_pointer_cast<StructType>(allocTy);
+                if (st->isPacked() || st->getMembers().empty()) continue;
+                std::vector<std::shared_ptr<Type>> fTypes;
+                std::vector<size_t> fOffsets;
+                size_t curOff = 0;
+                bool allScalar = true;
+                for (const auto& m : st->getMembers()) {
+                    if (!isPromotableScalarFieldType(m.type)) {
+                        allScalar = false;
+                        break;
+                    }
+                    size_t align = std::max<size_t>(1, m.type->getAlignment());
+                    curOff = (curOff + align - 1) & ~(align - 1);
+                    fTypes.push_back(m.type);
+                    fOffsets.push_back(curOff);
+                    curOff += m.type->getSize();
+                }
+                if (allScalar) {
+                    candidates.push_back({std::move(allocaInst), bb.get(), std::move(fTypes), std::move(fOffsets)});
+                }
+            } else if (allocTy->isString()) {
+                // StringType layout is { *u8 ptr @ field 0 (off 0), i64 len @ field 1 (off 8) }
+                std::vector<std::shared_ptr<Type>> fTypes = {
+                    PointerType::get(Type::getU8()),
+                    Type::getI64()
+                };
+                std::vector<size_t> fOffsets = {0, 8};
+                candidates.push_back({std::move(allocaInst), bb.get(), std::move(fTypes), std::move(fOffsets)});
             }
-        }
-        if (allScalar) {
-            candidates.push_back(std::move(allocaInst));
         }
     }
 
@@ -50,9 +78,10 @@ bool SROAPass::runOnFunction(IRFunction& function) {
 
     bool changed = false;
 
-    for (const auto& structAlloca : candidates) {
-        auto st = std::static_pointer_cast<StructType>(structAlloca->getAllocatedType());
-        const size_t numFields = st->getMembers().size();
+    for (const auto& cand : candidates) {
+        const auto& structAlloca = cand.allocaInst;
+        IRBasicBlock* allocBlock = cand.ownerBlock;
+        const size_t numFields = cand.fieldTypes.size();
 
         std::unordered_set<const IRValue*> gepSet;
         std::vector<GetFieldPtrInst*> geps;
@@ -65,7 +94,10 @@ bool SROAPass::runOnFunction(IRFunction& function) {
                 if (inst->getOpcode() == IROpcode::GetFieldPtr) {
                     auto* gfp = static_cast<GetFieldPtrInst*>(inst.get());
                     if (gfp->getBasePtr().get() == structAlloca.get()) {
-                        if (gfp->getFieldIndex() >= numFields) {
+                        size_t fIdx = gfp->getFieldIndex();
+                        if (fIdx >= numFields ||
+                            gfp->getByteOffset() != cand.fieldOffsets[fIdx] ||
+                            !gfp->getType() || !gfp->getType()->isEqual(*cand.fieldTypes[fIdx])) {
                             safe = false;
                             break;
                         }
@@ -120,18 +152,17 @@ bool SROAPass::runOnFunction(IRFunction& function) {
 
         if (!safe) continue;
 
-        // Create scalar field allocas right before structAlloca in entryBB
+        // Create scalar field allocas right before structAlloca in its defining block
         std::vector<std::shared_ptr<AllocaInst>> fieldAllocas(numFields);
-        auto& entryInsts = entryBB->getInstructions();
-        auto insertIt = std::find_if(entryInsts.begin(), entryInsts.end(),
+        auto& allocInsts = allocBlock->getInstructions();
+        auto insertIt = std::find_if(allocInsts.begin(), allocInsts.end(),
                                      [&](const auto& i) { return i.get() == structAlloca.get(); });
 
         for (size_t f = 0; f < numFields; ++f) {
-            const auto& m = st->getMembers()[f];
-            auto fa = std::make_shared<AllocaInst>(m.type, structAlloca->getName() + ".f" + std::to_string(f));
-            fa->setParent(entryBB);
+            auto fa = std::make_shared<AllocaInst>(cand.fieldTypes[f], structAlloca->getName() + ".f" + std::to_string(f));
+            fa->setParent(allocBlock);
             fieldAllocas[f] = fa;
-            insertIt = entryInsts.insert(insertIt, fa);
+            insertIt = allocInsts.insert(insertIt, fa);
             ++insertIt;
         }
 

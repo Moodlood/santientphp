@@ -28,9 +28,7 @@ public:
     [[nodiscard]] const std::vector<std::shared_ptr<IRInstruction>>& getInstructions() const noexcept {
         return m_instructions;
     }
-    [[nodiscard]] std::vector<std::shared_ptr<IRInstruction>>& getInstructions() noexcept {
-        return m_instructions;
-    }
+    [[nodiscard]] std::vector<std::shared_ptr<IRInstruction>>& getInstructions() noexcept;
 
     [[nodiscard]] bool hasTerminator() const noexcept;
     [[nodiscard]] const IRInstruction* getTerminator() const noexcept;

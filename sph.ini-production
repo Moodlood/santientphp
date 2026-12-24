@@ -4,7 +4,7 @@
 ; Recommended settings for maximum runtime performance and security.
 
 [santientphp]
-version = "0.3.0"
+version = "0.3.1"
 default_target = "x86_64-windows"
 default_optimization = "3"
 color_diagnostics = Off

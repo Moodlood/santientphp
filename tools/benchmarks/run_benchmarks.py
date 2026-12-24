@@ -224,15 +224,29 @@ def run_benchmarks(warmup=2, iterations=5, update_docs=False):
                 sph_src = b_dir / bench["sph"]
                 sph_bin = tmp_path / f"bench_{idx}_sph{EXE_SUFFIX}"
                 t0 = time.perf_counter()
-                comp_res = subprocess.run([str(SPHC_BIN), "build", "-O3", str(sph_src), "-o", str(sph_bin)],
+                comp_res = subprocess.run([str(SPHC_BIN), "build", "-O3", "--no-cache", str(sph_src), "-o", str(sph_bin)],
                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 t_comp = round((time.perf_counter() - t0) * 1000, 2)
                 if comp_res.returncode == 0:
                     sph_size = get_binary_size_kb(sph_bin)
                     metrics, err = measure_command([str(sph_bin)], warmup=warmup, iterations=iterations)
                     if metrics:
-                        bench_result["sphc"] = {"compile_ms": t_comp, "bin_size_kb": sph_size, **metrics}
-                        print(f"  SantientPHP (-O3): {metrics['exec_ms']} ms (min: {metrics['min_ms']} ms, compile: {t_comp} ms, size: {sph_size} KB)")
+                        prof_env = os.environ.copy()
+                        prof_env["SPH_MEM_PROFILE"] = "1"
+                        prof_res = subprocess.run([str(sph_bin)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                  text=True, env=prof_env)
+                        allocs = None
+                        m_alloc = re.search(r"Total Allocations\s*:\s*(\d+)", prof_res.stderr or "")
+                        if m_alloc:
+                            allocs = int(m_alloc.group(1))
+                        bench_result["sphc"] = {
+                            "compile_ms": t_comp,
+                            "bin_size_kb": sph_size,
+                            **({"total_allocs": allocs} if allocs is not None else {}),
+                            **metrics,
+                        }
+                        alloc_note = f", allocs: {allocs}" if allocs is not None else ""
+                        print(f"  SantientPHP (-O3): {metrics['exec_ms']} ms (min: {metrics['min_ms']} ms, cold compile: {t_comp} ms, size: {sph_size} KB{alloc_note})")
                 else:
                     print(f"  SantientPHP: Build failed ({comp_res.stderr.strip()})")
 

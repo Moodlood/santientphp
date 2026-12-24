@@ -378,6 +378,9 @@ std::string X86_64CodeGen::getLabel(const IRBasicBlock& bb, const IRFunction& fn
 
 void X86_64CodeGen::generate(const IRModule& module) {
     m_out << ".intel_syntax noprefix\n";
+    m_emittedAnyLoc = false;
+    m_debugFunctions.clear();
+    m_lastEmittedLoc = SourceLocation{};
 
     if (m_debugInfo) {
         for (const auto& [fileId, path] : module.getSourceFiles()) {
@@ -464,6 +467,9 @@ void X86_64CodeGen::generate(const IRModule& module) {
     }
 
     m_out << ".text\n\n";
+    if (m_debugInfo) {
+        m_out << ".Ldebug_text_begin:\n";
+    }
 
     for (const auto& fn : module.getFunctions()) {
         if (!fn->isDeclaration()) {
@@ -483,6 +489,11 @@ void X86_64CodeGen::generate(const IRModule& module) {
         }
     }
 
+    if (m_debugInfo) {
+        m_out << ".Ldebug_text_end:\n";
+        emitDwarfDebugInfo(module);
+    }
+
     if (m_target.isLinux()) {
         m_out << ".section .note.GNU-stack,\"\",@progbits\n";
     }
@@ -491,7 +502,7 @@ void X86_64CodeGen::generate(const IRModule& module) {
 void X86_64CodeGen::generateFunction(const IRFunction& fn) {
     m_slots.clear();
     m_currentOffset = 0;
-    m_useFramePointer = (m_optLevel == OptimizationLevel::O0);
+    m_useFramePointer = (m_optLevel == OptimizationLevel::O0) || m_debugInfo;
     m_rspAllocSize = 0;
     m_calleePushCount = 0;
 
@@ -638,6 +649,7 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
               << fn.getLocation().line << " "
               << fn.getLocation().column << "\n";
         m_lastEmittedLoc = fn.getLocation();
+        m_emittedAnyLoc = true;
     }
     if (m_debugInfo) {
         m_out << "  .cfi_startproc\n";
@@ -872,7 +884,117 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
     }
 
     if (m_debugInfo) {
+        std::string endLabel = ".Ldebug_end_" + std::to_string(m_debugFunctions.size());
+        m_out << endLabel << ":\n";
         m_out << "  .cfi_endproc\n";
+
+        DebugFunctionInfo dfInfo;
+        dfInfo.name = fn.getName();
+        dfInfo.endLabel = endLabel;
+        dfInfo.declFile = fn.getLocation().isValid() ? fn.getLocation().fileId : 1;
+        dfInfo.declLine = fn.getLocation().isValid() ? fn.getLocation().line : 0;
+        dfInfo.returnType = fn.getReturnType();
+
+        auto mapRegToDwarf = [](const std::string& reg) -> int {
+            if (reg == "rax") return 0;
+            if (reg == "rdx") return 1;
+            if (reg == "rcx") return 2;
+            if (reg == "rbx") return 3;
+            if (reg == "rsi") return 4;
+            if (reg == "rdi") return 5;
+            if (reg == "rbp") return 6;
+            if (reg == "rsp") return 7;
+            if (reg == "r8")  return 8;
+            if (reg == "r9")  return 9;
+            if (reg == "r10") return 10;
+            if (reg == "r11") return 11;
+            if (reg == "r12") return 12;
+            if (reg == "r13") return 13;
+            if (reg == "r14") return 14;
+            if (reg == "r15") return 15;
+            return -1;
+        };
+
+        std::unordered_map<std::string, std::pair<const AllocaInst*, int32_t>> namedAllocas;
+        std::vector<std::pair<std::string, const AllocaInst*>> orderedAllocas;
+        for (const auto& bb : fn.getBlocks()) {
+            for (const auto& inst : bb->getInstructions()) {
+                if (inst->getOpcode() == IROpcode::Alloca) {
+                    const auto* allocaInst = static_cast<const AllocaInst*>(inst.get());
+                    const std::string& raw = inst->getName();
+                    if (raw.rfind("%var_", 0) == 0 && raw.size() > 5) {
+                        std::string vname = raw.substr(5);
+                        if (vname.rfind("__", 0) == 0) continue;
+                        auto slotIt = m_slots.find(inst.get());
+                        if (slotIt != m_slots.end() && namedAllocas.find(vname) == namedAllocas.end()) {
+                            namedAllocas[vname] = {allocaInst, slotIt->second};
+                            orderedAllocas.push_back({vname, allocaInst});
+                        }
+                    }
+                }
+            }
+        }
+
+        std::unordered_set<std::string> emittedNames;
+        for (const auto& param : params) {
+            std::string pName = param->getName();
+            if (pName.rfind("%arg_", 0) == 0 && pName.size() > 5) {
+                pName = pName.substr(5);
+            }
+            if (emittedNames.count(pName)) continue;
+
+            DebugVarInfo dvi;
+            dvi.name = pName;
+            dvi.type = param->getType();
+            dvi.isParam = true;
+            dvi.declFile = dfInfo.declFile;
+            dvi.declLine = dfInfo.declLine;
+
+            auto allocIt = namedAllocas.find(pName);
+            if (allocIt != namedAllocas.end()) {
+                dvi.inReg = false;
+                dvi.frameOffset = allocIt->second.second;
+                dfInfo.vars.push_back(std::move(dvi));
+                emittedNames.insert(pName);
+            } else {
+                auto slotIt = m_slots.find(param.get());
+                if (slotIt != m_slots.end()) {
+                    dvi.inReg = false;
+                    dvi.frameOffset = slotIt->second;
+                    dfInfo.vars.push_back(std::move(dvi));
+                    emittedNames.insert(pName);
+                } else if (m_lsra && m_lsra->hasRegister(param.get())) {
+                    int dr = mapRegToDwarf(m_lsra->getRegister(param.get()));
+                    if (dr >= 0) {
+                        dvi.inReg = true;
+                        dvi.dwarfReg = dr;
+                        dfInfo.vars.push_back(std::move(dvi));
+                        emittedNames.insert(pName);
+                    }
+                }
+            }
+        }
+
+        for (const auto& [vname, allocaInst] : orderedAllocas) {
+            if (emittedNames.count(vname)) continue;
+            auto allocTy = allocaInst->getAllocatedType();
+            if (!allocTy || allocTy->isVoid()) continue;
+            auto slotIt = namedAllocas.find(vname);
+            if (slotIt == namedAllocas.end()) continue;
+
+            DebugVarInfo dvi;
+            dvi.name = vname;
+            dvi.type = allocTy;
+            dvi.isParam = false;
+            dvi.inReg = false;
+            dvi.frameOffset = slotIt->second.second;
+            dvi.declFile = allocaInst->getLocation().isValid() ? allocaInst->getLocation().fileId : dfInfo.declFile;
+            dvi.declLine = allocaInst->getLocation().isValid() ? allocaInst->getLocation().line : dfInfo.declLine;
+            dfInfo.vars.push_back(std::move(dvi));
+            emittedNames.insert(vname);
+        }
+
+        m_debugFunctions.push_back(std::move(dfInfo));
     }
 }
 
@@ -1380,6 +1502,7 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                   << inst.getLocation().line << " "
                   << inst.getLocation().column << "\n";
             m_lastEmittedLoc = inst.getLocation();
+            m_emittedAnyLoc = true;
         }
     }
     switch (inst.getOpcode()) {
@@ -2018,7 +2141,8 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
             const auto& callInst = static_cast<const CallInst&>(inst);
             const auto& args = callInst.getArgs();
             if (callInst.isTailCall() && !callInst.isIndirect()) {
-                if (callInst.getCallee() == fn.getName()) {
+                const std::string& tCallee = callInst.getCallee();
+                if (tCallee == fn.getName()) {
                     const auto& fnParams = fn.getParameters();
                     size_t count = std::min(args.size(), fnParams.size());
                     // Phase 1: Evaluate all arguments into temporary frame scratch slots
@@ -2035,6 +2159,98 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                         storeRegToValue("rax", *fnParams[aIdx]);
                     }
                     m_out << "  jmp ." << fn.getName() << "_entry_loop\n";
+                    break;
+                }
+                bool isSpecialBuiltin = (tCallee == "var_dump" || tCallee == "println" || tCallee.rfind("sph_", 0) == 0);
+                bool sibIsSret = isAggregateType(callInst.getType()) &&
+                    getAggregateByteSize(callInst.getType()) > 0 && !isSpecialBuiltin;
+                bool sibFastCC = m_fastccFunctions.count(tCallee) > 0;
+                size_t regLimit = (!isSysV() && sibFastCC) ? 6 : getMaxRegisterParams();
+                bool hasLocalAllocaArg = false;
+                for (const auto& a : args) {
+                    if (a && a->isInstruction()) {
+                        IROpcode aop = static_cast<const IRInstruction&>(*a).getOpcode();
+                        if (aop == IROpcode::Alloca || aop == IROpcode::AddressOf) {
+                            hasLocalAllocaArg = true;
+                            break;
+                        }
+                    }
+                }
+                if (!m_useFramePointer && !isSpecialBuiltin && !sibIsSret &&
+                    !hasLocalAllocaArg && args.size() <= regLimit) {
+                    emitCallArgs(callInst, false, 0, sibFastCC);
+                    if (m_rspAllocSize > 0) {
+                        m_out << "  add rsp, " << m_rspAllocSize << "\n";
+                    }
+                    for (auto it = m_usedCalleeSaved.rbegin(); it != m_usedCalleeSaved.rend(); ++it) {
+                        m_out << "  pop " << *it << "\n";
+                    }
+                    m_out << "  jmp " << tCallee << "\n";
+                    break;
+                }
+            }
+
+            if (m_optLevel >= OptimizationLevel::O1 && !callInst.isIndirect()) {
+                const std::string& simdName = callInst.getCallee();
+                if ((simdName == "sph_simd_i32x4_zero" || simdName == "sph_simd_f32x4_zero") && args.size() == 1) {
+                    loadValueToReg(*args[0], "rax");
+                    m_out << "  pxor xmm0, xmm0\n";
+                    m_out << "  movdqu [rax], xmm0\n";
+                    break;
+                }
+                if ((simdName == "sph_simd_i32x4_load" || simdName == "sph_simd_f32x4_load") && args.size() == 2) {
+                    loadValueToReg(*args[0], "rax");
+                    loadValueToReg(*args[1], "rcx");
+                    m_out << "  movdqu xmm0, [rcx]\n";
+                    m_out << "  movdqu [rax], xmm0\n";
+                    break;
+                }
+                if ((simdName == "sph_simd_i32x4_store" || simdName == "sph_simd_f32x4_store") && args.size() == 2) {
+                    loadValueToReg(*args[0], "rax");
+                    loadValueToReg(*args[1], "rcx");
+                    m_out << "  movdqu xmm0, [rcx]\n";
+                    m_out << "  movdqu [rax], xmm0\n";
+                    break;
+                }
+                if ((simdName == "sph_simd_i32x4_add" || simdName == "sph_simd_i32x4_sub" ||
+                     simdName == "sph_simd_f32x4_add" || simdName == "sph_simd_f32x4_sub" ||
+                     simdName == "sph_simd_f32x4_mul") && args.size() == 3) {
+                    loadValueToReg(*args[0], "rax");
+                    loadValueToReg(*args[1], "rcx");
+                    loadValueToReg(*args[2], "rdx");
+                    m_out << "  movdqu xmm0, [rcx]\n";
+                    m_out << "  movdqu xmm1, [rdx]\n";
+                    if (simdName == "sph_simd_i32x4_add") m_out << "  paddd xmm0, xmm1\n";
+                    else if (simdName == "sph_simd_i32x4_sub") m_out << "  psubd xmm0, xmm1\n";
+                    else if (simdName == "sph_simd_f32x4_add") m_out << "  addps xmm0, xmm1\n";
+                    else if (simdName == "sph_simd_f32x4_sub") m_out << "  subps xmm0, xmm1\n";
+                    else m_out << "  mulps xmm0, xmm1\n";
+                    m_out << "  movdqu [rax], xmm0\n";
+                    break;
+                }
+                if (simdName == "sph_simd_i32x4_sum" && args.size() == 1) {
+                    loadValueToReg(*args[0], "rcx");
+                    m_out << "  movdqu xmm0, [rcx]\n";
+                    m_out << "  pshufd xmm1, xmm0, 78\n";
+                    m_out << "  paddd xmm0, xmm1\n";
+                    m_out << "  pshufd xmm1, xmm0, 177\n";
+                    m_out << "  paddd xmm0, xmm1\n";
+                    m_out << "  movd eax, xmm0\n";
+                    m_out << "  cdqe\n";
+                    storeRegToValue("rax", callInst);
+                    break;
+                }
+                if (simdName == "sph_simd_f32x4_sum" && args.size() == 1) {
+                    loadValueToReg(*args[0], "rcx");
+                    m_out << "  movups xmm0, [rcx]\n";
+                    m_out << "  movaps xmm1, xmm0\n";
+                    m_out << "  shufps xmm1, xmm1, 78\n";
+                    m_out << "  addps xmm0, xmm1\n";
+                    m_out << "  movaps xmm1, xmm0\n";
+                    m_out << "  shufps xmm1, xmm1, 177\n";
+                    m_out << "  addss xmm0, xmm1\n";
+                    m_out << "  movd eax, xmm0\n";
+                    storeRegToValue("rax", callInst);
                     break;
                 }
             }
@@ -2356,6 +2572,234 @@ bool X86_64CodeGen::tryEmitShrinkWrappedEntry(const IRFunction& fn,
     outSkippedEarlyBb = earlyBb;
     outSlowTargetBb = slowBb;
     return true;
+}
+
+void X86_64CodeGen::emitDwarfDebugInfo(const IRModule& module) {
+    auto emitEscapedAsciz = [&](const std::string& s) {
+        m_out << "  .asciz \"";
+        for (char c : s) {
+            if (c == '"') m_out << "\\\"";
+            else if (c == '\\') m_out << "\\\\";
+            else if (c == '\n') m_out << "\\n";
+            else if (c == '\t') m_out << "\\t";
+            else if (c == '\r') m_out << "\\r";
+            else m_out << c;
+        }
+        m_out << "\"\n";
+    };
+    auto emitSecOffset = [&](const std::string& sym) {
+        if (m_target.isWindows()) {
+            m_out << "  .secrel32 " << sym << "\n";
+        } else {
+            m_out << "  .long " << sym << "\n";
+        }
+    };
+    auto emitSlebExprBytes = [&](int64_t val, std::vector<uint8_t>& out) {
+        bool more = true;
+        while (more) {
+            uint8_t b = static_cast<uint8_t>(val & 0x7f);
+            val >>= 7;
+            bool signBit = (b & 0x40) != 0;
+            if ((val == 0 && !signBit) || (val == -1 && signBit)) {
+                more = false;
+            } else {
+                b |= 0x80;
+            }
+            out.push_back(b);
+        }
+    };
+    auto getDwarfTypeLabel = [](const std::shared_ptr<Type>& ty) -> const char* {
+        if (!ty) return ".Ldt_i64";
+        if (ty->isBoolean()) return ".Ldt_bool";
+        if (ty->isF32()) return ".Ldt_f32";
+        if (ty->isF64()) return ".Ldt_f64";
+        if (ty->isU8()) return ".Ldt_u8";
+        if (ty->isU16()) return ".Ldt_u16";
+        if (ty->isI32()) return ".Ldt_i32";
+        if (ty->isU32()) return ".Ldt_u32";
+        if (ty->isU64()) return ".Ldt_u64";
+        if (ty->isString()) return ".Ldt_cstr";
+        if (ty->isPointer() || ty->isRc() || ty->isArc() || ty->isBox() || ty->isArena()) {
+            return ".Ldt_ptr";
+        }
+        return ".Ldt_i64";
+    };
+
+    std::string mainSource = "unknown.sph";
+    if (!module.getSourceFiles().empty()) {
+        auto it1 = module.getSourceFiles().find(1);
+        mainSource = (it1 != module.getSourceFiles().end())
+            ? it1->second
+            : module.getSourceFiles().begin()->second;
+        for (char& c : mainSource) {
+            if (c == '\\') c = '/';
+        }
+    }
+
+    if (m_target.isWindows()) {
+        m_out << ".section .debug_abbrev,\"dr\"\n";
+    } else if (m_target.isMacOS()) {
+        m_out << ".section __DWARF,__debug_abbrev,regular,debug\n";
+    } else {
+        m_out << ".section .debug_abbrev,\"\",@progbits\n";
+    }
+    m_out << ".Ldebug_abbrev0:\n";
+    // Abbrev 1: DW_TAG_compile_unit (with optional DW_AT_stmt_list)
+    m_out << "  .uleb128 1\n  .uleb128 0x11\n  .byte 1\n";
+    m_out << "  .uleb128 0x13\n  .uleb128 0x05\n"; // DW_AT_language, DW_FORM_data2
+    m_out << "  .uleb128 0x25\n  .uleb128 0x08\n"; // DW_AT_producer, DW_FORM_string
+    m_out << "  .uleb128 0x03\n  .uleb128 0x08\n"; // DW_AT_name, DW_FORM_string
+    m_out << "  .uleb128 0x11\n  .uleb128 0x01\n"; // DW_AT_low_pc, DW_FORM_addr
+    m_out << "  .uleb128 0x12\n  .uleb128 0x07\n"; // DW_AT_high_pc, DW_FORM_data8
+    if (m_emittedAnyLoc) {
+        m_out << "  .uleb128 0x10\n  .uleb128 0x17\n"; // DW_AT_stmt_list, DW_FORM_sec_offset
+    }
+    m_out << "  .byte 0, 0\n";
+
+    // Abbrev 2: DW_TAG_base_type
+    m_out << "  .uleb128 2\n  .uleb128 0x24\n  .byte 0\n";
+    m_out << "  .uleb128 0x03\n  .uleb128 0x08\n"; // DW_AT_name
+    m_out << "  .uleb128 0x3e\n  .uleb128 0x0b\n"; // DW_AT_encoding, DW_FORM_data1
+    m_out << "  .uleb128 0x0b\n  .uleb128 0x0b\n"; // DW_AT_byte_size, DW_FORM_data1
+    m_out << "  .byte 0, 0\n";
+
+    // Abbrev 3: DW_TAG_pointer_type (void*)
+    m_out << "  .uleb128 3\n  .uleb128 0x0f\n  .byte 0\n";
+    m_out << "  .uleb128 0x0b\n  .uleb128 0x0b\n"; // DW_AT_byte_size
+    m_out << "  .byte 0, 0\n";
+
+    // Abbrev 4: DW_TAG_pointer_type (typed, e.g. char*)
+    m_out << "  .uleb128 4\n  .uleb128 0x0f\n  .byte 0\n";
+    m_out << "  .uleb128 0x0b\n  .uleb128 0x0b\n"; // DW_AT_byte_size
+    m_out << "  .uleb128 0x49\n  .uleb128 0x13\n"; // DW_AT_type, DW_FORM_ref4
+    m_out << "  .byte 0, 0\n";
+
+    // Abbrev 5: DW_TAG_subprogram (has return type + children)
+    m_out << "  .uleb128 5\n  .uleb128 0x2e\n  .byte 1\n";
+    m_out << "  .uleb128 0x03\n  .uleb128 0x08\n"; // DW_AT_name
+    m_out << "  .uleb128 0x3a\n  .uleb128 0x06\n"; // DW_AT_decl_file, DW_FORM_data4
+    m_out << "  .uleb128 0x3b\n  .uleb128 0x06\n"; // DW_AT_decl_line, DW_FORM_data4
+    m_out << "  .uleb128 0x49\n  .uleb128 0x13\n"; // DW_AT_type, DW_FORM_ref4
+    m_out << "  .uleb128 0x11\n  .uleb128 0x01\n"; // DW_AT_low_pc, DW_FORM_addr
+    m_out << "  .uleb128 0x12\n  .uleb128 0x07\n"; // DW_AT_high_pc, DW_FORM_data8
+    m_out << "  .uleb128 0x40\n  .uleb128 0x18\n"; // DW_AT_frame_base, DW_FORM_exprloc
+    m_out << "  .uleb128 0x3f\n  .uleb128 0x0c\n"; // DW_AT_external, DW_FORM_flag
+    m_out << "  .byte 0, 0\n";
+
+    // Abbrev 6: DW_TAG_subprogram (void + children)
+    m_out << "  .uleb128 6\n  .uleb128 0x2e\n  .byte 1\n";
+    m_out << "  .uleb128 0x03\n  .uleb128 0x08\n"; // DW_AT_name
+    m_out << "  .uleb128 0x3a\n  .uleb128 0x06\n"; // DW_AT_decl_file
+    m_out << "  .uleb128 0x3b\n  .uleb128 0x06\n"; // DW_AT_decl_line
+    m_out << "  .uleb128 0x11\n  .uleb128 0x01\n"; // DW_AT_low_pc
+    m_out << "  .uleb128 0x12\n  .uleb128 0x07\n"; // DW_AT_high_pc
+    m_out << "  .uleb128 0x40\n  .uleb128 0x18\n"; // DW_AT_frame_base
+    m_out << "  .uleb128 0x3f\n  .uleb128 0x0c\n"; // DW_AT_external
+    m_out << "  .byte 0, 0\n";
+
+    // Abbrev 7: DW_TAG_formal_parameter
+    m_out << "  .uleb128 7\n  .uleb128 0x05\n  .byte 0\n";
+    m_out << "  .uleb128 0x03\n  .uleb128 0x08\n"; // DW_AT_name
+    m_out << "  .uleb128 0x3a\n  .uleb128 0x06\n"; // DW_AT_decl_file
+    m_out << "  .uleb128 0x3b\n  .uleb128 0x06\n"; // DW_AT_decl_line
+    m_out << "  .uleb128 0x49\n  .uleb128 0x13\n"; // DW_AT_type
+    m_out << "  .uleb128 0x02\n  .uleb128 0x18\n"; // DW_AT_location, DW_FORM_exprloc
+    m_out << "  .byte 0, 0\n";
+
+    // Abbrev 8: DW_TAG_variable
+    m_out << "  .uleb128 8\n  .uleb128 0x34\n  .byte 0\n";
+    m_out << "  .uleb128 0x03\n  .uleb128 0x08\n"; // DW_AT_name
+    m_out << "  .uleb128 0x3a\n  .uleb128 0x06\n"; // DW_AT_decl_file
+    m_out << "  .uleb128 0x3b\n  .uleb128 0x06\n"; // DW_AT_decl_line
+    m_out << "  .uleb128 0x49\n  .uleb128 0x13\n"; // DW_AT_type
+    m_out << "  .uleb128 0x02\n  .uleb128 0x18\n"; // DW_AT_location, DW_FORM_exprloc
+    m_out << "  .byte 0, 0\n";
+    m_out << "  .byte 0\n";
+
+    if (m_target.isWindows()) {
+        m_out << ".section .debug_info,\"dr\"\n";
+    } else if (m_target.isMacOS()) {
+        m_out << ".section __DWARF,__debug_info,regular,debug\n";
+    } else {
+        m_out << ".section .debug_info,\"\",@progbits\n";
+    }
+    m_out << ".Ldebug_info0:\n";
+    m_out << "  .long .Ldebug_info_end - .Ldebug_info_start\n";
+    m_out << ".Ldebug_info_start:\n";
+    m_out << "  .short 4\n";
+    emitSecOffset(".Ldebug_abbrev0");
+    m_out << "  .byte 8\n";
+
+    // CU DIE
+    m_out << "  .uleb128 1\n";
+    m_out << "  .short 0x000c\n";
+    emitEscapedAsciz("SantientPHP Compiler (sphc)");
+    emitEscapedAsciz(mainSource);
+    m_out << "  .quad .Ldebug_text_begin\n";
+    m_out << "  .quad .Ldebug_text_end - .Ldebug_text_begin\n";
+    if (m_emittedAnyLoc) {
+        emitSecOffset(".debug_line");
+    }
+
+    auto emitBaseType = [&](const char* lbl, const char* name, int encoding, int size) {
+        m_out << lbl << ":\n  .uleb128 2\n";
+        emitEscapedAsciz(name);
+        m_out << "  .byte " << encoding << "\n  .byte " << size << "\n";
+    };
+    emitBaseType(".Ldt_i64", "i64", 5, 8);
+    emitBaseType(".Ldt_i32", "i32", 5, 4);
+    emitBaseType(".Ldt_i16", "i16", 5, 2);
+    emitBaseType(".Ldt_i8",  "i8",  5, 1);
+    emitBaseType(".Ldt_u64", "u64", 7, 8);
+    emitBaseType(".Ldt_u32", "u32", 7, 4);
+    emitBaseType(".Ldt_u16", "u16", 7, 2);
+    emitBaseType(".Ldt_u8",  "u8",  7, 1);
+    emitBaseType(".Ldt_bool", "bool", 2, 1);
+    emitBaseType(".Ldt_f64", "f64", 4, 8);
+    emitBaseType(".Ldt_f32", "f32", 4, 4);
+    emitBaseType(".Ldt_char", "char", 6, 1);
+    m_out << ".Ldt_ptr:\n  .uleb128 3\n  .byte 8\n";
+    m_out << ".Ldt_cstr:\n  .uleb128 4\n  .byte 8\n  .long .Ldt_char - .Ldebug_info0\n";
+
+    for (const auto& df : m_debugFunctions) {
+        bool hasRet = df.returnType && !df.returnType->isVoid();
+        m_out << "  .uleb128 " << (hasRet ? 5 : 6) << "\n";
+        emitEscapedAsciz(df.name);
+        m_out << "  .long " << df.declFile << "\n";
+        m_out << "  .long " << df.declLine << "\n";
+        if (hasRet) {
+            m_out << "  .long " << getDwarfTypeLabel(df.returnType) << " - .Ldebug_info0\n";
+        }
+        m_out << "  .quad " << df.name << "\n";
+        m_out << "  .quad " << df.endLabel << " - " << df.name << "\n";
+        // DW_AT_frame_base: DW_OP_reg6 (rbp)
+        m_out << "  .uleb128 1\n  .byte 0x56\n";
+        m_out << "  .byte 1\n";
+
+        for (const auto& dv : df.vars) {
+            m_out << "  .uleb128 " << (dv.isParam ? 7 : 8) << "\n";
+            emitEscapedAsciz(dv.name);
+            m_out << "  .long " << dv.declFile << "\n";
+            m_out << "  .long " << dv.declLine << "\n";
+            m_out << "  .long " << getDwarfTypeLabel(dv.type) << " - .Ldebug_info0\n";
+
+            std::vector<uint8_t> locExpr;
+            if (dv.inReg && dv.dwarfReg >= 0 && dv.dwarfReg < 32) {
+                locExpr.push_back(static_cast<uint8_t>(0x50 + dv.dwarfReg));
+            } else {
+                locExpr.push_back(0x76); // DW_OP_breg6 (rbp + sleb128)
+                emitSlebExprBytes(-static_cast<int64_t>(dv.frameOffset), locExpr);
+            }
+            m_out << "  .uleb128 " << locExpr.size() << "\n";
+            for (uint8_t b : locExpr) {
+                m_out << "  .byte " << static_cast<int>(b) << "\n";
+            }
+        }
+        m_out << "  .byte 0\n"; // end subprogram children
+    }
+
+    m_out << "  .byte 0\n"; // end CU children
+    m_out << ".Ldebug_info_end:\n";
 }
 
 } // namespace sph

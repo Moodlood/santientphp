@@ -73,6 +73,26 @@ private:
     void emitParallelPhiCopies(const IRBasicBlock& target, const IRBasicBlock& fromBlock);
     std::string getLabel(const IRBasicBlock& bb, const IRFunction& fn) const;
     void emitEpilogue(const IRFunction& fn);
+    void emitDwarfDebugInfo(const IRModule& module);
+
+    struct DebugVarInfo {
+        std::string name;
+        std::shared_ptr<Type> type;
+        bool isParam = false;
+        bool inReg = false;
+        int32_t frameOffset = 0;
+        int dwarfReg = -1;
+        uint32_t declFile = 1;
+        uint32_t declLine = 0;
+    };
+    struct DebugFunctionInfo {
+        std::string name;
+        std::string endLabel;
+        uint32_t declFile = 1;
+        uint32_t declLine = 0;
+        std::shared_ptr<Type> returnType;
+        std::vector<DebugVarInfo> vars;
+    };
 
     std::ostream& m_out;
     std::ostream* m_pOut;
@@ -95,7 +115,9 @@ private:
     int32_t m_currentFnSretSize = 0;
     int32_t m_tcoScratchOffset = 0;
     bool m_debugInfo = false;
+    bool m_emittedAnyLoc = false;
     SourceLocation m_lastEmittedLoc;
+    std::vector<DebugFunctionInfo> m_debugFunctions;
 };
 
 } // namespace sph

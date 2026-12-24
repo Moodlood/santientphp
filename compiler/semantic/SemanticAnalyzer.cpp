@@ -1837,6 +1837,28 @@ void SemanticAnalyzer::visit(AssignExpr& node) {
             Symbol* s = m_currentScope->lookup(varExpr->getName());
             if (s && s->type) m_expectedType = s->type;
         }
+    } else if (dynamic_cast<IndexExpr*>(&node.getTarget()) ||
+               dynamic_cast<MemberAccessExpr*>(&node.getTarget())) {
+        const ExprAST* root = &node.getTarget();
+        while (root) {
+            if (const auto* idx = dynamic_cast<const IndexExpr*>(root)) {
+                root = &idx->getBase();
+            } else if (const auto* mem = dynamic_cast<const MemberAccessExpr*>(root)) {
+                root = &mem->getBase();
+            } else {
+                break;
+            }
+        }
+        if (const auto* rootVar = dynamic_cast<const VariableExpr*>(root)) {
+            if (!rootVar->getName().empty() && rootVar->getName()[0] == '$') {
+                m_expectedType = Type::getDynamic();
+            } else {
+                Symbol* s = m_currentScope->lookup(rootVar->getName());
+                if (s && s->type && s->type->isDynamic()) {
+                    m_expectedType = Type::getDynamic();
+                }
+            }
+        }
     }
     node.getValue().accept(*this);
     m_expectedType = oldExpected;

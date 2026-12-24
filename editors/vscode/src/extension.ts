@@ -156,47 +156,11 @@ export async function activate(context: vscode.ExtensionContext) {
         term.sendText(`& "${activeCompiler}" run "${editor.document.fileName}"`);
     });
 
-    // 6. Command & Provider: Document Formatting
+    // 6. Command: Format (delegates to Language Server textDocument/formatting)
     const formatCmd = vscode.commands.registerCommand('santientphp.format', async () => {
         const editor = vscode.window.activeTextEditor;
         if (!editor || editor.document.languageId !== 'santientphp') return;
-
-        const activeCompiler = findCompilerBinary();
-        const filePath = editor.document.fileName;
-        if (fs.existsSync(filePath)) {
-            cp.exec(`"${activeCompiler}" fmt --stdout "${filePath}"`, (err, stdout) => {
-                if (!err && stdout) {
-                    const fullRange = new vscode.Range(
-                        editor.document.positionAt(0),
-                        editor.document.positionAt(editor.document.getText().length)
-                    );
-                    editor.edit(editBuilder => editBuilder.replace(fullRange, stdout));
-                }
-            });
-        }
-    });
-
-    // Register DocumentFormattingEditProvider
-    const formattingProvider = vscode.languages.registerDocumentFormattingEditProvider('santientphp', {
-        provideDocumentFormattingEdits(document: vscode.TextDocument): Promise<vscode.TextEdit[]> {
-            return new Promise((resolve) => {
-                const activeCompiler = findCompilerBinary();
-                const filePath = document.fileName;
-                if (!fs.existsSync(filePath)) {
-                    return resolve([]);
-                }
-                cp.exec(`"${activeCompiler}" fmt --stdout "${filePath}"`, (err, stdout) => {
-                    if (err || !stdout) {
-                        return resolve([]);
-                    }
-                    const fullRange = new vscode.Range(
-                        document.positionAt(0),
-                        document.positionAt(document.getText().length)
-                    );
-                    resolve([vscode.TextEdit.replace(fullRange, stdout)]);
-                });
-            });
-        }
+        await vscode.commands.executeCommand('editor.action.formatDocument');
     });
 
     const lintCmd = vscode.commands.registerCommand('santientphp.lint', () => {
@@ -223,6 +187,28 @@ export async function activate(context: vscode.ExtensionContext) {
         term.sendText(`& "${activeCompiler}" profile --profile-time --profile-mem "${editor.document.fileName}"`);
     });
 
+    const debugConfigProvider = vscode.debug.registerDebugConfigurationProvider('santientphp', {
+        resolveDebugConfiguration(
+            _folder: vscode.WorkspaceFolder | undefined,
+            config: vscode.DebugConfiguration
+        ): vscode.ProviderResult<vscode.DebugConfiguration> {
+            if (!config.type && !config.request && !config.name) {
+                const editor = vscode.window.activeTextEditor;
+                if (editor && editor.document.languageId === 'santientphp') {
+                    config.type = 'santientphp';
+                    config.name = 'Debug Active SantientPHP File';
+                    config.request = 'launch';
+                    config.program = '${file}';
+                    config.stopOnEntry = false;
+                }
+            }
+            if (!config.compilerPath) {
+                config.compilerPath = findCompilerBinary();
+            }
+            return config;
+        }
+    });
+
     const debugFactory = vscode.debug.registerDebugAdapterDescriptorFactory('santientphp', {
         createDebugAdapterDescriptor(): vscode.ProviderResult<vscode.DebugAdapterDescriptor> {
             return new vscode.DebugAdapterExecutable(findCompilerBinary(), ['dap']);
@@ -237,7 +223,7 @@ export async function activate(context: vscode.ExtensionContext) {
         formatCmd,
         lintCmd,
         profileCmd,
-        formattingProvider,
+        debugConfigProvider,
         debugFactory
     );
 }

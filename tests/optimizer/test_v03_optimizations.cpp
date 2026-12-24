@@ -273,3 +273,79 @@ TEST_CASE("Codegen v0.3: X86_64 shrink-wrapping emits leaf fast-path before prol
     CHECK(asmOut.find("* 4]") != std::string::npos);
 }
 
+TEST_CASE("Optimizer v0.3: ArcRcElision, LoopVectorize bounds, TailCall side-effect guards, and -O3 VerifyEachPass") {
+    // 1. Intervening unmatched RcRelease clears retain stack (prevents premature drop)
+    {
+        auto fn = std::make_unique<IRFunction>("rc_alias_barrier", Type::getVoid());
+        auto rcTy = RcType::get(Type::getI32());
+        auto p = std::make_shared<IRParameter>(rcTy, "%p", 0);
+        auto q = std::make_shared<IRParameter>(rcTy, "%q", 1);
+        IRBasicBlock* bb = fn->createBlock("entry");
+        bb->appendInstruction(std::make_shared<RcRetainInst>(p));
+        bb->appendInstruction(std::make_shared<RcReleaseInst>(q));
+        bb->appendInstruction(std::make_shared<RcReleaseInst>(p));
+        bb->appendInstruction(std::make_shared<RetInst>());
+
+        ArcRcElisionPass pass;
+        CHECK(!pass.runOnFunction(*fn));
+        CHECK_EQ(bb->getInstructions().size(), 4u);
+    }
+
+    // 2. TailCallPass must NOT rewrite additive recursion containing side-effecting calls
+    {
+        std::string code =
+            "<?php\n"
+            "extern \"C\" fn sph_println_i32(x: i32): void;\n"
+            "fn noisy_sum(n: i32): i32 {\n"
+            "    if (n <= 0) { return 0; }\n"
+            "    sph_println_i32(n);\n"
+            "    return n + noisy_sum(n - 1);\n"
+            "}\n";
+        auto mod = buildTestIR(code, false);
+        CHECK(mod != nullptr);
+        if (mod) {
+            auto pm = PassManager::createForLevel(OptimizationLevel::O2);
+            pm.setVerifyEachPass(true);
+            pm.run(*mod);
+            CHECK(!pm.hasVerificationErrors());
+        }
+    }
+
+    // 3. Full -O3 pipeline with VerifyEachPass (and def-use cache verification) over vectorizable,
+    //    negative-bound, remainder, and bounds-checked loops
+    {
+        std::string code =
+            "<?php\n"
+            "fn sum_slice_checked(p: *i32, n: i32): i32 {\n"
+            "    mut acc: i32 = 0;\n"
+            "    mut i: i32 = 0;\n"
+            "    unsafe {\n"
+            "        while (i < n) {\n"
+            "            acc = acc + *(p + (i as i64));\n"
+            "            i = i + 1;\n"
+            "        }\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n"
+            "fn checked_arr(len: i32): i32 {\n"
+            "    let arr: [i32; 7] = [1, 2, 3, 4, 5, 6, 7];\n"
+            "    mut acc: i32 = 0;\n"
+            "    mut i: i32 = 0;\n"
+            "    while (i < len) {\n"
+            "        if (i < 7) { acc = acc + arr[i]; }\n"
+            "        i = i + 1;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n";
+        auto mod = buildTestIR(code, true);
+        CHECK(mod != nullptr);
+        if (mod) {
+            auto pm = PassManager::createForLevel(OptimizationLevel::O3);
+            pm.setVerifyEachPass(true);
+            pm.run(*mod);
+            CHECK(!pm.hasVerificationErrors());
+        }
+    }
+}
+
+
