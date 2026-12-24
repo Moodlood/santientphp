@@ -488,7 +488,7 @@ std::string DapServer::sendMiCommand(const std::string& miCmd, uint32_t timeoutM
     DWORD written = 0;
     WriteFile(m_mi->childInWrite, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
 #else
-    (void)write(m_mi->toChild[1], line.data(), line.size());
+    if (write(m_mi->toChild[1], line.data(), line.size()) < 0) {}
 #endif
     return readMiUntil(false, timeoutMs);
 }
@@ -500,7 +500,7 @@ std::string DapServer::runMiExecAndWait(const std::string& miCmd, uint32_t timeo
     DWORD written = 0;
     WriteFile(m_mi->childInWrite, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
 #else
-    (void)write(m_mi->toChild[1], line.data(), line.size());
+    if (write(m_mi->toChild[1], line.data(), line.size()) < 0) {}
 #endif
     return readMiUntil(true, timeoutMs);
 }

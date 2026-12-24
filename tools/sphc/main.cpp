@@ -696,7 +696,7 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
 #endif
     );
     std::filesystem::path codePath = target.isCrossCompileFromHost()
-        ? (srcPath.stem().string() + (effectiveLlvm ? ".ll" : ".s"))
+        ? std::filesystem::path(srcPath.stem().string() + (effectiveLlvm ? ".ll" : ".s"))
         : (std::filesystem::temp_directory_path() / (srcPath.stem().string() + "_" + pidTag + (effectiveLlvm ? ".ll" : ".s")));
     std::filesystem::path tempObjPath;
 

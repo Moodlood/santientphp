@@ -900,7 +900,13 @@ static void* sph_alloc_impl(int64_t size, int track_stats) {
         sph_panic("sph_alloc: negative allocation size");
     }
     if (size == 0) size = 1;
-    if ((uint64_t)size > (uint64_t)(SIZE_MAX - sizeof(sph_large_block))) {
+    uint64_t max_single_alloc = (uint64_t)(SIZE_MAX - sizeof(sph_large_block));
+#if defined(UINTPTR_MAX) && defined(UINT64_MAX) && (UINTPTR_MAX == UINT64_MAX)
+    if (max_single_alloc > (UINT64_C(1) << 38)) {
+        max_single_alloc = (UINT64_C(1) << 38);
+    }
+#endif
+    if ((uint64_t)size > max_single_alloc) {
         sph_panic("sph_alloc: allocation size overflow");
     }
 
