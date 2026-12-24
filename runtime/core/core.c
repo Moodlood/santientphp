@@ -76,13 +76,16 @@ void sph_println_str_slice(const char* ptr, int64_t len) {
 // Multi-Tier Thread-Local Slab Allocator (32B..512B) + Cross-Thread Reclamation
 // ============================================================================
 
-#define SPH_SLAB_MAGIC        0x53504853U // "SPHS"
-#define SPH_SLAB_FREED_MAGIC  0x44454144U // "DEAD"
-#define SPH_LARGE_MAGIC       0x4C415247U // "LARG"
-#define SPH_LARGE_FREED_MAGIC 0x4C444541U // "LDEA"
-#define SPH_SLAB_NUM_TIERS    5
+#define SPH_SLAB_MAGIC          0x53504853U // "SPHS"
+#define SPH_SLAB_FREED_MAGIC    0x44454144U // "DEAD"
+#define SPH_LARGE_MAGIC         0x4C415247U // "LARG"
+#define SPH_LARGE_FREED_MAGIC   0x4C444541U // "LDEA"
+#define SPH_SLAB_UNTRACKED_FLAG 0x80000000U
+#define SPH_SLAB_NUM_TIERS      5
 #define SPH_SLAB_MAX_PAYLOAD  512
 #define SPH_SLAB_CHUNK_CAPACITY 65536
+#define SPH_QUARANTINE_SLOTS  64
+#define SPH_PROFILE_SITE_BUCKETS 128
 
 static const uint32_t SPH_SLAB_TIER_SIZES[SPH_SLAB_NUM_TIERS] = {32, 64, 128, 256, 512};
 
@@ -93,15 +96,16 @@ typedef struct sph_slab_block {
     uint32_t magic;
     uint32_t size;
     uint32_t tier;
-    uint32_t _pad;
+    uint32_t cookie;
     struct sph_slab_block* next;
     struct sph_slab_chunk* chunk;
 } sph_slab_block; // 32 bytes (16-byte aligned user payload)
 
 typedef struct sph_large_block {
     uint32_t magic;
-    uint32_t size;
-    uint64_t _pad[3];
+    uint32_t cookie;
+    uint64_t size;
+    uint64_t _pad[2];
 } sph_large_block; // 32 bytes (exact offset parity with sph_slab_block)
 
 _Static_assert(sizeof(sph_slab_block) == 32, "sph_slab_block must be 32 bytes");
@@ -109,18 +113,21 @@ _Static_assert(sizeof(sph_large_block) == 32, "sph_large_block must be 32 bytes"
 
 typedef struct sph_slab_chunk {
     struct sph_slab_chunk* next;
-    sph_slab_block* remote_free;        // Atomic lock-free list for cross-thread frees
+    sph_slab_block* remote_free;         // Protected by remote_lock when owner != NULL
     struct sph_slab_thread_cache* owner; // Atomic: cleared to NULL on owner thread exit
-    int64_t ref_count;                  // Atomic: 1 owner handle + live allocated blocks
+    int64_t owner_allocs;                // Owner-thread non-atomic counter
+    int64_t owner_frees;                 // Owner-thread non-atomic counter
+    int64_t remote_freed_count;          // Atomic mirror of remote_freed_locked for fast owner check
+    int64_t remote_freed_locked;         // Protected by remote_lock
+    int64_t orphan_live;                 // Protected by remote_lock once owner == NULL
+    volatile int remote_lock;            // Touched ONLY on cross-thread free and thread exit
     uint32_t tier;
-    uint32_t _pad;
-    uint64_t _pad2;
-    uint8_t memory[SPH_SLAB_CHUNK_CAPACITY - 48];
+    uint64_t _pad_align;
+    uint8_t memory[SPH_SLAB_CHUNK_CAPACITY - 80];
 } sph_slab_chunk;
 
-/* Compile-time check: sph_slab_chunk.memory must start at byte 48 (16-byte aligned).
-   Use a typedef-based assertion that works on all C11+ GCC versions. */
-typedef char sph_check_chunk_offset_[(offsetof(sph_slab_chunk, memory) == 48) ? 1 : -1];
+/* Compile-time check: sph_slab_chunk.memory must start at byte 80 (16-byte aligned). */
+typedef char sph_check_chunk_offset_[(offsetof(sph_slab_chunk, memory) == 80) ? 1 : -1];
 
 typedef struct sph_slab_tier_cache {
     sph_slab_block* free_pool;
@@ -128,6 +135,7 @@ typedef struct sph_slab_tier_cache {
     uint8_t* limit;
     sph_slab_chunk* current_chunk;
     sph_slab_chunk* chunk_head;
+    size_t chunk_count;
 } sph_slab_tier_cache;
 
 #define SPH_FREED_HISTORY_SIZE 512
@@ -147,11 +155,154 @@ typedef struct sph_slab_thread_cache {
     sph_str_cache_entry str_cache[SPH_STR_CACHE_SIZE];
     sph_str_cache_entry str_mru;
     sph_exception_state exc_state;
+    int64_t local_alloc_count;
+    int64_t local_free_count;
+    int64_t local_current_bytes;
+    int64_t local_peak_bytes;
+    uint64_t local_tier_hits[SPH_SLAB_NUM_TIERS];
+    uint64_t local_large_hits;
+    struct sph_slab_thread_cache* active_prev;
+    struct sph_slab_thread_cache* active_next;
 } sph_slab_thread_cache;
+
+static volatile int g_tc_registry_lock = 0;
+static sph_slab_thread_cache* g_active_tc_head = NULL;
+static int64_t g_retired_alloc_count = 0;
+static int64_t g_retired_free_count = 0;
+static int64_t g_retired_current_bytes = 0;
+static int64_t g_global_peak_bytes = 0;
+static uint64_t g_retired_tier_hits[SPH_SLAB_NUM_TIERS] = {0};
+static uint64_t g_retired_large_hits = 0;
+
+static uint64_t g_heap_cookie_secret = 0;
+static volatile int g_heap_cookie_init = 0;
+
+static inline void sph_tc_lock(void) {
+    while (__atomic_exchange_n(&g_tc_registry_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+}
+
+static inline void sph_tc_unlock(void) {
+    __atomic_store_n(&g_tc_registry_lock, 0, __ATOMIC_RELEASE);
+}
+
+static inline void sph_chunk_lock(sph_slab_chunk* c) {
+    while (__atomic_exchange_n(&c->remote_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+}
+
+static inline void sph_chunk_unlock(sph_slab_chunk* c) {
+    __atomic_store_n(&c->remote_lock, 0, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t sph_get_heap_cookie_secret(void) {
+    if (__atomic_load_n(&g_heap_cookie_init, __ATOMIC_ACQUIRE) == 2) {
+        return (uint32_t)__atomic_load_n(&g_heap_cookie_secret, __ATOMIC_RELAXED);
+    }
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&g_heap_cookie_init, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        uint64_t s = ((uint64_t)sph_random_u32() << 32) | (uint64_t)sph_random_u32();
+        if (s == 0) s = UINT64_C(0x9e3779b97f4a7c15);
+        __atomic_store_n(&g_heap_cookie_secret, s, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_heap_cookie_init, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_heap_cookie_init, __ATOMIC_ACQUIRE) != 2) {}
+    }
+    return (uint32_t)__atomic_load_n(&g_heap_cookie_secret, __ATOMIC_RELAXED);
+}
+
+static inline uint32_t sph_compute_block_cookie(const void* blk, uint32_t magic) {
+    uintptr_t addr = (uintptr_t)blk;
+    uint32_t secret = sph_get_heap_cookie_secret();
+    return (uint32_t)((addr >> 4) ^ (addr >> 20) ^ (uint64_t)secret ^ (uint64_t)magic);
+}
+
+static inline int sph_checked_add_size(size_t a, size_t b, size_t* out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_add_overflow(a, b, out);
+#else
+    if (a > SIZE_MAX - b) return 0;
+    *out = a + b;
+    return 1;
+#endif
+}
+
+static inline int sph_checked_mul_size(size_t a, size_t b, size_t* out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
+    if (a != 0 && b > SIZE_MAX / a) return 0;
+    *out = a * b;
+    return 1;
+#endif
+}
+
+static void sph_tc_register(sph_slab_thread_cache* tc) {
+    sph_tc_lock();
+    tc->active_prev = NULL;
+    tc->active_next = g_active_tc_head;
+    if (g_active_tc_head) {
+        g_active_tc_head->active_prev = tc;
+    }
+    g_active_tc_head = tc;
+    sph_tc_unlock();
+}
+
+static void sph_tc_retire(sph_slab_thread_cache* tc) {
+    sph_tc_lock();
+    g_retired_alloc_count += __atomic_load_n(&tc->local_alloc_count, __ATOMIC_RELAXED);
+    g_retired_free_count += __atomic_load_n(&tc->local_free_count, __ATOMIC_RELAXED);
+    g_retired_current_bytes += __atomic_load_n(&tc->local_current_bytes, __ATOMIC_RELAXED);
+    int64_t lp = __atomic_load_n(&tc->local_peak_bytes, __ATOMIC_RELAXED);
+    if (lp > g_global_peak_bytes) {
+        g_global_peak_bytes = lp;
+    }
+    for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
+        g_retired_tier_hits[t] += tc->local_tier_hits[t];
+    }
+    g_retired_large_hits += tc->local_large_hits;
+    if (tc->active_prev) {
+        tc->active_prev->active_next = tc->active_next;
+    } else if (g_active_tc_head == tc) {
+        g_active_tc_head = tc->active_next;
+    }
+    if (tc->active_next) {
+        tc->active_next->active_prev = tc->active_prev;
+    }
+    tc->active_prev = NULL;
+    tc->active_next = NULL;
+    sph_tc_unlock();
+}
+
+static void sph_slab_retire_chunks(sph_slab_thread_cache* tc) {
+    for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
+        sph_slab_chunk* c = tc->tiers[t].chunk_head;
+        while (c) {
+            sph_slab_chunk* next = c->next;
+            sph_chunk_lock(c);
+            int64_t live = c->owner_allocs - c->owner_frees - c->remote_freed_locked;
+            c->orphan_live = live;
+            __atomic_store_n(&c->owner, NULL, __ATOMIC_RELEASE);
+            sph_chunk_unlock(c);
+            if (live <= 0) {
+                free(c);
+            }
+            c = next;
+        }
+        tc->tiers[t].free_pool = NULL;
+        tc->tiers[t].bump = NULL;
+        tc->tiers[t].limit = NULL;
+        tc->tiers[t].current_chunk = NULL;
+        tc->tiers[t].chunk_head = NULL;
+        tc->tiers[t].chunk_count = 0;
+    }
+}
 
 #if defined(_WIN32)
 static DWORD g_core_tls_index = TLS_OUT_OF_INDEXES;
 static DWORD g_slab_fls_index = FLS_OUT_OF_INDEXES;
+#if defined(__GNUC__) || defined(__clang__)
+static __thread sph_slab_thread_cache* t_slab_fast = NULL;
+#endif
 
 static void sph_slab_thread_cleanup(void* arg);
 
@@ -200,41 +351,49 @@ static inline void sph_slab_register_tls_destructor(sph_slab_thread_cache* tc) {
 static void sph_slab_thread_cleanup(void* arg) {
     sph_slab_thread_cache* tc = (sph_slab_thread_cache*)arg;
     if (!tc) return;
+#if defined(__GNUC__) || defined(__clang__)
+    if (t_slab_fast == tc) {
+        t_slab_fast = NULL;
+    }
+#endif
     DWORD tls_idx = __atomic_load_n(&g_core_tls_index, __ATOMIC_ACQUIRE);
     if (tls_idx != TLS_OUT_OF_INDEXES && TlsGetValue(tls_idx) == tc) {
         TlsSetValue(tls_idx, NULL);
     }
-    for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
-        sph_slab_chunk* c = tc->tiers[t].chunk_head;
-        while (c) {
-            sph_slab_chunk* next = c->next;
-            __atomic_store_n(&c->owner, NULL, __ATOMIC_RELEASE);
-            if (__atomic_fetch_sub(&c->ref_count, 1, __ATOMIC_ACQ_REL) == 1) {
-                free(c);
-            }
-            c = next;
-        }
-    }
+    sph_tc_retire(tc);
+    sph_slab_retire_chunks(tc);
     free(tc);
 }
 
 static inline sph_slab_thread_cache* sph_slab_get_tls(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return t_slab_fast;
+#else
     DWORD idx = __atomic_load_n(&g_core_tls_index, __ATOMIC_RELAXED);
     if (idx == TLS_OUT_OF_INDEXES) return NULL;
     return (sph_slab_thread_cache*)TlsGetValue(idx);
+#endif
 }
 
 static inline sph_slab_thread_cache* sph_slab_get_or_init_cache(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    sph_slab_thread_cache* tc = t_slab_fast;
+    if (tc) return tc;
+#endif
     DWORD idx = sph_ensure_win32_tls_slot();
     if (idx == TLS_OUT_OF_INDEXES) return NULL;
-    sph_slab_thread_cache* tc = (sph_slab_thread_cache*)TlsGetValue(idx);
-    if (!tc) {
-        tc = (sph_slab_thread_cache*)calloc(1, sizeof(sph_slab_thread_cache));
-        if (!tc) return NULL;
-        TlsSetValue(idx, tc);
-        sph_slab_register_tls_destructor(tc);
+    sph_slab_thread_cache* found = (sph_slab_thread_cache*)TlsGetValue(idx);
+    if (!found) {
+        found = (sph_slab_thread_cache*)calloc(1, sizeof(sph_slab_thread_cache));
+        if (!found) return NULL;
+        TlsSetValue(idx, found);
+        sph_tc_register(found);
+        sph_slab_register_tls_destructor(found);
     }
-    return tc;
+#if defined(__GNUC__) || defined(__clang__)
+    t_slab_fast = found;
+#endif
+    return found;
 }
 #else
 static __thread sph_slab_thread_cache* t_slab = NULL;
@@ -247,17 +406,8 @@ static void sph_slab_thread_cleanup(void* arg) {
     if (t_slab == tc) {
         t_slab = NULL;
     }
-    for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
-        sph_slab_chunk* c = tc->tiers[t].chunk_head;
-        while (c) {
-            sph_slab_chunk* next = c->next;
-            __atomic_store_n(&c->owner, NULL, __ATOMIC_RELEASE);
-            if (__atomic_fetch_sub(&c->ref_count, 1, __ATOMIC_ACQ_REL) == 1) {
-                free(c);
-            }
-            c = next;
-        }
-    }
+    sph_tc_retire(tc);
+    sph_slab_retire_chunks(tc);
     free(tc);
 }
 
@@ -275,6 +425,7 @@ static inline sph_slab_thread_cache* sph_slab_get_or_init_cache(void) {
         tc = (sph_slab_thread_cache*)calloc(1, sizeof(sph_slab_thread_cache));
         if (!tc) return NULL;
         t_slab = tc;
+        sph_tc_register(tc);
         pthread_once(&g_slab_pthread_once, sph_slab_pthread_init);
         pthread_setspecific(g_slab_pthread_key, tc);
     }
@@ -291,10 +442,50 @@ static inline int sph_slab_tier_for_size(int64_t size) {
     return -1;
 }
 
-static int64_t g_alloc_count = 0;
-static int64_t g_free_count = 0;
-static int64_t g_current_bytes = 0;
-static int64_t g_peak_bytes = 0;
+static int64_t g_fallback_alloc_count = 0;
+static int64_t g_fallback_free_count = 0;
+static int64_t g_fallback_current_bytes = 0;
+
+static void* g_quarantine_ring[SPH_QUARANTINE_SLOTS] = {0};
+static size_t g_quarantine_pos = 0;
+static volatile int g_quarantine_lock = 0;
+
+static void sph_quarantine_push(void* raw_lhdr) {
+    while (__atomic_exchange_n(&g_quarantine_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+    void* evicted = g_quarantine_ring[g_quarantine_pos];
+    g_quarantine_ring[g_quarantine_pos] = raw_lhdr;
+    g_quarantine_pos = (g_quarantine_pos + 1) % SPH_QUARANTINE_SLOTS;
+    __atomic_store_n(&g_quarantine_lock, 0, __ATOMIC_RELEASE);
+    if (evicted) {
+        free(evicted);
+    }
+}
+
+typedef struct {
+    const char* site;
+    int64_t allocs;
+    int64_t bytes;
+} sph_profile_site_entry;
+
+static int32_t g_mem_profile_enabled = 0;
+static int32_t g_mem_profile_atexit_registered = 0;
+static volatile int g_mem_profile_lock = 0;
+static sph_profile_site_entry g_mem_profile_sites[SPH_PROFILE_SITE_BUCKETS];
+
+static void sph_mem_record_site(const char* site, int64_t size) {
+    if (!__atomic_load_n(&g_mem_profile_enabled, __ATOMIC_RELAXED) || !site) return;
+    while (__atomic_exchange_n(&g_mem_profile_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+    for (size_t i = 0; i < SPH_PROFILE_SITE_BUCKETS; ++i) {
+        if (!g_mem_profile_sites[i].site || g_mem_profile_sites[i].site == site ||
+            strcmp(g_mem_profile_sites[i].site, site) == 0) {
+            g_mem_profile_sites[i].site = site;
+            g_mem_profile_sites[i].allocs++;
+            g_mem_profile_sites[i].bytes += size;
+            break;
+        }
+    }
+    __atomic_store_n(&g_mem_profile_lock, 0, __ATOMIC_RELEASE);
+}
 
 static inline size_t hash_freed_ptr(void* ptr) {
     uintptr_t v = (uintptr_t)ptr;
@@ -317,40 +508,95 @@ static inline void add_to_freed_history(void* ptr) {
     tc->freed_history[hash_freed_ptr(ptr)] = ptr;
 }
 
+static void sph_collect_mem_stats(int64_t* out_allocs, int64_t* out_frees,
+                                  int64_t* out_cur, int64_t* out_peak) {
+    sph_tc_lock();
+    int64_t allocs = g_retired_alloc_count + __atomic_load_n(&g_fallback_alloc_count, __ATOMIC_RELAXED);
+    int64_t frees = g_retired_free_count + __atomic_load_n(&g_fallback_free_count, __ATOMIC_RELAXED);
+    int64_t cur = g_retired_current_bytes + __atomic_load_n(&g_fallback_current_bytes, __ATOMIC_RELAXED);
+    int64_t peak = g_global_peak_bytes;
+    sph_slab_thread_cache* tc = g_active_tc_head;
+    while (tc) {
+        allocs += __atomic_load_n(&tc->local_alloc_count, __ATOMIC_RELAXED);
+        frees += __atomic_load_n(&tc->local_free_count, __ATOMIC_RELAXED);
+        cur += __atomic_load_n(&tc->local_current_bytes, __ATOMIC_RELAXED);
+        int64_t lp = __atomic_load_n(&tc->local_peak_bytes, __ATOMIC_RELAXED);
+        if (lp > peak) peak = lp;
+        tc = tc->active_next;
+    }
+    if (cur > peak) {
+        peak = cur;
+        g_global_peak_bytes = peak;
+    }
+    sph_tc_unlock();
+    if (out_allocs) *out_allocs = allocs;
+    if (out_frees) *out_frees = frees;
+    if (out_cur) *out_cur = cur;
+    if (out_peak) *out_peak = peak;
+}
+
 int64_t sph_alloc_count(void) {
-    return __atomic_load_n(&g_alloc_count, __ATOMIC_RELAXED);
+    int64_t allocs = 0;
+    sph_collect_mem_stats(&allocs, NULL, NULL, NULL);
+    return allocs;
 }
 
 int64_t sph_free_count(void) {
-    return __atomic_load_n(&g_free_count, __ATOMIC_RELAXED);
+    int64_t frees = 0;
+    sph_collect_mem_stats(NULL, &frees, NULL, NULL);
+    return frees;
 }
 
 int64_t sph_current_bytes(void) {
-    return __atomic_load_n(&g_current_bytes, __ATOMIC_RELAXED);
+    int64_t cur = 0;
+    sph_collect_mem_stats(NULL, NULL, &cur, NULL);
+    return cur;
 }
 
 int64_t sph_peak_bytes(void) {
-    return __atomic_load_n(&g_peak_bytes, __ATOMIC_RELAXED);
+    int64_t peak = 0;
+    sph_collect_mem_stats(NULL, NULL, NULL, &peak);
+    return peak;
 }
 
 void sph_mem_reset_stats(void) {
-    __atomic_store_n(&g_alloc_count, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_free_count, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_current_bytes, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_peak_bytes, 0, __ATOMIC_RELAXED);
-    sph_slab_thread_cache* tc = sph_slab_get_tls();
-    if (tc) {
+    sph_tc_lock();
+    g_retired_alloc_count = 0;
+    g_retired_free_count = 0;
+    g_retired_current_bytes = 0;
+    g_global_peak_bytes = 0;
+    for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
+        g_retired_tier_hits[t] = 0;
+    }
+    g_retired_large_hits = 0;
+    __atomic_store_n(&g_fallback_alloc_count, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fallback_free_count, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fallback_current_bytes, 0, __ATOMIC_RELAXED);
+    sph_slab_thread_cache* tc = g_active_tc_head;
+    while (tc) {
+        __atomic_store_n(&tc->local_alloc_count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&tc->local_free_count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&tc->local_current_bytes, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&tc->local_peak_bytes, 0, __ATOMIC_RELAXED);
+        for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
+            tc->local_tier_hits[t] = 0;
+        }
+        tc->local_large_hits = 0;
+        tc = tc->active_next;
+    }
+    sph_tc_unlock();
+
+    sph_slab_thread_cache* cur_tc = sph_slab_get_tls();
+    if (cur_tc) {
         for (size_t i = 0; i < SPH_FREED_HISTORY_SIZE; ++i) {
-            tc->freed_history[i] = NULL;
+            cur_tc->freed_history[i] = NULL;
         }
     }
 }
 
 void sph_mem_dump_leaks(void) {
-    int64_t allocs = sph_alloc_count();
-    int64_t frees = sph_free_count();
-    int64_t cur = sph_current_bytes();
-    int64_t peak = sph_peak_bytes();
+    int64_t allocs = 0, frees = 0, cur = 0, peak = 0;
+    sph_collect_mem_stats(&allocs, &frees, &cur, &peak);
     if (allocs > frees || cur > 0) {
         printf("[SantientPHP Memory Leak Report]\n");
         printf("  Allocations: %lld, Frees: %lld, Leaked: %lld blocks (%lld bytes)\n",
@@ -359,12 +605,83 @@ void sph_mem_dump_leaks(void) {
     }
 }
 
+void sph_mem_dump_profile(void) {
+    int64_t allocs = 0, frees = 0, cur = 0, peak = 0;
+    uint64_t tier_hits[SPH_SLAB_NUM_TIERS] = {0};
+    uint64_t large_hits = 0;
+    sph_collect_mem_stats(&allocs, &frees, &cur, &peak);
+
+    sph_tc_lock();
+    for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
+        tier_hits[t] = g_retired_tier_hits[t];
+    }
+    large_hits = g_retired_large_hits;
+    sph_slab_thread_cache* tc = g_active_tc_head;
+    while (tc) {
+        for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
+            tier_hits[t] += tc->local_tier_hits[t];
+        }
+        large_hits += tc->local_large_hits;
+        tc = tc->active_next;
+    }
+    sph_tc_unlock();
+
+    fprintf(stderr, "\n=== SantientPHP Memory Profile ===\n");
+    fprintf(stderr, "  Total Allocations : %lld\n", (long long)allocs);
+    fprintf(stderr, "  Total Frees       : %lld\n", (long long)frees);
+    fprintf(stderr, "  Live Bytes at Exit: %lld\n", (long long)cur);
+    fprintf(stderr, "  Peak Live Bytes   : %lld\n", (long long)peak);
+    fprintf(stderr, "  Slab Tiers        : 32B=%llu, 64B=%llu, 128B=%llu, 256B=%llu, 512B=%llu, Large=%llu\n",
+            (unsigned long long)tier_hits[0], (unsigned long long)tier_hits[1],
+            (unsigned long long)tier_hits[2], (unsigned long long)tier_hits[3],
+            (unsigned long long)tier_hits[4], (unsigned long long)large_hits);
+
+    while (__atomic_exchange_n(&g_mem_profile_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+    int printedHeader = 0;
+    for (size_t i = 0; i < SPH_PROFILE_SITE_BUCKETS; ++i) {
+        if (g_mem_profile_sites[i].site) {
+            if (!printedHeader) {
+                fprintf(stderr, "  Allocation Sites:\n");
+                printedHeader = 1;
+            }
+            fprintf(stderr, "    %-36s : %8lld allocs, %10lld bytes\n",
+                    g_mem_profile_sites[i].site,
+                    (long long)g_mem_profile_sites[i].allocs,
+                    (long long)g_mem_profile_sites[i].bytes);
+        }
+    }
+    __atomic_store_n(&g_mem_profile_lock, 0, __ATOMIC_RELEASE);
+}
+
+void sph_mem_enable_profiling(int32_t enable) {
+    __atomic_store_n(&g_mem_profile_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
+    if (enable && __atomic_exchange_n(&g_mem_profile_atexit_registered, 1, __ATOMIC_ACQ_REL) == 0) {
+        atexit(sph_mem_dump_profile);
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor))
+static void sph_auto_profile_init(void) {
+    const char* env = getenv("SPH_MEM_PROFILE");
+    if (env && env[0] == '1' && env[1] == '\0') {
+        sph_mem_enable_profiling(1);
+    }
+}
+#endif
+
 int32_t sph_mem_validate_ptr(void* ptr) {
     if (!ptr || is_in_freed_history(ptr)) return 0;
     if (((uintptr_t)ptr & 0x7) != 0 || (uintptr_t)ptr < 4096) return 0;
     sph_slab_block* blk = ((sph_slab_block*)ptr) - 1;
     uint32_t magic = __atomic_load_n(&blk->magic, __ATOMIC_ACQUIRE);
-    if (magic == SPH_SLAB_MAGIC || magic == SPH_LARGE_MAGIC) return 1;
+    if (magic == SPH_SLAB_MAGIC) {
+        return blk->cookie == sph_compute_block_cookie(blk, SPH_SLAB_MAGIC) ? 1 : 0;
+    }
+    sph_large_block* lhdr = ((sph_large_block*)ptr) - 1;
+    if (magic == SPH_LARGE_MAGIC) {
+        return lhdr->cookie == sph_compute_block_cookie(lhdr, SPH_LARGE_MAGIC) ? 1 : 0;
+    }
     return 0;
 }
 
@@ -388,27 +705,105 @@ void sph_swap_exception_state(sph_exception_state* target, sph_exception_state* 
     }
 }
 
-static inline void remove_from_freed_history(void* ptr) {
-    if (!ptr) return;
-    sph_slab_thread_cache* tc = sph_slab_get_tls();
-    if (!tc) return;
+static inline void remove_from_freed_history(sph_slab_thread_cache* tc, void* ptr) {
+    if (!tc || !ptr) return;
     size_t idx = hash_freed_ptr(ptr);
     if (tc->freed_history[idx] == ptr) {
         tc->freed_history[idx] = NULL;
     }
 }
 
-static inline void record_alloc_stats(void* ptr, int64_t size) {
-    remove_from_freed_history(ptr);
-    __atomic_fetch_add(&g_alloc_count, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_current_bytes, size, __ATOMIC_RELAXED);
-    int64_t cur = sph_current_bytes();
-    int64_t peak = sph_peak_bytes();
-    while (cur > peak && !__atomic_compare_exchange_n(&g_peak_bytes, &peak, cur, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+static inline void record_alloc_stats_tc(sph_slab_thread_cache* tc, void* ptr, int64_t size, int tier) {
+    if (tc) {
+        remove_from_freed_history(tc, ptr);
+        int64_t cur = tc->local_current_bytes + size;
+        tc->local_alloc_count++;
+        tc->local_current_bytes = cur;
+        if (cur > tc->local_peak_bytes) {
+            tc->local_peak_bytes = cur;
+        }
+        if (tier >= 0 && tier < SPH_SLAB_NUM_TIERS) {
+            tc->local_tier_hits[tier]++;
+        } else {
+            tc->local_large_hits++;
+        }
+        return;
+    }
+    __atomic_fetch_add(&g_fallback_alloc_count, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_fallback_current_bytes, size, __ATOMIC_RELAXED);
 }
 
-void* sph_alloc(int64_t size) {
-    if (size <= 0) size = 1;
+static void sph_slab_reclaim_empty_chunk(sph_slab_tier_cache* tcache, sph_slab_chunk* target_chunk) {
+    if (!tcache || !target_chunk || target_chunk == tcache->current_chunk || tcache->chunk_count <= 1) {
+        return;
+    }
+    sph_chunk_lock(target_chunk);
+    int64_t live = target_chunk->owner_allocs - target_chunk->owner_frees - target_chunk->remote_freed_locked;
+    if (live != 0) {
+        sph_chunk_unlock(target_chunk);
+        return;
+    }
+
+    // Drain any remaining remote_free blocks cleanly before detaching
+    target_chunk->remote_free = NULL;
+    __atomic_store_n(&target_chunk->owner, NULL, __ATOMIC_RELEASE);
+    sph_chunk_unlock(target_chunk);
+
+    // Unlink all blocks belonging to target_chunk from tcache->free_pool
+    sph_slab_block** pp = &tcache->free_pool;
+    while (*pp) {
+        sph_slab_block* cur = *pp;
+        if (cur->chunk == target_chunk) {
+            *pp = cur->next;
+        } else {
+            pp = &cur->next;
+        }
+    }
+
+    // Unlink target_chunk from chunk_head list
+    sph_slab_chunk** cp = &tcache->chunk_head;
+    while (*cp) {
+        if (*cp == target_chunk) {
+            *cp = target_chunk->next;
+            break;
+        }
+        cp = &(*cp)->next;
+    }
+    if (tcache->chunk_count > 0) {
+        tcache->chunk_count--;
+    }
+    free(target_chunk);
+}
+
+void sph_slab_trim_thread_cache(void) {
+    sph_slab_thread_cache* tc = sph_slab_get_tls();
+    if (!tc) return;
+    for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
+        sph_slab_tier_cache* tcache = &tc->tiers[t];
+        sph_slab_chunk* c = tcache->chunk_head;
+        while (c) {
+            sph_slab_chunk* next = c->next;
+            if (c != tcache->current_chunk && tcache->chunk_count > 1) {
+                int64_t remote = __atomic_load_n(&c->remote_freed_count, __ATOMIC_ACQUIRE);
+                if (c->owner_allocs - c->owner_frees - remote == 0) {
+                    sph_slab_reclaim_empty_chunk(tcache, c);
+                }
+            }
+            c = next;
+        }
+    }
+}
+
+static void* sph_alloc_impl(int64_t size, int track_stats) {
+    if (size < 0) {
+        sph_panic("sph_alloc: negative allocation size");
+    }
+    if (size == 0) size = 1;
+    if ((uint64_t)size > (uint64_t)(SIZE_MAX - sizeof(sph_large_block))) {
+        sph_panic("sph_alloc: allocation size overflow");
+    }
+
+    const uint32_t tier_flags = track_stats ? 0U : SPH_SLAB_UNTRACKED_FLAG;
     int tier = sph_slab_tier_for_size(size);
     if (tier >= 0) {
         uint32_t payload_cap = SPH_SLAB_TIER_SIZES[tier];
@@ -422,36 +817,47 @@ void* sph_alloc(int64_t size) {
                 sph_slab_block* blk = tcache->free_pool;
                 tcache->free_pool = blk->next;
                 if (blk->chunk) {
-                    __atomic_fetch_add(&blk->chunk->ref_count, 1, __ATOMIC_RELAXED);
+                    blk->chunk->owner_allocs++;
                 }
-                __atomic_store_n(&blk->magic, SPH_SLAB_MAGIC, __ATOMIC_RELEASE);
+                blk->magic = SPH_SLAB_MAGIC;
                 blk->size = (uint32_t)size;
-                blk->tier = (uint32_t)tier;
+                blk->tier = (uint32_t)tier | tier_flags;
+                blk->cookie = sph_compute_block_cookie(blk, SPH_SLAB_MAGIC);
                 void* res = (void*)(blk + 1);
-                record_alloc_stats(res, size);
+                if (track_stats) record_alloc_stats_tc(tc, res, size, tier);
+                else remove_from_freed_history(tc, res);
                 return res;
             }
 
             // Reclaim remotely freed blocks across this tier's chunks before allocating new memory
             sph_slab_chunk* rc = tcache->chunk_head;
             while (rc) {
-                sph_slab_block* batch = __atomic_exchange_n(&rc->remote_free, NULL, __ATOMIC_ACQUIRE);
-                if (batch) {
-                    sph_slab_block* tail = batch;
-                    while (tail->next) {
-                        tail = tail->next;
+                if (__atomic_load_n(&rc->remote_free, __ATOMIC_ACQUIRE) != NULL) {
+                    sph_chunk_lock(rc);
+                    sph_slab_block* batch = rc->remote_free;
+                    rc->remote_free = NULL;
+                    int64_t drained = rc->remote_freed_locked;
+                    rc->remote_freed_locked = 0;
+                    __atomic_store_n(&rc->remote_freed_count, 0, __ATOMIC_RELEASE);
+                    sph_chunk_unlock(rc);
+                    rc->owner_frees += drained;
+                    if (batch) {
+                        sph_slab_block* tail = batch;
+                        while (tail->next) {
+                            tail = tail->next;
+                        }
+                        tail->next = tcache->free_pool;
+                        tcache->free_pool = batch->next;
+                        rc->owner_allocs++;
+                        batch->magic = SPH_SLAB_MAGIC;
+                        batch->size = (uint32_t)size;
+                        batch->tier = (uint32_t)tier | tier_flags;
+                        batch->cookie = sph_compute_block_cookie(batch, SPH_SLAB_MAGIC);
+                        void* res = (void*)(batch + 1);
+                        if (track_stats) record_alloc_stats_tc(tc, res, size, tier);
+                        else remove_from_freed_history(tc, res);
+                        return res;
                     }
-                    tail->next = tcache->free_pool;
-                    tcache->free_pool = batch->next;
-                    if (batch->chunk) {
-                        __atomic_fetch_add(&batch->chunk->ref_count, 1, __ATOMIC_RELAXED);
-                    }
-                    __atomic_store_n(&batch->magic, SPH_SLAB_MAGIC, __ATOMIC_RELEASE);
-                    batch->size = (uint32_t)size;
-                    batch->tier = (uint32_t)tier;
-                    void* res = (void*)(batch + 1);
-                    record_alloc_stats(res, size);
-                    return res;
                 }
                 rc = rc->next;
             }
@@ -461,67 +867,93 @@ void* sph_alloc(int64_t size) {
                 tcache->bump += block_stride;
                 blk->chunk = tcache->current_chunk;
                 if (blk->chunk) {
-                    __atomic_fetch_add(&blk->chunk->ref_count, 1, __ATOMIC_RELAXED);
+                    blk->chunk->owner_allocs++;
                 }
-                __atomic_store_n(&blk->magic, SPH_SLAB_MAGIC, __ATOMIC_RELEASE);
+                blk->magic = SPH_SLAB_MAGIC;
                 blk->size = (uint32_t)size;
-                blk->tier = (uint32_t)tier;
+                blk->tier = (uint32_t)tier | tier_flags;
+                blk->cookie = sph_compute_block_cookie(blk, SPH_SLAB_MAGIC);
                 void* res = (void*)(blk + 1);
-                record_alloc_stats(res, size);
+                if (track_stats) record_alloc_stats_tc(tc, res, size, tier);
+                else remove_from_freed_history(tc, res);
                 return res;
             }
 
             sph_slab_chunk* new_chunk = (sph_slab_chunk*)malloc(sizeof(sph_slab_chunk));
             if (new_chunk) {
                 new_chunk->next = tcache->chunk_head;
-                __atomic_store_n(&new_chunk->remote_free, NULL, __ATOMIC_RELAXED);
-                __atomic_store_n(&new_chunk->owner, tc, __ATOMIC_RELEASE);
-                // ref_count starts at 2: 1 for owning thread handle + 1 for the returned first block
-                __atomic_store_n(&new_chunk->ref_count, 2, __ATOMIC_RELEASE);
+                new_chunk->remote_free = NULL;
+                new_chunk->owner_allocs = 1;
+                new_chunk->owner_frees = 0;
+                new_chunk->remote_freed_count = 0;
+                new_chunk->remote_freed_locked = 0;
+                new_chunk->orphan_live = 0;
+                new_chunk->remote_lock = 0;
                 new_chunk->tier = (uint32_t)tier;
-                new_chunk->_pad = 0;
-                new_chunk->_pad2 = 0;
+                __atomic_store_n(&new_chunk->owner, tc, __ATOMIC_RELEASE);
 
                 tcache->chunk_head = new_chunk;
                 tcache->current_chunk = new_chunk;
+                tcache->chunk_count++;
                 tcache->bump = new_chunk->memory + block_stride;
                 tcache->limit = new_chunk->memory + sizeof(new_chunk->memory);
 
                 sph_slab_block* blk = (sph_slab_block*)new_chunk->memory;
                 blk->chunk = new_chunk;
-                __atomic_store_n(&blk->magic, SPH_SLAB_MAGIC, __ATOMIC_RELEASE);
+                blk->magic = SPH_SLAB_MAGIC;
                 blk->size = (uint32_t)size;
-                blk->tier = (uint32_t)tier;
-                blk->_pad = 0;
+                blk->tier = (uint32_t)tier | tier_flags;
+                blk->cookie = sph_compute_block_cookie(blk, SPH_SLAB_MAGIC);
                 void* res = (void*)(blk + 1);
-                record_alloc_stats(res, size);
+                if (track_stats) record_alloc_stats_tc(tc, res, size, tier);
+                else remove_from_freed_history(tc, res);
                 return res;
             }
         }
 
         // Fallback single-block allocation
         sph_slab_block* blk = (sph_slab_block*)malloc(block_stride);
-        if (!blk) return NULL;
+        if (!blk) sph_panic("sph_alloc: out of memory");
         blk->chunk = NULL;
         blk->next = NULL;
-        __atomic_store_n(&blk->magic, SPH_SLAB_MAGIC, __ATOMIC_RELEASE);
+        blk->magic = SPH_SLAB_MAGIC;
         blk->size = (uint32_t)size;
-        blk->tier = (uint32_t)tier;
-        blk->_pad = 0;
+        blk->tier = (uint32_t)tier | tier_flags;
+        blk->cookie = sph_compute_block_cookie(blk, SPH_SLAB_MAGIC);
         void* res = (void*)(blk + 1);
-        record_alloc_stats(res, size);
+        if (track_stats) record_alloc_stats_tc(tc, res, size, tier);
+        else remove_from_freed_history(tc, res);
         return res;
     }
 
-    size_t total = sizeof(sph_large_block) + (size_t)size;
+    size_t total = 0;
+    if (!sph_checked_add_size(sizeof(sph_large_block), (size_t)size, &total)) {
+        sph_panic("sph_alloc: large allocation size overflow");
+    }
     sph_large_block* lhdr = (sph_large_block*)malloc(total);
-    if (!lhdr) return NULL;
-    __atomic_store_n(&lhdr->magic, SPH_LARGE_MAGIC, __ATOMIC_RELEASE);
-    lhdr->size = (uint32_t)size;
-    lhdr->_pad[0] = lhdr->_pad[1] = lhdr->_pad[2] = 0;
+    if (!lhdr) sph_panic("sph_alloc: out of memory");
+    lhdr->magic = SPH_LARGE_MAGIC;
+    lhdr->cookie = sph_compute_block_cookie(lhdr, SPH_LARGE_MAGIC);
+    lhdr->size = (uint64_t)size;
+    lhdr->_pad[0] = lhdr->_pad[1] = 0;
     void* res = (void*)(lhdr + 1);
-    record_alloc_stats(res, size);
+    sph_slab_thread_cache* tc = sph_slab_get_or_init_cache();
+    if (track_stats) record_alloc_stats_tc(tc, res, size, -1);
+    else remove_from_freed_history(tc, res);
     return res;
+}
+
+void* sph_alloc(int64_t size) {
+    return sph_alloc_impl(size, 1);
+}
+
+void* sph_slab_alloc_untracked(int64_t size) {
+    return sph_alloc_impl(size, 0);
+}
+
+void* sph_alloc_profiled(int64_t size, const char* site) {
+    sph_mem_record_site(site, size > 0 ? size : 1);
+    return sph_alloc(size);
 }
 
 void sph_free(void* ptr) {
@@ -540,9 +972,26 @@ void sph_free(void* ptr) {
     sph_slab_block* blk = ((sph_slab_block*)ptr) - 1;
     uint32_t magic = __atomic_load_n(&blk->magic, __ATOMIC_ACQUIRE);
     if (magic == SPH_SLAB_MAGIC) {
+        if (blk->cookie != sph_compute_block_cookie(blk, SPH_SLAB_MAGIC)) {
+            sph_panic("sph_free: corrupted slab block cookie");
+        }
+        int untracked = (blk->tier & SPH_SLAB_UNTRACKED_FLAG) != 0;
+        uint32_t t = blk->tier & ~SPH_SLAB_UNTRACKED_FLAG;
+        if (t >= SPH_SLAB_NUM_TIERS) t = 0;
+
         __atomic_store_n(&blk->magic, SPH_SLAB_FREED_MAGIC, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&g_free_count, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_sub(&g_current_bytes, (int64_t)blk->size, __ATOMIC_RELAXED);
+        blk->cookie = 0;
+
+        sph_slab_thread_cache* tc = sph_slab_get_tls();
+        if (!untracked) {
+            if (tc) {
+                tc->local_free_count++;
+                tc->local_current_bytes -= (int64_t)blk->size;
+            } else {
+                __atomic_fetch_add(&g_fallback_free_count, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_sub(&g_fallback_current_bytes, (int64_t)blk->size, __ATOMIC_RELAXED);
+            }
+        }
 
         sph_slab_chunk* chunk = blk->chunk;
         if (!chunk) {
@@ -550,24 +999,35 @@ void sph_free(void* ptr) {
             return;
         }
 
-        sph_slab_thread_cache* tc = sph_slab_get_tls();
         if (tc && __atomic_load_n(&chunk->owner, __ATOMIC_ACQUIRE) == tc) {
-            uint32_t t = blk->tier;
-            if (t >= SPH_SLAB_NUM_TIERS) t = 0;
-            blk->next = tc->tiers[t].free_pool;
-            tc->tiers[t].free_pool = blk;
-            __atomic_fetch_sub(&chunk->ref_count, 1, __ATOMIC_ACQ_REL);
+            sph_slab_tier_cache* tcache = &tc->tiers[t];
+            blk->next = tcache->free_pool;
+            tcache->free_pool = blk;
+            chunk->owner_frees++;
+            if (chunk != tcache->current_chunk && tcache->chunk_count > 1) {
+                int64_t remote = __atomic_load_n(&chunk->remote_freed_count, __ATOMIC_ACQUIRE);
+                if (chunk->owner_allocs - chunk->owner_frees - remote == 0) {
+                    sph_slab_reclaim_empty_chunk(tcache, chunk);
+                }
+            }
             return;
         }
 
-        // Cross-thread or post-owner-exit free: push lock-free to chunk's remote_free stack
-        sph_slab_block* old_head = __atomic_load_n(&chunk->remote_free, __ATOMIC_RELAXED);
-        do {
-            blk->next = old_head;
-        } while (!__atomic_compare_exchange_n(&chunk->remote_free, &old_head, blk,
-                                              1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        if (__atomic_fetch_sub(&chunk->ref_count, 1, __ATOMIC_ACQ_REL) == 1) {
-            free(chunk);
+        // Cross-thread or post-owner-exit free protected by chunk remote_lock
+        sph_chunk_lock(chunk);
+        if (__atomic_load_n(&chunk->owner, __ATOMIC_ACQUIRE) != NULL) {
+            blk->next = chunk->remote_free;
+            __atomic_store_n(&chunk->remote_free, blk, __ATOMIC_RELEASE);
+            chunk->remote_freed_locked++;
+            __atomic_store_n(&chunk->remote_freed_count, chunk->remote_freed_locked, __ATOMIC_RELEASE);
+            sph_chunk_unlock(chunk);
+        } else {
+            chunk->orphan_live--;
+            int free_now = (chunk->orphan_live <= 0);
+            sph_chunk_unlock(chunk);
+            if (free_now) {
+                free(chunk);
+            }
         }
         return;
     }
@@ -575,15 +1035,24 @@ void sph_free(void* ptr) {
         return;
     }
 
-    if (is_in_freed_history(ptr)) return;
-
     sph_large_block* lhdr = ((sph_large_block*)ptr) - 1;
     if (magic == SPH_LARGE_MAGIC) {
+        if (lhdr->cookie != sph_compute_block_cookie(lhdr, SPH_LARGE_MAGIC)) {
+            sph_panic("sph_free: corrupted large block cookie");
+        }
+        int64_t freed_sz = (int64_t)lhdr->size;
         __atomic_store_n(&lhdr->magic, SPH_LARGE_FREED_MAGIC, __ATOMIC_RELEASE);
+        lhdr->cookie = 0;
         add_to_freed_history(ptr);
-        __atomic_fetch_add(&g_free_count, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_sub(&g_current_bytes, (int64_t)lhdr->size, __ATOMIC_RELAXED);
-        free(lhdr);
+        sph_slab_thread_cache* tc = sph_slab_get_tls();
+        if (tc) {
+            tc->local_free_count++;
+            tc->local_current_bytes -= freed_sz;
+        } else {
+            __atomic_fetch_add(&g_fallback_free_count, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_sub(&g_fallback_current_bytes, freed_sz, __ATOMIC_RELAXED);
+        }
+        sph_quarantine_push(lhdr);
         return;
     }
     if (magic == SPH_LARGE_FREED_MAGIC) {
@@ -601,12 +1070,16 @@ void sph_ffi_free(void* ptr) {
 }
 
 void* sph_rc_alloc(int64_t size) {
-    if (size <= 0) size = 1;
-    size_t total_size = sizeof(sph_rc_header) + (size_t)size;
-    sph_rc_header* header = (sph_rc_header*)malloc(total_size);
+    if (size < 0) sph_panic("sph_rc_alloc: negative size");
+    if (size == 0) size = 1;
+    size_t total_size = 0;
+    if (!sph_checked_add_size(sizeof(sph_rc_header), (size_t)size, &total_size)) {
+        sph_panic("sph_rc_alloc: size overflow");
+    }
+    sph_rc_header* header = (sph_rc_header*)sph_alloc((int64_t)total_size);
     if (!header) return NULL;
     header->ref_count = 1;
-    header->_reserved = 0;
+    header->weak_count = 0;
     return (void*)(header + 1);
 }
 
@@ -620,8 +1093,8 @@ void sph_rc_release(void* ptr) {
     if (!ptr) return;
     sph_rc_header* header = ((sph_rc_header*)ptr) - 1;
     header->ref_count--;
-    if (header->ref_count <= 0) {
-        free(header);
+    if (header->ref_count <= 0 && header->weak_count <= 0) {
+        sph_free(header);
     }
 }
 
@@ -631,13 +1104,48 @@ int64_t sph_rc_count(void* ptr) {
     return header->ref_count;
 }
 
+void* sph_rc_downgrade(void* ptr) {
+    if (!ptr) return NULL;
+    sph_rc_header* header = ((sph_rc_header*)ptr) - 1;
+    if (header->ref_count <= 0) return NULL;
+    header->weak_count++;
+    return ptr;
+}
+
+void* sph_rc_upgrade(void* ptr) {
+    if (!ptr) return NULL;
+    sph_rc_header* header = ((sph_rc_header*)ptr) - 1;
+    if (header->ref_count <= 0) return NULL;
+    header->ref_count++;
+    return ptr;
+}
+
+void sph_rc_weak_release(void* ptr) {
+    if (!ptr) return;
+    sph_rc_header* header = ((sph_rc_header*)ptr) - 1;
+    header->weak_count--;
+    if (header->weak_count <= 0 && header->ref_count <= 0) {
+        sph_free(header);
+    }
+}
+
+int64_t sph_rc_weak_count(void* ptr) {
+    if (!ptr) return 0;
+    sph_rc_header* header = ((sph_rc_header*)ptr) - 1;
+    return header->weak_count;
+}
+
 void* sph_arc_alloc(int64_t size) {
-    if (size <= 0) size = 1;
-    size_t total_size = sizeof(sph_arc_header) + (size_t)size;
-    sph_arc_header* header = (sph_arc_header*)malloc(total_size);
+    if (size < 0) sph_panic("sph_arc_alloc: negative size");
+    if (size == 0) size = 1;
+    size_t total_size = 0;
+    if (!sph_checked_add_size(sizeof(sph_arc_header), (size_t)size, &total_size)) {
+        sph_panic("sph_arc_alloc: size overflow");
+    }
+    sph_arc_header* header = (sph_arc_header*)sph_alloc((int64_t)total_size);
     if (!header) return NULL;
     __atomic_store_n(&header->ref_count, 1, __ATOMIC_RELAXED);
-    header->_reserved = 0;
+    __atomic_store_n(&header->weak_count, 0, __ATOMIC_RELAXED);
     return (void*)(header + 1);
 }
 
@@ -651,7 +1159,9 @@ void sph_arc_release(void* ptr) {
     if (!ptr) return;
     sph_arc_header* header = ((sph_arc_header*)ptr) - 1;
     if (__atomic_fetch_sub(&header->ref_count, 1, __ATOMIC_ACQ_REL) == 1) {
-        free(header);
+        if (__atomic_load_n(&header->weak_count, __ATOMIC_ACQUIRE) <= 0) {
+            sph_free(header);
+        }
     }
 }
 
@@ -661,12 +1171,53 @@ int64_t sph_arc_count(void* ptr) {
     return __atomic_load_n(&header->ref_count, __ATOMIC_ACQUIRE);
 }
 
+void* sph_arc_downgrade(void* ptr) {
+    if (!ptr) return NULL;
+    sph_arc_header* header = ((sph_arc_header*)ptr) - 1;
+    if (__atomic_load_n(&header->ref_count, __ATOMIC_ACQUIRE) <= 0) return NULL;
+    __atomic_fetch_add(&header->weak_count, 1, __ATOMIC_RELAXED);
+    return ptr;
+}
+
+void* sph_arc_upgrade(void* ptr) {
+    if (!ptr) return NULL;
+    sph_arc_header* header = ((sph_arc_header*)ptr) - 1;
+    int64_t cur = __atomic_load_n(&header->ref_count, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&header->ref_count, &cur, cur + 1,
+                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return ptr;
+        }
+    }
+    return NULL;
+}
+
+void sph_arc_weak_release(void* ptr) {
+    if (!ptr) return;
+    sph_arc_header* header = ((sph_arc_header*)ptr) - 1;
+    if (__atomic_fetch_sub(&header->weak_count, 1, __ATOMIC_ACQ_REL) == 1) {
+        if (__atomic_load_n(&header->ref_count, __ATOMIC_ACQUIRE) <= 0) {
+            sph_free(header);
+        }
+    }
+}
+
+int64_t sph_arc_weak_count(void* ptr) {
+    if (!ptr) return 0;
+    sph_arc_header* header = ((sph_arc_header*)ptr) - 1;
+    return __atomic_load_n(&header->weak_count, __ATOMIC_ACQUIRE);
+}
+
 void* sph_arena_create(int64_t default_chunk_size) {
     if (default_chunk_size <= 0) default_chunk_size = 65536;
+    size_t chunk_bytes = 0;
+    if (!sph_checked_add_size(sizeof(sph_arena_chunk), (size_t)default_chunk_size, &chunk_bytes)) {
+        sph_panic("sph_arena_create: size overflow");
+    }
     sph_arena* arena = (sph_arena*)malloc(sizeof(sph_arena));
     if (!arena) return NULL;
 
-    sph_arena_chunk* chunk = (sph_arena_chunk*)malloc(sizeof(sph_arena_chunk) + (size_t)default_chunk_size);
+    sph_arena_chunk* chunk = (sph_arena_chunk*)malloc(chunk_bytes);
     if (!chunk) {
         free(arena);
         return NULL;
@@ -683,7 +1234,8 @@ void* sph_arena_create(int64_t default_chunk_size) {
 
 void* sph_arena_alloc(void* arena_ptr, int64_t size, int64_t align) {
     if (!arena_ptr) return NULL;
-    if (size <= 0) size = 1;
+    if (size < 0) sph_panic("sph_arena_alloc: negative size");
+    if (size == 0) size = 1;
     if (align <= 0) align = 8;
 
     sph_arena* arena = (sph_arena*)arena_ptr;
@@ -694,11 +1246,14 @@ void* sph_arena_alloc(void* arena_ptr, int64_t size, int64_t align) {
     uintptr_t aligned_addr = (current_addr + ((uintptr_t)align - 1)) & ~((uintptr_t)align - 1);
     int64_t padding = (int64_t)(aligned_addr - current_addr);
 
-    if (chunk->offset + padding + size <= chunk->capacity) {
+    if (size <= chunk->capacity - chunk->offset - padding) {
         chunk->offset += padding + size;
         return (void*)aligned_addr;
     }
 
+    if (size > INT64_MAX - align) {
+        sph_panic("sph_arena_alloc: size overflow");
+    }
     int64_t next_capacity = arena->default_chunk_size;
     if (size + align > next_capacity) {
         next_capacity = size + align;
@@ -708,7 +1263,11 @@ void* sph_arena_alloc(void* arena_ptr, int64_t size, int64_t align) {
         chunk = chunk->next;
         chunk->offset = 0;
     } else {
-        sph_arena_chunk* new_chunk = (sph_arena_chunk*)malloc(sizeof(sph_arena_chunk) + (size_t)next_capacity);
+        size_t chunk_bytes = 0;
+        if (!sph_checked_add_size(sizeof(sph_arena_chunk), (size_t)next_capacity, &chunk_bytes)) {
+            sph_panic("sph_arena_alloc: chunk size overflow");
+        }
+        sph_arena_chunk* new_chunk = (sph_arena_chunk*)malloc(chunk_bytes);
         if (!new_chunk) return NULL;
         new_chunk->next = NULL;
         new_chunk->capacity = next_capacity;
@@ -953,6 +1512,51 @@ char* sph_string_slice_concat(const char* a, int64_t alen, const char* b, int64_
     if (la > 0) memcpy(res, a, la);
     if (lb > 0) memcpy(res + la, b, lb);
     res[la + lb] = '\0';
+    return res;
+}
+
+char* sph_string_concat_n(int32_t count, const char** parts, const int64_t* lens) {
+    if (count <= 0 || !parts) {
+        char* empty = (char*)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    size_t total = 0;
+    size_t stackLens[16];
+    size_t* lenBuf = (count <= 16) ? stackLens : (size_t*)malloc((size_t)count * sizeof(size_t));
+    if (!lenBuf) return NULL;
+    for (int32_t i = 0; i < count; ++i) {
+        size_t l = 0;
+        if (parts[i]) {
+            if (lens && lens[i] >= 0) {
+                l = (size_t)lens[i];
+            } else {
+                l = (size_t)sph_string_len(parts[i]);
+            }
+        }
+        lenBuf[i] = l;
+        if (!sph_checked_add_size(total, l, &total)) {
+            if (lenBuf != stackLens) free(lenBuf);
+            sph_panic("sph_string_concat_n: string length overflow");
+        }
+    }
+    size_t alloc_sz = 0;
+    if (!sph_checked_add_size(total, 1, &alloc_sz)) {
+        if (lenBuf != stackLens) free(lenBuf);
+        sph_panic("sph_string_concat_n: string length overflow");
+    }
+    char* res = (char*)malloc(alloc_sz);
+    if (res) {
+        size_t pos = 0;
+        for (int32_t i = 0; i < count; ++i) {
+            if (parts[i] && lenBuf[i] > 0) {
+                memcpy(res + pos, parts[i], lenBuf[i]);
+                pos += lenBuf[i];
+            }
+        }
+        res[pos] = '\0';
+    }
+    if (lenBuf != stackLens) free(lenBuf);
     return res;
 }
 
@@ -1246,12 +1850,20 @@ int64_t sph_fmt_append_bool(uint8_t* buf, int64_t cap, int64_t len, int32_t v) {
 void* sph_vec_create(int64_t elem_size, int64_t initial_cap) {
     if (elem_size <= 0) elem_size = 8;
     if (initial_cap <= 0) initial_cap = 4;
-    sph_vec* v = (sph_vec*)malloc(sizeof(sph_vec));
+    size_t data_bytes = 0;
+    if (!sph_checked_mul_size((size_t)elem_size, (size_t)initial_cap, &data_bytes)) {
+        sph_panic("sph_vec_create: capacity overflow");
+    }
+    sph_vec* v = (sph_vec*)sph_alloc((int64_t)sizeof(sph_vec));
     if (!v) return NULL;
     v->elem_size = elem_size;
     v->len = 0;
     v->cap = initial_cap;
-    v->data = malloc((size_t)(elem_size * initial_cap));
+    v->data = malloc(data_bytes);
+    if (!v->data) {
+        sph_free(v);
+        sph_panic("sph_vec_create: out of memory");
+    }
     return (void*)v;
 }
 
@@ -1259,10 +1871,17 @@ void sph_vec_push(void* vec_ptr, const void* elem_ptr) {
     if (!vec_ptr || !elem_ptr) return;
     sph_vec* v = (sph_vec*)vec_ptr;
     if (v->len >= v->cap) {
+        if (v->cap > INT64_MAX / 2) {
+            sph_panic("sph_vec_push: capacity overflow");
+        }
         int64_t new_cap = v->cap * 2;
         if (new_cap < 4) new_cap = 4;
-        void* new_data = realloc(v->data, (size_t)(v->elem_size * new_cap));
-        if (!new_data) return;
+        size_t new_bytes = 0;
+        if (!sph_checked_mul_size((size_t)v->elem_size, (size_t)new_cap, &new_bytes)) {
+            sph_panic("sph_vec_push: allocation size overflow");
+        }
+        void* new_data = realloc(v->data, new_bytes);
+        if (!new_data) sph_panic("sph_vec_push: out of memory");
         v->data = new_data;
         v->cap = new_cap;
     }
@@ -1316,7 +1935,7 @@ void sph_vec_destroy(void* vec_ptr) {
     if (v->data) {
         free(v->data);
     }
-    free(v);
+    sph_free(v);
 }
 
 // Standard I/O, Filesystem & OS Process APIs

@@ -88,19 +88,16 @@
 
 ---
 
-## What's New in v0.2.2
+## What's New in v0.3.0
 
-SantientPHP v0.2.2 focuses on **Performance Parity, Loop-Safe Memory & Platform Completeness** while preserving strict SPHIR invariants and 100% test pass rate:
+SantientPHP v0.3.0 focuses on **Optimization, Memory Management, Security Hardening & Developer Tooling** while preserving 100% compatibility with existing features:
 
-- **Loop-Scoped Escape Analysis & Stack Slot Reuse (M1)**: Iteration-local `Box::new(...)` allocations that do not escape across backedges or calls reuse a single entry-block stack `AllocaInst`, verified with `PassManager::setVerifyEachPass(true)`.
-- **x86_64 Instruction Selection & Loop Optimization (M2)**: Added immediate operand folding (`add/sub/cmp reg, imm32`), 3-operand/scaled `lea` lowering, minimal callee-save tracking + frame-pointer omission (`-O1+`), LSRA Phi/two-address copy coalescing, Loop Strength Reduction (`StrengthReductionPass`), small-loop 4x unrolling (`LoopUnrollPass` at `-O3`), algebraic distributive factoring, and `sph_string_append` MRU fast-path.
-- **Multi-Size Slab Allocator, Cross-Thread Reclamation & `Arc<T>` (M3)**: Expanded thread-local slab tiers (`32B`-`512B`) with lock-free `remote_free` lists + TLS retirement cleanup, added thread-safe atomic `Arc<T>`, and statically rejected sharing non-atomic `Rc<T>` across `Thread::spawn`.
-- **Selective Modular Runtime Linking (M4)**: `sphc` statically analyzes SPHIR imports and links strictly needed modular archives (`libsph_core.a`, `libsph_async.a`, `libsph_compat.a`, `libsph_net.a`, `libsph_gui.a`) with `-ffunction-sections -fdata-sections` and `-s -Wl,--gc-sections`.
-- **Linux Native X11/GLX GUI Backend (M5)**: Pure `libX11` + `libGL` + `epoll`/`eventfd` GUI backend (`runtime/gui/gui_x11.c`) with zero GTK/Qt dependencies and unified `sph_gui_button_is_pushed` stdlib FFI.
-- **Sanitizer CI & Differential Fuzzing (M6)**: Added Linux `ASan+UBSan`, `TSan`, and `xvfb-run` GUI smoke jobs plus standalone/LibFuzzer differential verifier `tools/fuzz/fuzz_ir_diff.cpp` (`sph_diff_fuzz`).
-- **Tooling & Release Completeness (M7)**: Cross-file LSP `definition`, `prepareRename`/`rename`, and `signatureHelp`; `sph.lock` git commit pinning; and unified `VERSION` (`0.2.2`) across compiler, doctor, installer, and VS Code extension.
+- **Memory Management Overhaul**: Zero-atomic TLS slab fast-path with OS chunk reclamation (`sph_slab_trim_thread_cache`), slab-backed `Rc<T>`/`Arc<T>` + `Weak<T>`, 64-bit overflow-checked block headers, CSPRNG heap integrity cookies + quarantine, and lock-free MSB-tagged `SphValue` immediates.
+- **Process, Binary, Network & Supply-Chain Security**: Shell-free `CreateProcessW`/`execvp` subprocess runner, PE ASLR/DEP/NX + ELF PIE/RELRO/NX hardening, CSPRNG-seeded SipHash-2-4 runtime maps, HTTP/WebSocket CRLF & Slowloris defenses, and offline Ed25519 + SemVer `sph.lock` verification (`--pubkey=`).
+- **Compiler, SPHIR & `x86_64` Optimization**: $O(N)$ def-use index, `BoundsCheckEliminationPass`, `GVNPass`, `StringConcatOptPass` (`sph_string_append_len` / `sph_string_concat_n`), `ArcRcElisionPass`, `LoopVectorizePass`, `X86_64CodeGen` shrink-wrapping, internal 6-GPR `fastcc`, SIB memory folding, and `.sph_cache` incremental `.sphir`/`.o` caching (`--no-cache`).
+- **Developer Tooling & Stdlib Quality**: `sphc lint` (`L001`-`L008`, JSON/SARIF), `sphc profile` (`--profile-time`/`--profile-mem`, Chrome Trace), `sphc dap` (GDB MI2), LSP `references`/`codeAction`/`inlayHint`/`formatting`, VS Code `0.3.0`, and resolved fixed-Huffman DEFLATE / BMP-TGA-PNG / JSON stdlib defects (`DEF-022`, `DEF-023`).
 
-*(See [v0.2.2 Benchmark Analysis](docs/releases/v0.2.2/BENCHMARKS.md) and [v0.2.1 Release Notes](docs/release_notes/v0.2.1.md).)*
+*(Previous releases: [v0.2.2 Benchmark Analysis](docs/releases/v0.2.2/BENCHMARKS.md) and [v0.2.1 Release Notes](docs/release_notes/v0.2.1.md).)*
 ---
 
 ## Performance Benchmarks
@@ -112,10 +109,10 @@ SantientPHP is engineered for raw bare-metal execution speed. The repository inc
 
 | Benchmark | Workload / Category | SantientPHP (-O3) | C (GCC -O3) | Rust (-O3) | Go (go build) | PHP 8.2 (Zend) | SPH vs PHP | SPH vs Rust |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| [**Fibonacci (N=35)**](benchmarks/fibonacci/) | CPU / Deep Recursion | **194.71 ms** | 66.38 ms | 83.84 ms | 144.05 ms | 5,887.10 ms | **30.2x faster** | 2.3x slower |
-| [**Matrix Multi (200x200)**](benchmarks/matrix_mult/) | Arithmetic & Loops | **35.99 ms** | 19.69 ms | 24.61 ms | 36.46 ms | 1,473.41 ms | **40.9x faster** | 1.5x slower |
-| [**String Concat (50k)**](benchmarks/string_concat/) | String Manipulation | **37.62 ms** | 19.94 ms | 24.20 ms | 25.57 ms | 242.05 ms | **6.4x faster** | 1.6x slower |
-| [**Heap Alloc (1M items)**](benchmarks/memory_alloc/) | Allocator & Memory | **28.61 ms** | 20.28 ms | 27.34 ms | 26.70 ms | 844.28 ms | **29.5x faster** | 1.0x slower |
+| [**Fibonacci (N=35)**](benchmarks/fibonacci/) | CPU / Deep Recursion | **154.30 ms** | 72.32 ms | 163.84 ms | 171.91 ms | 7,840.11 ms | **50.8x faster** | **1.1x faster** |
+| [**Matrix Multi (200x200)**](benchmarks/matrix_mult/) | Arithmetic & Loops | **59.82 ms** | 23.87 ms | 24.82 ms | 37.70 ms | 1,227.27 ms | **20.5x faster** | 2.4x slower |
+| [**String Concat (50k)**](benchmarks/string_concat/) | String Manipulation | **61.89 ms** | 46.42 ms | 28.09 ms | 27.80 ms | 208.34 ms | **3.4x faster** | 2.2x slower |
+| [**Heap Alloc (1M items)**](benchmarks/memory_alloc/) | Allocator & Memory | **57.43 ms** | 23.59 ms | 28.70 ms | 29.15 ms | 693.02 ms | **12.1x faster** | 2.0x slower |
 
 *Environment: Windows x86_64. Warmed median across 5 runs. Generated automatically from `benchmarks/results.json` via `python tools/benchmarks/run_benchmarks.py --update-docs`.*
 
@@ -123,10 +120,10 @@ SantientPHP is engineered for raw bare-metal execution speed. The repository inc
 
 | Benchmark | SantientPHP Binary | Compile Time (`-O3`) | C (`gcc -O3 -s`) Binary | Rust Binary | Go Binary |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Fibonacci (N=35)** | **37.0 KB** | **633.7 ms** | 19.0 KB | 4946.0 KB | 2436.0 KB |
-| **Matrix Multi (200x200)** | **37.5 KB** | **801.4 ms** | 18.5 KB | 4946.0 KB | 2435.5 KB |
-| **String Concat (50k)** | **37.0 KB** | **820.1 ms** | 18.5 KB | 4946.8 KB | 2437.5 KB |
-| **Heap Alloc (1M items)** | **37.5 KB** | **894.4 ms** | 18.5 KB | 4946.0 KB | 2436.0 KB |
+| **Fibonacci (N=35)** | **61.5 KB** | **1849.0 ms** | 19.0 KB | 4946.0 KB | 2436.0 KB |
+| **Matrix Multi (200x200)** | **61.5 KB** | **777.0 ms** | 18.5 KB | 4946.0 KB | 2435.5 KB |
+| **String Concat (50k)** | **61.5 KB** | **739.1 ms** | 18.5 KB | 4946.8 KB | 2437.5 KB |
+| **Heap Alloc (1M items)** | **61.5 KB** | **741.5 ms** | 18.5 KB | 4946.0 KB | 2436.0 KB |
 <!-- BENCHMARKS_END -->
 
 #### Workload Implementation & Fairness Notes
@@ -152,9 +149,9 @@ python tools/benchmarks/run_benchmarks.py --update-docs
 
 Precompiled standalone binaries and the official VS Code extension are available directly from **[GitHub Releases](https://github.com/Moodlood/santientphp/releases/latest)**:
 
-- **Windows x64**: `santientphp-v0.2.2-windows-x64.zip`
-- **Linux x64**: `santientphp-v0.2.2-linux-x64.tar.gz`
-- **VS Code Extension**: `santientphp-0.2.2.vsix`
+- **Windows x64**: `santientphp-v0.3.0-windows-x64.zip`
+- **Linux x64**: `santientphp-v0.3.0-linux-x64.tar.gz`
+- **VS Code Extension**: `santientphp-0.3.0.vsix`
 
 Extract the Windows archive and run `install.bat` (or `install.ps1`) to automatically configure `sphc.exe` in your system `PATH` and register file associations.
 
@@ -206,7 +203,7 @@ To manage resources, repair, or uninstall at any time:
 ```
 
 ```text
-SantientPHP Doctor [v0.2.2]
+SantientPHP Doctor [v0.3.0]
 ===========================
   [OK] Operating System: Microsoft Windows (x86_64)
   [OK] Host C/C++ Compiler (gcc): gcc 15.2.0
@@ -429,7 +426,7 @@ The official Visual Studio Code extension is located in [editors/vscode](editors
 
 Install the packaged `.vsix` (from [GitHub Releases](https://github.com/Moodlood/santientphp/releases/latest)):
 ```powershell
-code --install-extension santientphp-0.2.2.vsix
+code --install-extension santientphp-0.3.0.vsix
 ```
 
 Or build and package from source:
@@ -437,7 +434,7 @@ Or build and package from source:
 cd editors/vscode
 npm install
 npx @vscode/vsce package
-code --install-extension santientphp-0.2.2.vsix
+code --install-extension santientphp-0.3.0.vsix
 ```
 
 ---
@@ -502,7 +499,7 @@ santientphp/
 ## Documentation Index
 
 - [Getting Started Tutorial](docs/tutorials/getting_started.md) - Build your first native app, SIMD physics, formatting, docgen.
-- [Language Specification 1.0](docs/specification/sph_1.0_spec.md) - Formal grammar, types, memory model, semantics (syntax and grammar frozen at 1.0; reference compiler implementation currently at v0.2.2).
+- [Language Specification 1.0](docs/specification/sph_1.0_spec.md) - Formal grammar, types, memory model, semantics (syntax and grammar frozen at 1.0; reference compiler implementation currently at v0.3.0).
 - [v0.2.2 Benchmark Analysis](docs/releases/v0.2.2/BENCHMARKS.md) - Loop-safe escape analysis, x86_64 instruction selection, modular linking, and benchmark results.
 - [v0.2.1 Release Notes](docs/release_notes/v0.2.1.md) - Compiler reliability, runtime hardening, and v0.2.1 benchmarks.
 - [v0.2.1 Engineering Deliverables](docs/releases/v0.2.1/) - Baseline, IR hardening, allocator hardening, and benchmark reports.
@@ -510,7 +507,7 @@ santientphp/
 - [Standard Library Reference](docs/standard_library/core.md) - Core types, atomics, coroutines, SIMD vectors, memory models.
 - [Standard Library Modules](docs/standard_library/modules.md) - Detailed API for `std/core`, `std/io`, `std/fs`, `std/collections`, `std/async`, `std/net`.
 - [Contributing Guide](CONTRIBUTING.md) - Prerequisites, build steps, coding standards, PR workflow.
-- [Public Roadmap (v0.3.0)](ROADMAP.md) - Upcoming macOS Cocoa/Metal GUI, native AArch64 codegen, package registry, and `wasm32-wasi` targets.
+- [Public Roadmap (v0.3.0+)](ROADMAP.md) - Current v0.3.0 highlights and upcoming v0.4.0 macOS Cocoa/Metal GUI, native AArch64 codegen, package registry, and `wasm32-wasi` targets.
 - [Security Policy](SECURITY.md) - Supported versions and vulnerability reporting.
 
 ---

@@ -5,6 +5,7 @@
 #include "compiler/types/Type.hpp"
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sph {
@@ -27,6 +28,7 @@ public:
         return m_blocks;
     }
     [[nodiscard]] std::vector<std::unique_ptr<IRBasicBlock>>& getBlocks() noexcept {
+        invalidateDefUse();
         return m_blocks;
     }
 
@@ -40,6 +42,14 @@ public:
     [[nodiscard]] bool isInternal() const noexcept { return m_isInternal; }
     void setInternal(bool internal) noexcept { m_isInternal = internal; }
 
+    // O(1) lazy def-use cache
+    void invalidateDefUse() const noexcept { m_defUseValid = false; }
+    void ensureDefUse() const;
+    [[nodiscard]] const std::vector<IRInstruction*>& getUsers(const IRValue* val) const;
+    [[nodiscard]] size_t getUseCount(const IRValue* val) const;
+    [[nodiscard]] bool hasSingleUse(const IRValue* val) const;
+    bool replaceAllUsesWith(const IRValue* oldVal, const std::shared_ptr<IRValue>& newVal);
+
 private:
     std::string m_name;
     std::shared_ptr<Type> m_returnType;
@@ -48,6 +58,11 @@ private:
     size_t m_blockCounter = 0;
     SourceLocation m_loc;
     bool m_isInternal = false;
+
+    mutable bool m_defUseValid = false;
+    mutable std::unordered_map<const IRValue*, std::vector<IRInstruction*>> m_defUseUsers;
+    mutable std::unordered_map<const IRValue*, size_t> m_defUseCounts;
+    static const std::vector<IRInstruction*> s_emptyUsers;
 };
 
 } // namespace sph

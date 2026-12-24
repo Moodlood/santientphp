@@ -231,7 +231,7 @@ static int32_t sph_ws_send_frame(sph_ws_client* ws, int opcode, int is_masked, c
 
     uint8_t mask_key[4] = { 0 };
     if (is_masked) {
-        uint32_t rnd = (uint32_t)rand() ^ (uint32_t)time(NULL);
+        uint32_t rnd = sph_random_u32();
         mask_key[0] = (uint8_t)(rnd & 0xFF);
         mask_key[1] = (uint8_t)((rnd >> 8) & 0xFF);
         mask_key[2] = (uint8_t)((rnd >> 16) & 0xFF);
@@ -272,8 +272,19 @@ static int32_t sph_ws_send_frame(sph_ws_client* ws, int opcode, int is_masked, c
 // Public WebSocket API
 // ============================================================================
 
+static int sph_ws_header_safe(const char* s) {
+    if (!s) return 1;
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        if (*p == '\r' || *p == '\n' || *p < 0x20 || *p == 0x7f) return 0;
+    }
+    return 1;
+}
+
+#define SPH_WS_MAX_FRAME_BYTES (16 * 1024 * 1024)
+
 sph_ws_client* sph_ws_connect(const char* host, int32_t port, const char* path) {
-    if (!host || port <= 0) return NULL;
+    if (!host || port <= 0 || port > 65535) return NULL;
+    if (!sph_ws_header_safe(host) || !sph_ws_header_safe(path)) return NULL;
     sph_ws_ensure_wsa();
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -296,9 +307,12 @@ sph_ws_client* sph_ws_connect(const char* host, int32_t port, const char* path) 
         return NULL;
     }
 
-    // Generate random 16-byte key
+    // Generate cryptographically random 16-byte nonce key
     uint8_t random_bytes[16];
-    for (int i = 0; i < 16; ++i) random_bytes[i] = (uint8_t)(rand() & 0xFF);
+    for (int i = 0; i < 4; ++i) {
+        uint32_t r = sph_random_u32();
+        memcpy(random_bytes + i * 4, &r, 4);
+    }
     char ws_key[32];
     sph_base64_encode(random_bytes, 16, ws_key);
 
@@ -430,6 +444,11 @@ int32_t sph_ws_recv(sph_ws_client* ws, int32_t timeout_ms) {
     uint8_t mask_key[4] = { 0 };
     if (is_masked) {
         if (sph_ws_recv_exact(ws->fd, mask_key, 4) != 0) { ws->is_open = 0; return -1; }
+    }
+
+    if (payload_len < 0 || payload_len > SPH_WS_MAX_FRAME_BYTES) {
+        ws->is_open = 0;
+        return -1;
     }
 
     uint8_t* payload = NULL;

@@ -9,6 +9,35 @@
 #include <string.h>
 #endif
 
+#define SPH_NET_MAX_REQUEST_BYTES (1024 * 1024)
+
+static int sph_header_value_is_safe(const char* s) {
+    if (!s) return 1;
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        if (*p == '\r' || *p == '\n' || (*p < 0x20 && *p != '\t') || *p == 0x7f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int sph_http_status_reason(int32_t code, const char** out_reason) {
+    switch (code) {
+        case 200: *out_reason = "OK"; return 1;
+        case 201: *out_reason = "Created"; return 1;
+        case 204: *out_reason = "No Content"; return 1;
+        case 301: *out_reason = "Moved Permanently"; return 1;
+        case 302: *out_reason = "Found"; return 1;
+        case 400: *out_reason = "Bad Request"; return 1;
+        case 401: *out_reason = "Unauthorized"; return 1;
+        case 403: *out_reason = "Forbidden"; return 1;
+        case 404: *out_reason = "Not Found"; return 1;
+        case 413: *out_reason = "Payload Too Large"; return 1;
+        case 500: *out_reason = "Internal Server Error"; return 1;
+        default: *out_reason = "OK"; return 0;
+    }
+}
+
 #if defined(_WIN32)
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -89,39 +118,35 @@ int32_t sph_server_accept(int32_t server_fd, int32_t timeout_ms) {
 
 char* sph_server_read_request(int32_t client_fd, int32_t timeout_ms) {
     if (client_fd < 0) return strdup("");
-    if (timeout_ms >= 0) {
-        if (!sph_server_poll_read(client_fd, timeout_ms)) return strdup("");
-    }
-    char buf[4096];
-    int total = 0;
-    while (total < (int)sizeof(buf) - 1) {
-        int r = recv((SOCKET)client_fd, buf + total, sizeof(buf) - 1 - total, 0);
+    int64_t deadline_ms = (timeout_ms >= 0) ? (sph_time_millis() + (int64_t)timeout_ms) : -1;
+    size_t cap = 4096;
+    size_t total = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) return strdup("");
+    buf[0] = '\0';
+
+    while (total < SPH_NET_MAX_REQUEST_BYTES) {
+        if (deadline_ms >= 0) {
+            int64_t rem = deadline_ms - sph_time_millis();
+            if (rem <= 0) break;
+            if (!sph_server_poll_read(client_fd, (int32_t)rem)) break;
+        }
+        if (cap - total < 1024 && cap < SPH_NET_MAX_REQUEST_BYTES) {
+            size_t next_cap = cap * 2;
+            if (next_cap > SPH_NET_MAX_REQUEST_BYTES + 1) next_cap = SPH_NET_MAX_REQUEST_BYTES + 1;
+            char* nb = (char*)realloc(buf, next_cap);
+            if (!nb) break;
+            buf = nb;
+            cap = next_cap;
+        }
+        if (cap - total <= 1) break;
+        int r = recv((SOCKET)client_fd, buf + total, (int)(cap - 1 - total), 0);
         if (r <= 0) break;
-        total += r;
+        total += (size_t)r;
         buf[total] = '\0';
         if (strstr(buf, "\r\n\r\n")) break;
     }
-    return strdup(buf);
-}
-
-int32_t sph_server_write_response(int32_t client_fd, int32_t status_code, const char* content_type, const char* body) {
-    if (client_fd < 0) return -1;
-    if (!content_type) content_type = "text/plain";
-    if (!body) body = "";
-    int64_t body_len = (int64_t)strlen(body);
-    char header[512];
-    int header_len = snprintf(header, sizeof(header),
-        "HTTP/1.1 %d OK\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Length: %lld\r\n"
-        "Connection: close\r\n"
-        "Access-Control-Allow-Origin: *\r\n\r\n",
-        status_code, content_type, (long long)body_len);
-    send((SOCKET)client_fd, header, header_len, 0);
-    if (body_len > 0) {
-        send((SOCKET)client_fd, body, (int)body_len, 0);
-    }
-    return 0;
+    return buf;
 }
 
 int32_t sph_server_write_raw(int32_t client_fd, const uint8_t* data, int64_t len) {
@@ -303,39 +328,35 @@ int32_t sph_server_accept(int32_t server_fd, int32_t timeout_ms) {
 
 char* sph_server_read_request(int32_t client_fd, int32_t timeout_ms) {
     if (client_fd < 0) return strdup("");
-    if (timeout_ms >= 0) {
-        if (!sph_server_poll_read(client_fd, timeout_ms)) return strdup("");
-    }
-    char buf[4096];
-    int total = 0;
-    while (total < (int)sizeof(buf) - 1) {
-        int r = recv(client_fd, buf + total, sizeof(buf) - 1 - total, 0);
+    int64_t deadline_ms = (timeout_ms >= 0) ? (sph_time_millis() + (int64_t)timeout_ms) : -1;
+    size_t cap = 4096;
+    size_t total = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) return strdup("");
+    buf[0] = '\0';
+
+    while (total < SPH_NET_MAX_REQUEST_BYTES) {
+        if (deadline_ms >= 0) {
+            int64_t rem = deadline_ms - sph_time_millis();
+            if (rem <= 0) break;
+            if (!sph_server_poll_read(client_fd, (int32_t)rem)) break;
+        }
+        if (cap - total < 1024 && cap < SPH_NET_MAX_REQUEST_BYTES) {
+            size_t next_cap = cap * 2;
+            if (next_cap > SPH_NET_MAX_REQUEST_BYTES + 1) next_cap = SPH_NET_MAX_REQUEST_BYTES + 1;
+            char* nb = (char*)realloc(buf, next_cap);
+            if (!nb) break;
+            buf = nb;
+            cap = next_cap;
+        }
+        if (cap - total <= 1) break;
+        int r = recv(client_fd, buf + total, (int)(cap - 1 - total), 0);
         if (r <= 0) break;
-        total += r;
+        total += (size_t)r;
         buf[total] = '\0';
         if (strstr(buf, "\r\n\r\n")) break;
     }
-    return strdup(buf);
-}
-
-int32_t sph_server_write_response(int32_t client_fd, int32_t status_code, const char* content_type, const char* body) {
-    if (client_fd < 0) return -1;
-    if (!content_type) content_type = "text/plain";
-    if (!body) body = "";
-    int64_t body_len = (int64_t)strlen(body);
-    char header[512];
-    int header_len = snprintf(header, sizeof(header),
-        "HTTP/1.1 %d OK\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Length: %lld\r\n"
-        "Connection: close\r\n"
-        "Access-Control-Allow-Origin: *\r\n\r\n",
-        status_code, content_type, (long long)body_len);
-    send(client_fd, header, header_len, 0);
-    if (body_len > 0) {
-        send(client_fd, body, (size_t)body_len, 0);
-    }
-    return 0;
+    return buf;
 }
 
 int32_t sph_server_write_raw(int32_t client_fd, const uint8_t* data, int64_t len) {
@@ -367,4 +388,48 @@ char* sph_http_post(const char* url, const char* body) {
     return strdup("");
 }
 #endif
+
+int32_t sph_server_write_response_ex(int32_t client_fd, int32_t status_code, const char* content_type, const char* extra_headers, const char* body) {
+    if (client_fd < 0) return -1;
+    if (!content_type) content_type = "text/plain";
+    if (!sph_header_value_is_safe(content_type)) return -1;
+    if (status_code < 100 || status_code > 599) status_code = 500;
+    if (!body) body = "";
+
+    const char* reason = "OK";
+    sph_http_status_reason(status_code, &reason);
+    int64_t body_len = (int64_t)strlen(body);
+
+    const char* safe_extra = "";
+    if (extra_headers && *extra_headers) {
+        for (const unsigned char* p = (const unsigned char*)extra_headers; *p; ++p) {
+            if (*p == '\0' || (*p < 0x20 && *p != '\r' && *p != '\n' && *p != '\t') || *p == 0x7f) {
+                return -1;
+            }
+        }
+        safe_extra = extra_headers;
+    }
+
+    char header[2048];
+    int header_len = snprintf(header, sizeof(header),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %lld\r\n"
+        "Connection: close\r\n"
+        "%s\r\n",
+        status_code, reason, content_type, (long long)body_len, safe_extra);
+    if (header_len <= 0 || header_len >= (int)sizeof(header)) return -1;
+    if (sph_server_write_raw(client_fd, (const uint8_t*)header, (int64_t)header_len) != 0) return -1;
+    if (body_len > 0) {
+        if (sph_server_write_raw(client_fd, (const uint8_t*)body, body_len) != 0) return -1;
+    }
+    return 0;
+}
+
+int32_t sph_server_write_response(int32_t client_fd, int32_t status_code, const char* content_type, const char* body) {
+    return sph_server_write_response_ex(
+        client_fd, status_code, content_type,
+        "Access-Control-Allow-Origin: *\r\n",
+        body);
+}
 

@@ -38,7 +38,8 @@ public:
                                      const std::vector<std::string>& extraLibs = {},
                                      const std::vector<std::filesystem::path>& libSearchPaths = {},
                                      bool linkNetwork = true,
-                                     const std::string& sanitizeFlags = "") const;
+                                     const std::string& sanitizeFlags = "",
+                                     bool noPie = false) const;
 
     [[nodiscard]] bool linkLLVMExecutable(const std::filesystem::path& llvmIrPath,
                                          const std::filesystem::path& outputPath,
@@ -53,7 +54,14 @@ public:
                                          const std::vector<std::string>& extraLibs = {},
                                          const std::vector<std::filesystem::path>& libSearchPaths = {},
                                          bool linkNetwork = true,
-                                         const std::string& sanitizeFlags = "") const;
+                                         const std::string& sanitizeFlags = "",
+                                         bool noPie = false) const;
+
+    [[nodiscard]] bool assembleToObject(const std::filesystem::path& asmPath,
+                                        const std::filesystem::path& objOutPath,
+                                        std::string& errorMsg,
+                                        bool debugInfo = false,
+                                        const Target& target = Target::getHostTarget()) const;
 
     [[nodiscard]] std::optional<std::string> findCrossToolchain(const Target& target) const;
 };

@@ -151,6 +151,7 @@ if(NOT MSVC)
         target_compile_options(${_rt_target} PRIVATE
             -ffunction-sections
             -fdata-sections
+            $<$<BOOL:${UNIX}>:-fPIC>
             $<$<NOT:$<CONFIG:Debug>>:-O2>
         )
     endforeach()
@@ -159,6 +160,8 @@ endif() # NOT EMSCRIPTEN
 
 # Core compiler static library
 add_library(sphc_core STATIC
+    compiler/common/Process.hpp
+    compiler/common/Process.cpp
     compiler/source/SourceLocation.hpp
     compiler/source/SourceManager.hpp
     compiler/source/SourceManager.cpp
@@ -247,6 +250,16 @@ add_library(sphc_core STATIC
     compiler/optimizer/LoopUnrollPass.cpp
     compiler/optimizer/CommonSubexpressionEliminationPass.hpp
     compiler/optimizer/CommonSubexpressionEliminationPass.cpp
+    compiler/optimizer/BoundsCheckEliminationPass.hpp
+    compiler/optimizer/BoundsCheckEliminationPass.cpp
+    compiler/optimizer/GVNPass.hpp
+    compiler/optimizer/GVNPass.cpp
+    compiler/optimizer/StringConcatOptPass.hpp
+    compiler/optimizer/StringConcatOptPass.cpp
+    compiler/optimizer/ArcRcElisionPass.hpp
+    compiler/optimizer/ArcRcElisionPass.cpp
+    compiler/optimizer/LoopVectorizePass.hpp
+    compiler/optimizer/LoopVectorizePass.cpp
     compiler/optimizer/ControlFlowOptimizationPass.hpp
     compiler/optimizer/ControlFlowOptimizationPass.cpp
     compiler/optimizer/FunctionInliningPass.hpp
@@ -275,8 +288,16 @@ add_library(sphc_core STATIC
     compiler/lsp/Json.hpp
     compiler/lsp/LspServer.hpp
     compiler/lsp/LspServer.cpp
+    compiler/lint/LintEngine.hpp
+    compiler/lint/LintEngine.cpp
+    compiler/profiler/CompileProfiler.hpp
+    compiler/profiler/CompileProfiler.cpp
+    compiler/dap/DapServer.hpp
+    compiler/dap/DapServer.cpp
     compiler/doctor/Doctor.hpp
     compiler/doctor/Doctor.cpp
+    compiler/cache/IncrementalCache.hpp
+    compiler/cache/IncrementalCache.cpp
 )
 
 target_include_directories(sphc_core PUBLIC
@@ -388,6 +409,11 @@ add_executable(sph_tests
     tests/runtime/test_concurrency_stress_exhaustive.cpp
     tests/optimizer/test_property_based_exhaustive.cpp
     tests/playground/test_playground_engine.cpp
+    tests/runtime/test_allocator_v03.cpp
+    tests/security/test_process_and_net_security.cpp
+    tests/optimizer/test_v03_optimizations.cpp
+    tests/cache/test_incremental_cache.cpp
+    tests/tooling/test_lint_profile_dap.cpp
 )
 
 target_link_libraries(sph_tests PRIVATE sphc_core sph_runtime sph_runtime_gui)

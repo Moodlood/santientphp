@@ -1,5 +1,7 @@
 #include "PassManager.hpp"
 #include "AlgebraicSimplificationPass.hpp"
+#include "ArcRcElisionPass.hpp"
+#include "BoundsCheckEliminationPass.hpp"
 #include "CommonSubexpressionEliminationPass.hpp"
 #include "ConstantFoldingPass.hpp"
 #include "ControlFlowOptimizationPass.hpp"
@@ -8,12 +10,15 @@
 #include "DeadStoreEliminationPass.hpp"
 #include "EscapeAnalysisPass.hpp"
 #include "FunctionInliningPass.hpp"
+#include "GVNPass.hpp"
 #include "LoopInvariantCodeMotionPass.hpp"
 #include "LoopUnrollPass.hpp"
+#include "LoopVectorizePass.hpp"
 #include "Mem2RegPass.hpp"
 #include "SROAPass.hpp"
 #include "StoreToLoadForwardingPass.hpp"
 #include "StrengthReductionPass.hpp"
+#include "StringConcatOptPass.hpp"
 #include "TailCallPass.hpp"
 
 #include "compiler/ir/IRVerifier.hpp"
@@ -43,7 +48,9 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
         pm.addFunctionPass(std::make_unique<SROAPass>());
         pm.addFunctionPass(std::make_unique<ConstantFoldingPass>());
+        pm.addFunctionPass(std::make_unique<BoundsCheckEliminationPass>());
         pm.addFunctionPass(std::make_unique<AlgebraicSimplificationPass>());
+        pm.addFunctionPass(std::make_unique<ArcRcElisionPass>());
         pm.addFunctionPass(std::make_unique<StrengthReductionPass>());
         pm.addFunctionPass(std::make_unique<TailCallPass>());
         pm.addFunctionPass(std::make_unique<DeadStoreEliminationPass>());
@@ -58,9 +65,13 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
         pm.addFunctionPass(std::make_unique<SROAPass>());
         pm.addFunctionPass(std::make_unique<ConstantFoldingPass>());
+        pm.addFunctionPass(std::make_unique<BoundsCheckEliminationPass>());
         pm.addFunctionPass(std::make_unique<AlgebraicSimplificationPass>());
+        pm.addFunctionPass(std::make_unique<GVNPass>());
         pm.addFunctionPass(std::make_unique<CommonSubexpressionEliminationPass>());
         pm.addFunctionPass(std::make_unique<LoopInvariantCodeMotionPass>());
+        pm.addFunctionPass(std::make_unique<StringConcatOptPass>());
+        pm.addFunctionPass(std::make_unique<ArcRcElisionPass>());
         pm.addFunctionPass(std::make_unique<StrengthReductionPass>());
         pm.addFunctionPass(std::make_unique<ControlFlowOptimizationPass>());
         pm.addFunctionPass(std::make_unique<TailCallPass>());
@@ -77,7 +88,11 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
         pm.addFunctionPass(std::make_unique<SROAPass>());
         pm.addFunctionPass(std::make_unique<ConstantFoldingPass>());
+        pm.addFunctionPass(std::make_unique<BoundsCheckEliminationPass>());
+        pm.addFunctionPass(std::make_unique<GVNPass>());
         pm.addFunctionPass(std::make_unique<CommonSubexpressionEliminationPass>());
+        pm.addFunctionPass(std::make_unique<StringConcatOptPass>());
+        pm.addFunctionPass(std::make_unique<ArcRcElisionPass>());
         pm.addFunctionPass(std::make_unique<ControlFlowOptimizationPass>());
         pm.addFunctionPass(std::make_unique<TailCallPass>());
         pm.addFunctionPass(std::make_unique<DeadStoreEliminationPass>());
@@ -93,10 +108,15 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<EscapeAnalysisPass>());
         pm.addFunctionPass(std::make_unique<SROAPass>());
         pm.addFunctionPass(std::make_unique<ConstantFoldingPass>());
+        pm.addFunctionPass(std::make_unique<BoundsCheckEliminationPass>());
         pm.addFunctionPass(std::make_unique<AlgebraicSimplificationPass>());
+        pm.addFunctionPass(std::make_unique<GVNPass>());
         pm.addFunctionPass(std::make_unique<CommonSubexpressionEliminationPass>());
         pm.addFunctionPass(std::make_unique<LoopInvariantCodeMotionPass>());
+        pm.addFunctionPass(std::make_unique<StringConcatOptPass>());
+        pm.addFunctionPass(std::make_unique<ArcRcElisionPass>());
         pm.addFunctionPass(std::make_unique<StrengthReductionPass>());
+        pm.addFunctionPass(std::make_unique<LoopVectorizePass>());
         pm.addFunctionPass(std::make_unique<LoopUnrollPass>(4));
         pm.addFunctionPass(std::make_unique<ControlFlowOptimizationPass>());
         pm.addFunctionPass(std::make_unique<TailCallPass>());
@@ -130,10 +150,24 @@ bool PassManager::run(IRModule& module) {
 
     bool anyChanged = false;
 
+    auto syncParents = [&]() {
+        for (auto& fn : module.getFunctions()) {
+            if (fn->isDeclaration()) continue;
+            for (auto& bb : fn->getBlocks()) {
+                if (!bb) continue;
+                for (auto& inst : bb->getInstructions()) {
+                    if (inst) inst->setParent(bb.get());
+                }
+            }
+        }
+    };
+    syncParents();
+
     // Run module passes
     for (auto& mp : m_modulePasses) {
         if (mp->runOnModule(module)) {
             anyChanged = true;
+            syncParents();
         }
         verifyPass(mp->getName(), "module");
     }
@@ -149,6 +183,12 @@ bool PassManager::run(IRModule& module) {
                 if (fp->runOnFunction(*fn)) {
                     iterChanged = true;
                     anyChanged = true;
+                    for (auto& bb : fn->getBlocks()) {
+                        if (!bb) continue;
+                        for (auto& inst : bb->getInstructions()) {
+                            if (inst) inst->setParent(bb.get());
+                        }
+                    }
                 }
                 verifyPass(fp->getName(), "function '@" + fn->getName() + "'");
             }
@@ -156,18 +196,7 @@ bool PassManager::run(IRModule& module) {
         if (!iterChanged) break;
     }
 
-    // Synchronize parent basic block pointers on all instructions across all functions
-    for (auto& fn : module.getFunctions()) {
-        if (fn->isDeclaration()) continue;
-        for (auto& bb : fn->getBlocks()) {
-            if (!bb) continue;
-            for (auto& inst : bb->getInstructions()) {
-                if (inst) {
-                    inst->setParent(bb.get());
-                }
-            }
-        }
-    }
+    syncParents();
 
     return anyChanged;
 }

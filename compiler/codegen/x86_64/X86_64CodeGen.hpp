@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace sph {
@@ -40,12 +41,13 @@ private:
         return m_target.getCallingConvention() == TargetCallingConvention::SysV64;
     }
     [[nodiscard]] bool isInternalFastCC(const IRFunction& fn) const noexcept {
-        return fn.isInternal();
+        return fn.isInternal() || m_fastccFunctions.count(fn.getName()) > 0;
     }
     [[nodiscard]] size_t getMaxRegisterParams() const noexcept {
         return isSysV() ? 6 : 4;
     }
     [[nodiscard]] const char* getParamReg(size_t index) const noexcept;
+    [[nodiscard]] const char* getFastCCParamReg(size_t index, bool fastCC) const noexcept;
     [[nodiscard]] std::string getReg32(const std::string& reg64) const;
 
     // Frame addressing helpers
@@ -60,7 +62,13 @@ private:
     void storeRegToSlot(const std::string& reg, int32_t offset);
     void storeRegToValue(const std::string& reg, const IRValue& val);
     void emitMemoryCopy(const std::string& dstReg, const std::string& srcReg, int32_t byteSize);
-    void emitCallArgs(const CallInst& callInst, bool isSret, int32_t dstOffset);
+    void emitCallArgs(const CallInst& callInst, bool isSret, int32_t dstOffset, bool calleeIsFastCC);
+    bool tryEmitShrinkWrappedEntry(const IRFunction& fn,
+                                   const IRBasicBlock*& outSkippedEarlyBb,
+                                   const IRBasicBlock*& outSlowTargetBb);
+    std::string materializeFoldedPtrOperand(const IRInstruction& ptrInst,
+                                            const std::string& scratchBase,
+                                            const std::string& scratchIdx);
     bool tryDirectRegisterBinaryOp(const BinaryInst& binInst);
     void emitParallelPhiCopies(const IRBasicBlock& target, const IRBasicBlock& fromBlock);
     std::string getLabel(const IRBasicBlock& bb, const IRFunction& fn) const;
@@ -76,6 +84,8 @@ private:
     std::unique_ptr<LinearScanAllocator> m_lsra;
     std::unordered_map<const IRValue*, int32_t> m_slots;
     std::unordered_map<std::string, std::string> m_stringLabels;
+    std::unordered_set<std::string> m_fastccFunctions;
+    std::unordered_set<const IRValue*> m_foldedPtrs;
     std::vector<std::string> m_usedCalleeSaved;
     std::unordered_map<std::string, int32_t> m_calleeSavedSlots;
     int32_t m_currentOffset = 0;

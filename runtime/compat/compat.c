@@ -1,5 +1,6 @@
 #include "compat.h"
 #include "../core/core.h"
+#include "../core/siphash.h"
 #include "../pal.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,26 +10,44 @@
 
 // PHP Compatibility Subsystem: Dynamic Values (sph_value)
 
-/* Thread-safe open-addressed pointer registry tracking live heap sph_value*
-   objects so ambiguous void* entry points can distinguish a boxed sph_value*
-   from raw .rodata C strings, SQLite column names, sph_array*, or sph_object*
-   WITHOUT ever reading past short literals (ASan) or unaligned pointers (UBSan). */
+/* Lock-free 64-bit high-bit pointer tagging for dynamic int61 and bool scalars
+   (safe against any user-space .rodata / heap / stack pointer since user-space bit 63 == 0),
+   combined with a 16-shard lock-stripped pointer registry for heap sph_value* objects. */
+#if defined(UINTPTR_MAX) && defined(UINT64_MAX) && (UINTPTR_MAX == UINT64_MAX)
+#define SPH_HAS_TAGGED_VALUES 1
+#define SPH_TAG_TOP_MASK UINT64_C(0xE000000000000000)
+#define SPH_TAG_INT      UINT64_C(0x8000000000000000)
+#define SPH_TAG_BOOL     UINT64_C(0xC000000000000000)
+#define SPH_I61_MIN      (-(INT64_C(1) << 60))
+#define SPH_I61_MAX      ((INT64_C(1) << 60) - 1)
+#else
+#define SPH_HAS_TAGGED_VALUES 0
+#endif
+
 #define SPH_VAL_EMPTY     ((uintptr_t)0)
 #define SPH_VAL_TOMBSTONE ((uintptr_t)1)
+#define SPH_VAL_SHARDS    16
 
-static uintptr_t* g_sph_val_slots = NULL;
-static size_t g_sph_val_cap = 0;
-static size_t g_sph_val_count = 0;
-static size_t g_sph_val_used = 0;
-static volatile int g_sph_val_lock = 0;
+typedef struct {
+    uintptr_t* slots;
+    size_t cap;
+    size_t count;
+    size_t used;
+    volatile int lock;
+} sph_val_shard;
 
-static inline void sph_val_lock_acquire(void) {
-    while (__atomic_exchange_n(&g_sph_val_lock, 1, __ATOMIC_ACQUIRE) != 0) {
-    }
+static sph_val_shard g_sph_val_shards[SPH_VAL_SHARDS];
+
+static inline size_t sph_val_shard_index(uintptr_t key) {
+    return (size_t)(((key >> 5) ^ (key >> 13)) & (SPH_VAL_SHARDS - 1));
 }
 
-static inline void sph_val_lock_release(void) {
-    __atomic_store_n(&g_sph_val_lock, 0, __ATOMIC_RELEASE);
+static inline void sph_val_shard_lock(sph_val_shard* sh) {
+    while (__atomic_exchange_n(&sh->lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+}
+
+static inline void sph_val_shard_unlock(sph_val_shard* sh) {
+    __atomic_store_n(&sh->lock, 0, __ATOMIC_RELEASE);
 }
 
 static inline size_t sph_val_hash(uintptr_t k, size_t mask) {
@@ -39,13 +58,13 @@ static inline size_t sph_val_hash(uintptr_t k, size_t mask) {
     return (size_t)x & mask;
 }
 
-static void sph_val_registry_rehash(size_t new_cap) {
+static void sph_val_shard_rehash(sph_val_shard* sh, size_t new_cap) {
     uintptr_t* next = (uintptr_t*)calloc(new_cap, sizeof(uintptr_t));
     if (!next) return;
     size_t mask = new_cap - 1;
-    if (g_sph_val_slots) {
-        for (size_t i = 0; i < g_sph_val_cap; ++i) {
-            uintptr_t cur = g_sph_val_slots[i];
+    if (sh->slots) {
+        for (size_t i = 0; i < sh->cap; ++i) {
+            uintptr_t cur = sh->slots[i];
             if (cur > SPH_VAL_TOMBSTONE) {
                 size_t idx = sph_val_hash(cur, mask);
                 while (next[idx] != SPH_VAL_EMPTY) {
@@ -54,68 +73,73 @@ static void sph_val_registry_rehash(size_t new_cap) {
                 next[idx] = cur;
             }
         }
-        free(g_sph_val_slots);
+        free(sh->slots);
     }
-    g_sph_val_slots = next;
-    g_sph_val_cap = new_cap;
-    g_sph_val_used = g_sph_val_count;
+    sh->slots = next;
+    sh->cap = new_cap;
+    sh->used = sh->count;
 }
 
 static void sph_val_registry_add(const void* ptr) {
     uintptr_t key = (uintptr_t)ptr;
     if (key <= SPH_VAL_TOMBSTONE) return;
-    sph_val_lock_acquire();
-    if (!g_sph_val_slots) {
-        sph_val_registry_rehash(1024);
-    } else if ((g_sph_val_used + 1) * 2 >= g_sph_val_cap) {
-        size_t next_cap = (g_sph_val_count * 4 >= g_sph_val_cap) ? (g_sph_val_cap * 2) : g_sph_val_cap;
-        sph_val_registry_rehash(next_cap);
+    sph_val_shard* sh = &g_sph_val_shards[sph_val_shard_index(key)];
+    sph_val_shard_lock(sh);
+    if (!sh->slots) {
+        sph_val_shard_rehash(sh, 128);
+    } else if ((sh->used + 1) * 2 >= sh->cap) {
+        size_t next_cap = (sh->count * 4 >= sh->cap) ? (sh->cap * 2) : sh->cap;
+        sph_val_shard_rehash(sh, next_cap);
     }
-    if (g_sph_val_slots && g_sph_val_cap > 0) {
-        size_t mask = g_sph_val_cap - 1;
+    if (sh->slots && sh->cap > 0) {
+        size_t mask = sh->cap - 1;
         size_t idx = sph_val_hash(key, mask);
         size_t first_tomb = (size_t)-1;
-        for (size_t step = 0; step < g_sph_val_cap; ++step) {
-            uintptr_t cur = g_sph_val_slots[idx];
+        for (size_t step = 0; step < sh->cap; ++step) {
+            uintptr_t cur = sh->slots[idx];
             if (cur == key) {
-                sph_val_lock_release();
+                sph_val_shard_unlock(sh);
                 return;
             }
             if (cur == SPH_VAL_TOMBSTONE && first_tomb == (size_t)-1) {
                 first_tomb = idx;
             } else if (cur == SPH_VAL_EMPTY) {
                 size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
-                if (g_sph_val_slots[dst] == SPH_VAL_EMPTY) {
-                    g_sph_val_used++;
+                if (sh->slots[dst] == SPH_VAL_EMPTY) {
+                    sh->used++;
                 }
-                g_sph_val_slots[dst] = key;
-                g_sph_val_count++;
-                sph_val_lock_release();
+                sh->slots[dst] = key;
+                sh->count++;
+                sph_val_shard_unlock(sh);
                 return;
             }
             idx = (idx + 1) & mask;
         }
         if (first_tomb != (size_t)-1) {
-            g_sph_val_slots[first_tomb] = key;
-            g_sph_val_count++;
+            sh->slots[first_tomb] = key;
+            sh->count++;
         }
     }
-    sph_val_lock_release();
+    sph_val_shard_unlock(sh);
 }
 
 static int sph_val_registry_remove(const void* ptr) {
     uintptr_t key = (uintptr_t)ptr;
     if (key < 4096u || (key & 3u) != 0u) return 0;
-    sph_val_lock_acquire();
+#if SPH_HAS_TAGGED_VALUES
+    if (((uint64_t)key & UINT64_C(0x8000000000000000)) != 0) return 0;
+#endif
+    sph_val_shard* sh = &g_sph_val_shards[sph_val_shard_index(key)];
+    sph_val_shard_lock(sh);
     int removed = 0;
-    if (g_sph_val_slots && g_sph_val_cap > 0) {
-        size_t mask = g_sph_val_cap - 1;
+    if (sh->slots && sh->cap > 0) {
+        size_t mask = sh->cap - 1;
         size_t idx = sph_val_hash(key, mask);
-        for (size_t step = 0; step < g_sph_val_cap; ++step) {
-            uintptr_t cur = g_sph_val_slots[idx];
+        for (size_t step = 0; step < sh->cap; ++step) {
+            uintptr_t cur = sh->slots[idx];
             if (cur == key) {
-                g_sph_val_slots[idx] = SPH_VAL_TOMBSTONE;
-                if (g_sph_val_count > 0) g_sph_val_count--;
+                sh->slots[idx] = SPH_VAL_TOMBSTONE;
+                if (sh->count > 0) sh->count--;
                 removed = 1;
                 break;
             }
@@ -123,20 +147,47 @@ static int sph_val_registry_remove(const void* ptr) {
             idx = (idx + 1) & mask;
         }
     }
-    sph_val_lock_release();
+    sph_val_shard_unlock(sh);
     return removed;
 }
 
-static inline sph_value* sph_as_value(const void* ptr) {
+static inline int sph_try_decode_tagged(const void* ptr, sph_value* out_tmp) {
+#if SPH_HAS_TAGGED_VALUES
+    uint64_t raw = (uint64_t)(uintptr_t)ptr;
+    if ((raw & UINT64_C(0x8000000000000000)) == 0) return 0;
+    uint64_t tag = raw & SPH_TAG_TOP_MASK;
+    if (tag == SPH_TAG_INT) {
+        out_tmp->type = SPH_TYPE_INT;
+        out_tmp->_reserved = 0;
+        out_tmp->data.i = ((int64_t)(raw << 3)) >> 3;
+        return 1;
+    }
+    if (tag == SPH_TAG_BOOL) {
+        out_tmp->type = SPH_TYPE_BOOL;
+        out_tmp->_reserved = 0;
+        out_tmp->data.b = (raw & 1ULL) ? 1 : 0;
+        return 1;
+    }
+#else
+    (void)ptr; (void)out_tmp;
+#endif
+    return 0;
+}
+
+static inline sph_value* sph_as_heap_value(const void* ptr) {
     uintptr_t key = (uintptr_t)ptr;
     if (key < 4096u || (key & 3u) != 0u) return NULL;
-    sph_val_lock_acquire();
+#if SPH_HAS_TAGGED_VALUES
+    if (((uint64_t)key & UINT64_C(0x8000000000000000)) != 0) return NULL;
+#endif
+    sph_val_shard* sh = &g_sph_val_shards[sph_val_shard_index(key)];
+    sph_val_shard_lock(sh);
     int found = 0;
-    if (g_sph_val_slots && g_sph_val_cap > 0) {
-        size_t mask = g_sph_val_cap - 1;
+    if (sh->slots && sh->cap > 0) {
+        size_t mask = sh->cap - 1;
         size_t idx = sph_val_hash(key, mask);
-        for (size_t step = 0; step < g_sph_val_cap; ++step) {
-            uintptr_t cur = g_sph_val_slots[idx];
+        for (size_t step = 0; step < sh->cap; ++step) {
+            uintptr_t cur = sh->slots[idx];
             if (cur == key) {
                 found = 1;
                 break;
@@ -145,15 +196,23 @@ static inline sph_value* sph_as_value(const void* ptr) {
             idx = (idx + 1) & mask;
         }
     }
-    sph_val_lock_release();
+    sph_val_shard_unlock(sh);
     return found ? (sph_value*)ptr : NULL;
 }
 
+static inline sph_value* sph_decode_value(const void* ptr, sph_value* stack_tmp) {
+    if (!ptr) return NULL;
+    if (sph_try_decode_tagged(ptr, stack_tmp)) return stack_tmp;
+    return sph_as_heap_value(ptr);
+}
+
+#define sph_as_value(ptr) sph_as_heap_value(ptr)
+
 static sph_value* sph_value_alloc(int32_t type) {
-    sph_value* v = (sph_value*)calloc(1, sizeof(sph_value));
+    sph_value* v = (sph_value*)sph_slab_alloc_untracked((int64_t)sizeof(sph_value));
     if (!v) sph_panic("out of memory creating dynamic value");
+    memset(v, 0, sizeof(sph_value));
     v->type = type;
-    v->_reserved = 0;
     sph_val_registry_add(v);
     return v;
 }
@@ -163,12 +222,21 @@ void* sph_value_create_null(void) {
 }
 
 void* sph_value_create_bool(int32_t val) {
+#if SPH_HAS_TAGGED_VALUES
+    return (void*)(uintptr_t)(SPH_TAG_BOOL | (val != 0 ? 1ULL : 0ULL));
+#else
     sph_value* v = sph_value_alloc(SPH_TYPE_BOOL);
     v->data.b = val != 0 ? 1 : 0;
     return (void*)v;
+#endif
 }
 
 void* sph_value_create_int(int64_t val) {
+#if SPH_HAS_TAGGED_VALUES
+    if (val >= SPH_I61_MIN && val <= SPH_I61_MAX) {
+        return (void*)(uintptr_t)(SPH_TAG_INT | ((uint64_t)val & UINT64_C(0x1FFFFFFFFFFFFFFF)));
+    }
+#endif
     sph_value* v = sph_value_alloc(SPH_TYPE_INT);
     v->data.i = val;
     return (void*)v;
@@ -234,14 +302,30 @@ typedef struct sph_object {
     sph_array* properties;
 } sph_object;
 
-static uint64_t sph_hash_string(const char* str) {
-    uint64_t hash = 5381;
-    if (!str) return hash;
-    int c;
-    while ((c = (unsigned char)*str++)) {
-        hash = ((hash << 5) + hash) + (uint64_t)c;
+static uint8_t g_sph_array_hash_key[16];
+static volatile int g_sph_array_hash_init = 0;
+
+static void sph_ensure_hash_key(void) {
+    if (__atomic_load_n(&g_sph_array_hash_init, __ATOMIC_ACQUIRE) == 2) {
+        return;
     }
-    return hash;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&g_sph_array_hash_init, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < 4; ++i) {
+            uint32_t r = sph_random_u32();
+            memcpy(g_sph_array_hash_key + i * 4, &r, 4);
+        }
+        __atomic_store_n(&g_sph_array_hash_init, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_sph_array_hash_init, __ATOMIC_ACQUIRE) != 2) {}
+    }
+}
+
+static uint64_t sph_hash_string(const char* str) {
+    sph_ensure_hash_key();
+    if (!str) return sph_siphash24("", 0, g_sph_array_hash_key);
+    return sph_siphash24(str, strlen(str), g_sph_array_hash_key);
 }
 
 static uint64_t sph_hash_int(int64_t key) {
@@ -323,7 +407,8 @@ static void sph_extract_key(void* key_val_ptr, int* out_is_str, int64_t* out_int
         *out_str = "";
         return;
     }
-    sph_value* v = sph_as_value(key_val_ptr);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(key_val_ptr, &tmp);
     if (v) {
         switch (v->type) {
             case SPH_TYPE_NULL:
@@ -629,7 +714,8 @@ int32_t sph_is_string(void* val) {
 }
 
 int32_t sph_is_int(void* val) {
-    sph_value* v = sph_as_value(val);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val, &tmp);
     return (v && v->type == SPH_TYPE_INT) ? 1 : 0;
 }
 
@@ -639,13 +725,15 @@ int32_t sph_is_float(void* val) {
 }
 
 int32_t sph_is_bool(void* val) {
-    sph_value* v = sph_as_value(val);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val, &tmp);
     return (v && v->type == SPH_TYPE_BOOL) ? 1 : 0;
 }
 
 int32_t sph_is_null(void* val) {
     if (!val) return 1;
-    sph_value* v = sph_as_value(val);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val, &tmp);
     return (v && v->type == SPH_TYPE_NULL) ? 1 : 0;
 }
 
@@ -920,6 +1008,9 @@ char* sph_php_implode(void* glue_val, void* arr_val) {
 
 void sph_value_destroy(void* val_ptr) {
     if (!val_ptr) return;
+#if SPH_HAS_TAGGED_VALUES
+    if (((uint64_t)(uintptr_t)val_ptr & UINT64_C(0x8000000000000000)) != 0) return;
+#endif
     if (!sph_val_registry_remove(val_ptr)) return;
     sph_value* v = (sph_value*)val_ptr;
     if (v->type == SPH_TYPE_STRING && v->data.s) {
@@ -929,18 +1020,20 @@ void sph_value_destroy(void* val_ptr) {
     } else if (v->type == SPH_TYPE_OBJECT && v->data.a) {
         sph_object_destroy(v->data.a);
     }
-    free(v);
+    sph_free(v);
 }
 
 int32_t sph_value_get_type(void* val_ptr) {
     if (!val_ptr) return SPH_TYPE_NULL;
-    sph_value* v = sph_as_value(val_ptr);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val_ptr, &tmp);
     return v ? v->type : SPH_TYPE_STRING;
 }
 
 int32_t sph_value_to_bool(void* val_ptr) {
     if (!val_ptr) return 0;
-    sph_value* v = sph_as_value(val_ptr);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val_ptr, &tmp);
     if (!v) {
         const char* s = (const char*)val_ptr;
         return (s[0] != '\0' && strcmp(s, "0") != 0) ? 1 : 0;
@@ -965,7 +1058,8 @@ int32_t sph_value_to_bool(void* val_ptr) {
 
 int64_t sph_value_to_int(void* val_ptr) {
     if (!val_ptr) return 0;
-    sph_value* v = sph_as_value(val_ptr);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val_ptr, &tmp);
     if (!v) {
         return (int64_t)strtoll((const char*)val_ptr, NULL, 10);
     }
@@ -984,7 +1078,8 @@ int64_t sph_value_to_int(void* val_ptr) {
 
 double sph_value_to_float(void* val_ptr) {
     if (!val_ptr) return 0.0;
-    sph_value* v = sph_as_value(val_ptr);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val_ptr, &tmp);
     if (!v) {
         return strtod((const char*)val_ptr, NULL);
     }
@@ -1007,7 +1102,8 @@ char* sph_value_to_string(void* val_ptr) {
         if (empty) empty[0] = '\0';
         return empty;
     }
-    sph_value* v = sph_as_value(val_ptr);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val_ptr, &tmp);
     if (!v) {
         const char* raw = (const char*)val_ptr;
         size_t len = strlen(raw);
@@ -1158,8 +1254,9 @@ void* sph_dynamic_concat(void* a_ptr, void* b_ptr) {
 }
 
 int32_t sph_dynamic_eq(void* a_ptr, void* b_ptr) {
-    sph_value* a = sph_as_value(a_ptr);
-    sph_value* b = sph_as_value(b_ptr);
+    sph_value tmpA, tmpB;
+    sph_value* a = sph_decode_value(a_ptr, &tmpA);
+    sph_value* b = sph_decode_value(b_ptr, &tmpB);
     if (!a_ptr && !b_ptr) return 1;
     if (!a_ptr || !b_ptr) return 0;
     if (!a && !b) {
@@ -1269,7 +1366,8 @@ void sph_var_dump(void* val_ptr) {
         fflush(stdout);
         return;
     }
-    sph_value* v = sph_as_value(val_ptr);
+    sph_value tmp;
+    sph_value* v = sph_decode_value(val_ptr, &tmp);
     if (!v) {
         const char* raw = (const char*)val_ptr;
         printf("string(%zu) \"%s\"\n", strlen(raw), raw);

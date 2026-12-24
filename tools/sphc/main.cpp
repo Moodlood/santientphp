@@ -1,5 +1,10 @@
 #include "compiler/ast/ASTPrinter.hpp"
+#include "compiler/cache/IncrementalCache.hpp"
 #include "compiler/codegen/Linker.hpp"
+#include "compiler/common/Process.hpp"
+#include "compiler/dap/DapServer.hpp"
+#include "compiler/lint/LintEngine.hpp"
+#include "compiler/profiler/CompileProfiler.hpp"
 #include "compiler/codegen/llvm/LLVMEmitter.hpp"
 #include "compiler/codegen/x86_64/X86_64CodeGen.hpp"
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
@@ -26,6 +31,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string_view>
 #include <vector>
 
@@ -99,6 +105,9 @@ void printHelp() {
               << "  run        [file.sph]   Compile and run executable (host only)\n"
               << "  check      [file.sph]   Check syntax and semantics\n"
               << "  test       [file.sph]   Run unit tests or test suite\n"
+              << "  lint       [path]       Run static linter (L001-L008, --deny-warnings, --format=text|json|sarif)\n"
+              << "  profile    <file.sph>   Profile compiler stages & optional runtime memory (--profile-mem, --trace-out=)\n"
+              << "  dap                     Run Debug Adapter Protocol engine (JSON over stdio)\n"
               << "  clean                   Clean build artifacts and cache\n"
               << "  inspect    <file.sph>   Inspect compiler stages (--tokens, --ast, --ir, --asm, --llvm)\n"
               << "  tokens     <file.sph>   Tokenize file and print token stream\n"
@@ -133,8 +142,15 @@ void printHelp() {
               << "  --check-bounds          Enable runtime array/slice/string bounds and null traps (default)\n"
               << "  --no-bounds-check       Disable runtime bounds and null traps\n"
               << "  --release               Optimize at -O2 (bounds checks remain enabled unless --no-bounds-check is passed)\n"
+              << "  --no-pie                Disable Position Independent Executable (PIE) linking on ELF targets\n"
+              << "  --no-cache              Bypass the .sph_cache incremental .sphir/.o artifact cache\n"
               << "  --sanitize=<modes>      Forward sanitizer instrumentation flags (e.g. address,undefined)\n"
               << "  --filter=<substr>       Filter #[test] tests by name substring (for 'test')\n"
+              << "  --deny-warnings         Exit non-zero on lint warnings (for 'lint')\n"
+              << "  --format=<fmt>          Output format for 'doc' (html, md) or 'lint' (text, json, sarif)\n"
+              << "  --profile-time          Print per-stage compiler timings (for 'profile')\n"
+              << "  --profile-mem           Run compiled binary with heap/slab allocation profiler enabled\n"
+              << "  --trace-out=<path>      Write Chrome Trace JSON for compiler stages (for 'profile')\n"
               << "  -l<lib>                 Link external system library (e.g. -luser32 -lgdi32)\n"
               << "  -L<dir>                 Add directory to library search path\n"
               << "  -v, --version           Display version information\n"
@@ -233,7 +249,8 @@ std::filesystem::path findGuiRuntimeLibrary() {
 
 std::filesystem::path compileWindowsGuiResource(const std::string& iconPath, const std::string& baseName) {
 #if defined(_WIN32)
-    if (std::system("where.exe windres >nul 2>&1") != 0) {
+    std::string windresPath = sph::Process::findExecutable("windres");
+    if (windresPath.empty()) {
         return "";
     }
 
@@ -284,9 +301,8 @@ std::filesystem::path compileWindowsGuiResource(const std::string& iconPath, con
         }
     }
 
-    std::string cmd = "windres -i \"" + rcPath.string() + "\" -o \"" + objPath.string() + "\"";
-    int res = std::system(cmd.c_str());
-    if (res == 0 && std::filesystem::exists(objPath)) {
+    auto res = sph::Process::run(windresPath, {"-i", rcPath.string(), "-o", objPath.string()});
+    if (res.started && res.exitCode == 0 && std::filesystem::exists(objPath)) {
         return objPath;
     }
     return "";
@@ -544,7 +560,8 @@ static std::vector<std::filesystem::path> resolveModularRuntimeLibs(const Runtim
 int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDynamic = false,
                sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
                const sph::Target& target = sph::Target::getHostTarget(),
-               RuntimeDeps* outDeps = nullptr, bool checkBounds = true) {
+               RuntimeDeps* outDeps = nullptr, bool checkBounds = true,
+               std::string* outIrText = nullptr) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds);
@@ -554,6 +571,12 @@ int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDy
 
     if (outDeps) {
         *outDeps = analyzeModuleRuntimeDeps(*irModule);
+    }
+    if (outIrText) {
+        std::ostringstream irOss;
+        sph::IRPrinter irPrinter(irOss);
+        irPrinter.print(*irModule);
+        *outIrText = irOss.str();
     }
 
     if (!outPath.empty()) {
@@ -646,21 +669,64 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
              const std::vector<std::string>& extraLibs = {},
              const std::vector<std::filesystem::path>& libSearchPaths = {},
              bool subsystemExplicit = false, bool checkBounds = true,
-             const std::string& sanitizeFlags = "", bool useLlvmBackend = false) {
+             const std::string& sanitizeFlags = "", bool useLlvmBackend = false,
+             bool noPie = false, bool noCache = false) {
     std::filesystem::path srcPath(path);
     if (outExe.empty()) {
         outExe = srcPath.stem().string() + target.getExecutableExtension();
     }
 
     bool effectiveLlvm = useLlvmBackend || (target.getArch() == sph::TargetArch::AArch64);
-    std::filesystem::path codePath = srcPath.stem().string() + (effectiveLlvm ? ".ll" : ".s");
+    bool useCache = !noCache && !effectiveLlvm && !target.isCrossCompileFromHost() && sanitizeFlags.empty();
 
     RuntimeDeps runtimeDeps;
-    int emitRes = effectiveLlvm
-        ? cmdEmitLlvm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, checkBounds, &runtimeDeps)
-        : cmdEmitAsm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, &runtimeDeps, checkBounds);
-    if (emitRes != 0) {
-        return emitRes;
+    sph::IncrementalCache cache;
+    std::string cacheKey;
+    std::filesystem::path linkInputPath;
+    std::filesystem::path codePath = srcPath.stem().string() + (effectiveLlvm ? ".ll" : ".s");
+    std::filesystem::path tempObjPath;
+
+    if (useCache) {
+        sph::IncrementalCacheKeyInput keyIn;
+        keyIn.sourcePath = srcPath;
+        keyIn.target = target;
+        keyIn.optLevel = optLevel;
+        keyIn.forceDynamic = forceDynamic;
+        keyIn.debugInfo = debugInfo;
+        keyIn.checkBounds = checkBounds;
+        keyIn.useLlvmBackend = effectiveLlvm;
+        keyIn.sanitizeFlags = sanitizeFlags;
+        cacheKey = cache.computeKey(keyIn);
+        if (auto hit = cache.lookup(cacheKey)) {
+            runtimeDeps.needsNet = hit->linkNet;
+            runtimeDeps.needsGui = hit->needsGui;
+            runtimeDeps.needsAsync = hit->needsAsync;
+            runtimeDeps.needsCompat = hit->needsCompat;
+            linkInputPath = hit->objPath;
+        }
+    }
+
+    std::string irTextForCache;
+    if (linkInputPath.empty()) {
+        int emitRes = effectiveLlvm
+            ? cmdEmitLlvm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, checkBounds, &runtimeDeps)
+            : cmdEmitAsm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, &runtimeDeps, checkBounds,
+                         useCache ? &irTextForCache : nullptr);
+        if (emitRes != 0) {
+            return emitRes;
+        }
+        linkInputPath = codePath;
+        if (useCache) {
+            sph::Linker asmLinker;
+            std::string asmErr;
+            tempObjPath = std::filesystem::temp_directory_path() / (srcPath.stem().string() + "_" + cacheKey.substr(0, 8) + ".o");
+            if (asmLinker.assembleToObject(codePath, tempObjPath, asmErr, debugInfo, target)) {
+                cache.storeObject(cacheKey, tempObjPath, irTextForCache,
+                                  runtimeDeps.needsNet, runtimeDeps.needsGui,
+                                  runtimeDeps.needsAsync, runtimeDeps.needsCompat);
+                linkInputPath = tempObjPath;
+            }
+        }
     }
 
     bool linkNet = false;
@@ -678,10 +744,10 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
     std::string errorMsg;
     std::string optFlag = (optLevel != sph::OptimizationLevel::O0) ? sph::optimizationLevelToString(optLevel) : "";
     bool linkOk = effectiveLlvm
-        ? linker.linkLLVMExecutable(codePath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target,
-                                    guiSubsystem, guiLib, resObj, extraLibs, libSearchPaths, linkNet, sanitizeFlags)
-        : linker.linkExecutable(codePath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target,
-                                guiSubsystem, guiLib, resObj, extraLibs, libSearchPaths, linkNet, sanitizeFlags);
+        ? linker.linkLLVMExecutable(linkInputPath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target,
+                                    guiSubsystem, guiLib, resObj, extraLibs, libSearchPaths, linkNet, sanitizeFlags, noPie)
+        : linker.linkExecutable(linkInputPath, outExe, runtimeLibs, errorMsg, optFlag, debugInfo, target,
+                                guiSubsystem, guiLib, resObj, extraLibs, libSearchPaths, linkNet, sanitizeFlags, noPie);
 
     if (!resObj.empty()) {
         std::error_code ec;
@@ -697,13 +763,17 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
             std::cout << "sphc: target output generated: " << codePath.string() << "\n";
             return 0;
         }
-        std::filesystem::remove(codePath);
+        std::error_code ec;
+        std::filesystem::remove(codePath, ec);
+        if (!tempObjPath.empty()) std::filesystem::remove(tempObjPath, ec);
         std::cerr << "error: " << errorMsg << "\n";
         return 1;
     }
 
-    // Clean up temporary .s / .ll file on successful host link
-    std::filesystem::remove(codePath);
+    // Clean up temporary .s / .ll / .o files on successful host link
+    std::error_code ec;
+    std::filesystem::remove(codePath, ec);
+    if (!tempObjPath.empty()) std::filesystem::remove(tempObjPath, ec);
 
     std::cout << "Successfully compiled: " << outExe << " (target: " << target.getShortName()
               << ", backend: " << (effectiveLlvm ? "llvm" : "native")
@@ -718,7 +788,8 @@ int cmdRun(const std::string& path, bool forceDynamic = false,
            const std::vector<std::string>& extraLibs = {},
            const std::vector<std::filesystem::path>& libSearchPaths = {},
            bool subsystemExplicit = false, bool checkBounds = true,
-           const std::string& sanitizeFlags = "", bool useLlvmBackend = false) {
+           const std::string& sanitizeFlags = "", bool useLlvmBackend = false,
+           bool noPie = false, bool noCache = false) {
     if (target.isCrossCompileFromHost()) {
         std::cerr << "error: 'run' command cannot execute binaries cross-compiled for target '"
                   << target.getCanonicalTriple() << "' on host system '"
@@ -732,20 +803,15 @@ int cmdRun(const std::string& path, bool forceDynamic = false,
     std::string tempExe = (std::filesystem::temp_directory_path() / (srcPath.stem().string() + ext)).string();
 
     int buildRes = cmdBuild(path, tempExe, forceDynamic, optLevel, debugInfo, target, isGui, iconPath,
-                            extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend);
+                            extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend, noPie, noCache);
     if (buildRes != 0) {
         return buildRes;
     }
 
-    std::string runCmd = "\"" + tempExe + "\"";
-    int exitCode = std::system(runCmd.c_str());
-#if !defined(_WIN32)
-    if (WIFEXITED(exitCode)) {
-        exitCode = WEXITSTATUS(exitCode);
-    }
-#endif
-    std::filesystem::remove(tempExe);
-    return exitCode;
+    auto runRes = sph::Process::run(tempExe, {});
+    std::error_code ec;
+    std::filesystem::remove(tempExe, ec);
+    return runRes.started ? runRes.exitCode : 1;
 }
 
 static int runSphTestFile(const std::string& filePath, const std::string& filter,
@@ -949,13 +1015,9 @@ static int runSphTestFile(const std::string& filePath, const std::string& filter
         return 1;
     }
 
-    std::string runCmd = "\"" + exePath.string() + "\"";
-    int rc = std::system(runCmd.c_str());
-#if !defined(_WIN32)
-    if (WIFEXITED(rc)) rc = WEXITSTATUS(rc);
-#endif
+    auto runRes = sph::Process::run(exePath.string(), {});
     std::filesystem::remove(exePath, ec);
-    return rc;
+    return runRes.started ? runRes.exitCode : 1;
 }
 
 int cmdTest(const std::string& path, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
@@ -1001,8 +1063,8 @@ int cmdTest(const std::string& path, sph::OptimizationLevel optLevel = sph::Opti
     for (const auto& tb : testBins) {
         if (std::filesystem::exists(tb)) {
             std::cout << "Executing SantientPHP test suite (" << tb.string() << ")...\n";
-            std::string cmd = "\"" + tb.string() + "\"";
-            return std::system(cmd.c_str());
+            auto res = sph::Process::run(tb.string(), {});
+            return res.started ? res.exitCode : 1;
         }
     }
     std::cout << "No test suite executable found. Specify a test file or directory: sphc test <path>\n";
@@ -1239,7 +1301,14 @@ int cmdPkg(int argc, char* argv[]) {
     }
 
     if (subcmd == "verify") {
-        if (!sph::PackageManager::verifyLockfile(".", err)) {
+        std::string pubkeyHex;
+        for (int i = 3; i < argc; ++i) {
+            std::string_view arg = argv[i];
+            if (arg.rfind("--pubkey=", 0) == 0) {
+                pubkeyHex = std::string(arg.substr(9));
+            }
+        }
+        if (!sph::PackageManager::verifyLockfile(".", err, pubkeyHex)) {
             std::cerr << "error: " << err << "\n";
             return 1;
         }
@@ -1261,6 +1330,158 @@ int cmdPkg(int argc, char* argv[]) {
 }
 
 } // namespace
+
+int cmdLint(const std::string& targetPath, bool denyWarnings, const std::string& format) {
+    sph::LintEngine engine;
+    std::vector<std::filesystem::path> files;
+    std::filesystem::path root = targetPath.empty() ? std::filesystem::path(".") : std::filesystem::path(targetPath);
+    std::error_code ec;
+    if (std::filesystem::is_directory(root, ec)) {
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".sph") {
+                files.push_back(entry.path());
+            }
+        }
+        std::sort(files.begin(), files.end());
+    } else {
+        files.push_back(root);
+    }
+
+    std::vector<sph::LintIssue> allIssues;
+    for (const auto& f : files) {
+        std::ifstream ifs(f, std::ios::binary);
+        if (!ifs.is_open()) {
+            std::cerr << "error: cannot open '" << f.string() << "'\n";
+            return 1;
+        }
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        auto issues = engine.lintSource(f.string(), content);
+        allIssues.insert(allIssues.end(), issues.begin(), issues.end());
+    }
+
+    if (format == "json") {
+        std::cout << sph::LintEngine::formatJson(allIssues) << "\n";
+    } else if (format == "sarif") {
+        std::cout << sph::LintEngine::formatSarif(allIssues) << "\n";
+    } else {
+        std::string txt = sph::LintEngine::formatText(allIssues);
+        if (!txt.empty()) std::cout << txt;
+        else std::cout << "lint: 0 issues found across " << files.size() << " file(s)\n";
+    }
+
+    bool hasErrors = false;
+    bool hasWarnings = false;
+    for (const auto& is : allIssues) {
+        if (is.severity == sph::LintSeverity::Error) hasErrors = true;
+        if (is.severity == sph::LintSeverity::Warning) hasWarnings = true;
+    }
+    if (hasErrors || (denyWarnings && hasWarnings)) return 1;
+    return 0;
+}
+
+int cmdProfile(const std::string& path, bool forceDynamic, sph::OptimizationLevel optLevel,
+               const sph::Target& target, bool profileMem, const std::string& traceOutPath) {
+    sph::CompileProfiler profiler;
+    sph::SourceManager sm;
+    sph::DiagnosticEmitter emitter(sm, &std::cerr);
+
+    uint32_t fileId = 0;
+    {
+        sph::ScopedProfileStage st(&profiler, "LoadAndLex");
+        auto optId = sm.loadFile(path);
+        if (!optId) {
+            std::cerr << "error: could not open file '" << path << "'\n";
+            return 1;
+        }
+        fileId = *optId;
+    }
+
+    std::unique_ptr<sph::ProgramAST> program;
+    {
+        sph::ScopedProfileStage st(&profiler, "Parser");
+        sph::Parser parser(fileId, sm, &emitter);
+        program = parser.parseProgram();
+        if (emitter.hasErrors() || !program) return 1;
+    }
+
+    {
+        sph::ScopedProfileStage st(&profiler, "SemanticAndBorrowCheck");
+        sph::SemanticAnalyzer analyzer(emitter);
+        if (forceDynamic) analyzer.setDynamicMode(true);
+        if (!analyzer.analyze(*program) || emitter.hasErrors()) return 1;
+    }
+
+    std::unique_ptr<sph::IRModule> irModule;
+    {
+        sph::ScopedProfileStage st(&profiler, "IRGen");
+        sph::IRGenerator irGen;
+        irModule = irGen.generate(*program, path, &sm);
+        if (!irModule) return 1;
+    }
+
+    {
+        sph::ScopedProfileStage st(&profiler, "Optimizer");
+        auto pm = sph::PassManager::createForLevel(optLevel);
+        pm.run(*irModule);
+    }
+
+    std::filesystem::path srcPath(path);
+    std::filesystem::path tempAsm = std::filesystem::temp_directory_path() / (srcPath.stem().string() + "_prof.s");
+    std::filesystem::path tempExe = std::filesystem::temp_directory_path() / (srcPath.stem().string() + "_prof" + target.getExecutableExtension());
+    {
+        sph::ScopedProfileStage st(&profiler, "X86_64CodeGen");
+        std::ofstream out(tempAsm);
+        sph::X86_64CodeGen cg(out);
+        cg.setTarget(target);
+        cg.setOptimizationLevel(optLevel);
+        cg.generate(*irModule);
+    }
+
+    {
+        sph::ScopedProfileStage st(&profiler, "Linker");
+        auto deps = analyzeModuleRuntimeDeps(*irModule);
+        bool linkNet = false;
+        auto libs = resolveModularRuntimeLibs(deps, linkNet);
+        sph::Linker linker;
+        std::string errMsg;
+        if (!linker.linkExecutable(tempAsm, tempExe, libs, errMsg,
+                                   sph::optimizationLevelToString(optLevel), false, target,
+                                   false, "", "", {}, {}, linkNet)) {
+            std::cerr << "error: " << errMsg << "\n";
+            std::error_code ec;
+            std::filesystem::remove(tempAsm, ec);
+            return 1;
+        }
+    }
+
+    std::cout << profiler.formatSummary();
+    if (!traceOutPath.empty()) {
+        if (profiler.writeChromeTrace(traceOutPath)) {
+            std::cout << "Wrote Chrome trace to: " << traceOutPath << "\n";
+        }
+    }
+
+    int runRc = 0;
+    if (profileMem) {
+#if defined(_WIN32)
+        _putenv_s("SPH_MEM_PROFILE", "1");
+#else
+        setenv("SPH_MEM_PROFILE", "1", 1);
+#endif
+        auto r = sph::Process::run(tempExe.string(), {});
+        runRc = r.started ? r.exitCode : 1;
+#if defined(_WIN32)
+        _putenv_s("SPH_MEM_PROFILE", "0");
+#else
+        unsetenv("SPH_MEM_PROFILE");
+#endif
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(tempAsm, ec);
+    std::filesystem::remove(tempExe, ec);
+    return runRc;
+}
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
@@ -1291,13 +1512,18 @@ int main(int argc, char* argv[]) {
     }
 
     if (arg1 == "bench" || arg1 == "benchmark") {
-        std::string script = "python tools/benchmarks/run_benchmarks.py";
-        return std::system(script.c_str());
+        auto res = sph::Process::run("python", {"tools/benchmarks/run_benchmarks.py"});
+        return res.started ? res.exitCode : 1;
     }
 
     if (arg1 == "lsp") {
         sph::lsp::LspServer server;
         return server.run(std::cin, std::cout);
+    }
+
+    if (arg1 == "dap") {
+        sph::dap::DapServer dapServer;
+        return dapServer.run(std::cin, std::cout);
     }
 
     if (arg1 == "init") {
@@ -1334,8 +1560,13 @@ int main(int argc, char* argv[]) {
     bool checkBounds = true;
     bool boundsExplicit = false;
     bool useLlvmBackend = false;
+    bool noPie = false;
+    bool noCache = false;
     std::string sanitizeFlags;
     std::string testFilter;
+    bool denyWarnings = false;
+    bool profileMem = false;
+    std::string traceOutPath;
     std::string iconPath;
     std::vector<std::string> extraLibs;
     std::vector<std::filesystem::path> libSearchPaths;
@@ -1375,6 +1606,18 @@ int main(int argc, char* argv[]) {
                 optLevel = sph::OptimizationLevel::O2;
                 optSpecified = true;
             }
+        } else if (a == "--no-pie") {
+            noPie = true;
+        } else if (a == "--no-cache") {
+            noCache = true;
+        } else if (a == "--deny-warnings") {
+            denyWarnings = true;
+        } else if (a == "--profile-time") {
+            // enabled by default in sphc profile
+        } else if (a == "--profile-mem") {
+            profileMem = true;
+        } else if (a.rfind("--trace-out=", 0) == 0) {
+            traceOutPath = std::string(a.substr(12));
         } else if (a.rfind("--backend=", 0) == 0) {
             std::string b = std::string(a.substr(10));
             if (b == "llvm") {
@@ -1502,7 +1745,7 @@ int main(int argc, char* argv[]) {
 
     if (srcFile.empty() && (arg1 == "check" || arg1 == "ir" || arg1 == "emit-asm" ||
                             arg1 == "emit-llvm" || arg1 == "build" || arg1 == "run" || arg1 == "fmt" ||
-                            arg1 == "inspect")) {
+                            arg1 == "inspect" || arg1 == "profile")) {
         auto manifest = sph::Manifest::findInPath(".");
         if (manifest && !manifest->entry.empty()) {
             srcFile = manifest->entry;
@@ -1583,7 +1826,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         return cmdBuild(srcFile, outPath, forceDynamic, optLevel, debugInfo, target, isGui, iconPath,
-                        extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend);
+                        extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend, noPie, noCache);
     }
 
     if (arg1 == "run") {
@@ -1593,13 +1836,30 @@ int main(int argc, char* argv[]) {
         }
         sph::Target runTarget = targetExplicit ? target : sph::Target::getHostTarget();
         return cmdRun(srcFile, forceDynamic, optLevel, debugInfo, runTarget, isGui, iconPath,
-                      extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend);
+                      extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags, useLlvmBackend, noPie, noCache);
     }
 
     if (arg1 == "test") {
         sph::Target testTarget = targetExplicit ? target : sph::Target::getHostTarget();
         bool testBounds = boundsExplicit ? checkBounds : true;
         return cmdTest(srcFile, optLevel, debugInfo, testTarget, testFilter, testBounds, sanitizeFlags);
+    }
+
+    if (arg1 == "lint") {
+        std::string fmt = (docFormat == "html") ? "text" : docFormat;
+        for (int i = 2; i < argc; ++i) {
+            std::string_view a = argv[i];
+            if (a.rfind("--format=", 0) == 0) fmt = std::string(a.substr(9));
+        }
+        return cmdLint(srcFile, denyWarnings, fmt);
+    }
+
+    if (arg1 == "profile") {
+        if (srcFile.empty()) {
+            std::cerr << "error: missing source file argument for 'profile'\n";
+            return 1;
+        }
+        return cmdProfile(srcFile, forceDynamic, optLevel, target, profileMem, traceOutPath);
     }
 
     if (arg1 == "clean") {

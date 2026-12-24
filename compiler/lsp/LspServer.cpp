@@ -1,6 +1,8 @@
 #include "LspServer.hpp"
 #include "compiler/Version.hpp"
+#include "compiler/formatter/Formatter.hpp"
 #include "compiler/lexer/Lexer.hpp"
+#include "compiler/lint/LintEngine.hpp"
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -105,6 +107,18 @@ std::string LspServer::handleMessage(const std::string& rawJson, std::ostream* o
     if (method == "textDocument/definition") {
         return formatResponse(id, handleDefinition(id, params));
     }
+    if (method == "textDocument/references") {
+        return formatResponse(id, handleReferences(id, params));
+    }
+    if (method == "textDocument/codeAction") {
+        return formatResponse(id, handleCodeAction(id, params));
+    }
+    if (method == "textDocument/inlayHint") {
+        return formatResponse(id, handleInlayHint(id, params));
+    }
+    if (method == "textDocument/formatting") {
+        return formatResponse(id, handleFormatting(id, params));
+    }
     if (method == "textDocument/documentSymbol") {
         return formatResponse(id, handleDocumentSymbol(id, params));
     }
@@ -141,6 +155,10 @@ JsonValue LspServer::handleInitialize(const JsonValue& /*id*/, const JsonValue& 
             {"triggerCharacters", JsonValue(triggerChars)}
         }},
         {"definitionProvider", JsonValue(true)},
+        {"referencesProvider", JsonValue(true)},
+        {"codeActionProvider", JsonValue(true)},
+        {"inlayHintProvider", JsonValue(true)},
+        {"documentFormattingProvider", JsonValue(true)},
         {"documentSymbolProvider", JsonValue(true)},
         {"renameProvider", JsonValue::Object{
             {"prepareProvider", JsonValue(true)}
@@ -202,6 +220,7 @@ void LspServer::handleDidClose(const JsonValue& params, std::ostream* out) {
     const auto& doc = params["textDocument"];
     std::string uri = doc["uri"].asString();
     m_documents.erase(uri);
+    m_astCache.erase(uri);
 
     // Clear diagnostics on client
     if (out) {
@@ -256,6 +275,30 @@ void LspServer::publishDiagnostics(const std::string& uri, const std::string& te
             {"message", JsonValue(diag.message)}
         };
         diagArray.push_back(std::move(d));
+    }
+
+    if (program) {
+        LintEngine linter;
+        auto lintIssues = linter.lintProgram(*program, sm, fileId);
+        for (const auto& li : lintIssues) {
+            int sLine = li.line > 0 ? static_cast<int>(li.line - 1) : 0;
+            int sCol = li.column > 0 ? static_cast<int>(li.column - 1) : 0;
+            int eLine = li.endLine > 0 ? static_cast<int>(li.endLine - 1) : sLine;
+            int eCol = li.endColumn > 0 ? static_cast<int>(li.endColumn - 1) : (sCol + 1);
+            if (eCol <= sCol && eLine == sLine) eCol = sCol + 1;
+            int sev = (li.severity == LintSeverity::Error) ? 1 :
+                      (li.severity == LintSeverity::Warning) ? 2 : 3;
+            diagArray.push_back(JsonValue::Object{
+                {"range", JsonValue::Object{
+                    {"start", JsonValue::Object{{"line", JsonValue(sLine)}, {"character", JsonValue(sCol)}}},
+                    {"end", JsonValue::Object{{"line", JsonValue(eLine)}, {"character", JsonValue(eCol)}}}
+                }},
+                {"severity", JsonValue(sev)},
+                {"code", JsonValue(li.code)},
+                {"source", JsonValue("sphc-lint")},
+                {"message", JsonValue(li.message)}
+            });
+        }
     }
 
     JsonValue notificationParams = JsonValue::Object{
@@ -558,14 +601,10 @@ JsonValue LspServer::handleCompletion(const JsonValue& /*id*/, const JsonValue& 
         addItem(b, 3, det);
     }
 
-    // 4. In-scope AST symbols from document
+    // 4. In-scope AST symbols from document (via AST cache)
     auto it = m_documents.find(uri);
     if (it != m_documents.end()) {
-        SourceManager sm;
-        uint32_t fileId = sm.addSource(uri, it->second.text);
-        DiagnosticEmitter emitter(sm, nullptr);
-        Parser parser(fileId, sm, &emitter);
-        auto program = parser.parseProgram();
+        auto program = getOrParseProgram(uri, it->second.text);
         if (program) {
             for (const auto& fn : program->getFunctions()) {
                 addItem(fn->getName(), 3, "fn " + fn->getName() + "(...): " + fn->getReturnType());
@@ -1065,6 +1104,185 @@ JsonValue LspServer::handleDocumentSymbol(const JsonValue& /*id*/, const JsonVal
     }
 
     return JsonValue(std::move(symbols));
+}
+
+std::shared_ptr<ProgramAST> LspServer::getOrParseProgram(const std::string& uri, const std::string& text) const {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    auto cit = m_astCache.find(uri);
+    if (cit != m_astCache.end() && cit->second.textHash == h && cit->second.program) {
+        return cit->second.program;
+    }
+    SourceManager sm;
+    uint32_t fid = sm.addSource(uri, text);
+    DiagnosticEmitter emitter(sm, nullptr);
+    Parser parser(fid, sm, &emitter);
+    std::shared_ptr<ProgramAST> prog = parser.parseProgram();
+    if (prog) {
+        m_astCache[uri] = CachedAstEntry{h, prog};
+    }
+    return prog;
+}
+
+JsonValue LspServer::handleReferences(const JsonValue& /*id*/, const JsonValue& params) {
+    std::string uri = params["textDocument"]["uri"].asString();
+    int line = static_cast<int>(params["position"]["line"].asInt(0));
+    int character = static_cast<int>(params["position"]["character"].asInt(0));
+
+    auto it = m_documents.find(uri);
+    if (it == m_documents.end()) {
+        return JsonValue(JsonValue::Array{});
+    }
+    std::string word = getWordAtPosition(it->second.text, line, character);
+    if (word.empty()) {
+        return JsonValue(JsonValue::Array{});
+    }
+
+    auto isIdentChar = [](unsigned char c) {
+        return std::isalnum(c) || c == '_' || c == '$';
+    };
+
+    JsonValue::Array locations;
+    auto docs = collectWorkspaceDocuments(uri);
+    for (const auto& [docUri, docText] : docs) {
+        int curLine = 0;
+        size_t pos = 0;
+        while (pos <= docText.size()) {
+            size_t nl = docText.find('\n', pos);
+            std::string lineStr = (nl == std::string::npos) ? docText.substr(pos) : docText.substr(pos, nl - pos);
+            size_t scan = 0;
+            while (scan < lineStr.size()) {
+                size_t hit = lineStr.find(word, scan);
+                if (hit == std::string::npos) break;
+                bool leftOk = (hit == 0) || !isIdentChar(static_cast<unsigned char>(lineStr[hit - 1]));
+                size_t rightIdx = hit + word.size();
+                bool rightOk = (rightIdx >= lineStr.size()) || !isIdentChar(static_cast<unsigned char>(lineStr[rightIdx]));
+                if (leftOk && rightOk) {
+                    locations.push_back(JsonValue::Object{
+                        {"uri", JsonValue(docUri)},
+                        {"range", JsonValue::Object{
+                            {"start", JsonValue::Object{{"line", JsonValue(curLine)}, {"character", JsonValue(static_cast<int>(hit))}}},
+                            {"end", JsonValue::Object{{"line", JsonValue(curLine)}, {"character", JsonValue(static_cast<int>(rightIdx))}}}
+                        }}
+                    });
+                }
+                scan = hit + word.size();
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+            ++curLine;
+        }
+    }
+    return JsonValue(std::move(locations));
+}
+
+JsonValue LspServer::handleCodeAction(const JsonValue& /*id*/, const JsonValue& params) {
+    std::string uri = params["textDocument"]["uri"].asString();
+    JsonValue::Array actions;
+    const auto& diags = params["context"]["diagnostics"].asArray();
+    for (const auto& diag : diags) {
+        std::string code = diag["code"].asString();
+        const JsonValue& range = diag["range"];
+        if (code == "L001") {
+            JsonValue editRange = JsonValue::Object{
+                {"start", range["start"]},
+                {"end", range["start"]}
+            };
+            actions.push_back(JsonValue::Object{
+                {"title", JsonValue("Prefix unused variable with '_'")},
+                {"kind", JsonValue("quickfix")},
+                {"edit", JsonValue::Object{
+                    {"changes", JsonValue::Object{
+                        {uri, JsonValue::Array{
+                            JsonValue::Object{{"range", editRange}, {"newText", JsonValue("_")}}
+                        }}
+                    }}
+                }}
+            });
+        } else if (code == "L002") {
+            actions.push_back(JsonValue::Object{
+                {"title", JsonValue("Variable does not need 'mut'")},
+                {"kind", JsonValue("quickfix")}
+            });
+        }
+    }
+    return JsonValue(std::move(actions));
+}
+
+JsonValue LspServer::handleInlayHint(const JsonValue& /*id*/, const JsonValue& params) {
+    std::string uri = params["textDocument"]["uri"].asString();
+    auto it = m_documents.find(uri);
+    if (it == m_documents.end()) {
+        return JsonValue(JsonValue::Array{});
+    }
+    auto prog = getOrParseProgram(uri, it->second.text);
+    if (!prog) {
+        return JsonValue(JsonValue::Array{});
+    }
+
+    JsonValue::Array hints;
+    for (const auto& fn : prog->getFunctions()) {
+        if (!fn || fn->isExtern()) continue;
+        for (const auto& st : fn->getBody().getStatements()) {
+            const auto* vd = dynamic_cast<const VarDeclStmt*>(st.get());
+            if (!vd || vd->getTypeAnnotation().has_value()) continue;
+            std::string inferred;
+            if (dynamic_cast<const IntegerLiteralExpr*>(&vd->getInitializer())) inferred = ": i32";
+            else if (dynamic_cast<const FloatLiteralExpr*>(&vd->getInitializer())) inferred = ": f64";
+            else if (dynamic_cast<const StringLiteralExpr*>(&vd->getInitializer())) inferred = ": string";
+            else if (dynamic_cast<const BoolLiteralExpr*>(&vd->getInitializer())) inferred = ": bool";
+            if (!inferred.empty() && vd->getSpan().start.line > 0) {
+                int ln = static_cast<int>(vd->getSpan().start.line - 1);
+                std::string lineStr = getLine(it->second.text, ln);
+                size_t namePos = lineStr.find(vd->getName());
+                if (namePos != std::string::npos) {
+                    hints.push_back(JsonValue::Object{
+                        {"position", JsonValue::Object{
+                            {"line", JsonValue(ln)},
+                            {"character", JsonValue(static_cast<int>(namePos + vd->getName().size()))}
+                        }},
+                        {"label", JsonValue(inferred)},
+                        {"kind", JsonValue(1)}
+                    });
+                }
+            }
+        }
+    }
+    return JsonValue(std::move(hints));
+}
+
+JsonValue LspServer::handleFormatting(const JsonValue& /*id*/, const JsonValue& params) {
+    std::string uri = params["textDocument"]["uri"].asString();
+    auto it = m_documents.find(uri);
+    if (it == m_documents.end()) {
+        return JsonValue(JsonValue::Array{});
+    }
+    Formatter formatter;
+    auto res = formatter.format(it->second.text);
+    if (!res.success) {
+        return JsonValue(JsonValue::Array{});
+    }
+    int endLine = 0;
+    size_t lastNl = 0;
+    for (size_t i = 0; i < it->second.text.size(); ++i) {
+        if (it->second.text[i] == '\n') {
+            ++endLine;
+            lastNl = i + 1;
+        }
+    }
+    int endCol = static_cast<int>(it->second.text.size() - lastNl);
+    return JsonValue(JsonValue::Array{
+        JsonValue::Object{
+            {"range", JsonValue::Object{
+                {"start", JsonValue::Object{{"line", JsonValue(0)}, {"character", JsonValue(0)}}},
+                {"end", JsonValue::Object{{"line", JsonValue(endLine)}, {"character", JsonValue(endCol)}}}
+            }},
+            {"newText", JsonValue(res.formattedCode)}
+        }
+    });
 }
 
 void LspServer::sendFramedMessage(std::ostream& out, const std::string& payload) {

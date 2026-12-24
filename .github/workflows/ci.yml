@@ -88,6 +88,8 @@ jobs:
       - name: Execute Full Test Suite under Xvfb
         run: |
           xvfb-run -a ./build/bin/sph_tests
+          ./build/bin/sphc test tests/sph
+          ./build/bin/sphc lint --deny-warnings examples/hello.sph
 
       - name: Run Native X11 GUI Smoke Test under Xvfb
         run: |
@@ -173,11 +175,12 @@ jobs:
 
       - name: Run Test Suite & Fuzzer under ASan + UBSan
         env:
-          ASAN_OPTIONS: detect_leaks=0:strict_string_checks=1:abort_on_error=1
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           xvfb-run -a ./build/bin/sph_tests
           ./build/bin/sph_diff_fuzz --iterations 100 --native 0
+          ./build/bin/sph_fuzz_lp
 
   sanitize-tsan:
     name: Sanitize (Linux TSan)
@@ -211,3 +214,31 @@ jobs:
           ./build/bin/sph_tests -f "Concurrency"
           ./build/bin/sph_tests -f "Slab"
           ./build/bin/sph_tests -f "Memory Safety"
+
+  coverage-linux:
+    name: Code Coverage (Linux GCC + gcovr)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build and coverage dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ cmake ninja-build libsqlite3-dev libx11-dev libgl1-mesa-dev xvfb gcovr
+
+      - name: Configure CMake with Coverage
+        run: |
+          cmake -B build-cov -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSPH_COVERAGE=ON
+
+      - name: Build and Run Instrumented Suite
+        run: |
+          ninja -C build-cov sph_tests sphc
+          xvfb-run -a ./build-cov/bin/sph_tests
+          ./build-cov/bin/sphc test tests/sph
+
+      - name: Generate Coverage Report
+        run: |
+          mkdir -p coverage
+          gcovr -r . --filter 'compiler/' --filter 'runtime/' --txt-metric branch --txt-summary --xml coverage/cobertura.xml

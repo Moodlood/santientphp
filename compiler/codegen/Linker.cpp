@@ -1,97 +1,52 @@
 #include "Linker.hpp"
+#include "compiler/common/Process.hpp"
 #include <chrono>
-#include <cstdlib>
 #include <sstream>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
+namespace sph {
 
-static std::string findExecutableInPath(const std::string& name) {
-    char buf[MAX_PATH];
-    DWORD len = SearchPathA(NULL, name.c_str(), ".exe", MAX_PATH, buf, NULL);
-    if (len > 0 && len < MAX_PATH) {
-        return std::string(buf, len);
+namespace {
+
+std::string formatCommandForDiagnostics(const std::string& exe, const std::vector<std::string>& args) {
+    std::ostringstream oss;
+    oss << Process::quoteWindowsArg(exe);
+    for (const auto& a : args) {
+        oss << ' ' << Process::quoteWindowsArg(a);
     }
-    return "";
+    return oss.str();
 }
-#else
-#include <sys/wait.h>
-#include <unistd.h>
-#include <wordexp.h>
 
-static std::string findExecutableInPath(const std::string& name) {
-    if (name.find('/') != std::string::npos) {
-        return access(name.c_str(), X_OK) == 0 ? name : "";
-    }
-    const char* pathEnv = std::getenv("PATH");
-    if (!pathEnv) return "";
-    std::stringstream ss(pathEnv);
-    std::string dir;
-    while (std::getline(ss, dir, ':')) {
-        if (dir.empty()) continue;
-        std::string full = dir + "/" + name;
-        if (access(full.c_str(), X_OK) == 0) {
-            return full;
+#ifdef SPH_SANITIZE_LINK_FLAGS
+void splitSanitizerTokens(const std::string& sanitizeFlags, std::vector<std::string>& outArgs) {
+    std::istringstream iss(sanitizeFlags);
+    std::string tok;
+    while (iss >> tok) {
+        if (!tok.empty()) {
+            outArgs.push_back(tok);
         }
     }
-    return "";
 }
 #endif
 
-#if defined(_WIN32)
-
-static int runProcessDirect(const std::string& commandLine) {
-    std::wstring wcmd(commandLine.begin(), commandLine.end());
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    ZeroMemory(&pi, sizeof(pi));
-
-    std::vector<wchar_t> cmdBuf(wcmd.begin(), wcmd.end());
-    cmdBuf.push_back(L'\0');
-
-    if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-        return -1;
+bool validateLinkerInputs(const std::vector<std::string>& extraLibs,
+                          const std::string& sanitizeFlags,
+                          std::string& errorMsg) {
+    for (const auto& lib : extraLibs) {
+        if (!Process::isValidLibraryName(lib)) {
+            errorMsg = "invalid library name '" + lib + "' passed via -l";
+            return false;
+        }
     }
-
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    return static_cast<int>(exitCode);
+    if (!sanitizeFlags.empty() && !Process::isValidSanitizerList(sanitizeFlags)) {
+        errorMsg = "invalid sanitizer mode list '" + sanitizeFlags + "' passed via --sanitize";
+        return false;
+    }
+    return true;
 }
-#else
-#include <sys/wait.h>
-#include <unistd.h>
-#include <wordexp.h>
 
-static int runProcessDirect(const std::string& commandLine) {
-    wordexp_t p;
-    if (wordexp(commandLine.c_str(), &p, WRDE_NOCMD) != 0) {
-        return -1;
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-        execvp(p.we_wordv[0], p.we_wordv);
-        _exit(127);
-    }
-    wordfree(&p);
-    if (pid < 0) return -1;
-    int status = 0;
-    waitpid(pid, &status, 0);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-#endif
-
-namespace sph {
+} // namespace
 
 std::optional<std::string> Linker::findCrossToolchain(const Target& target) const {
     if (target.isHost()) {
@@ -106,7 +61,7 @@ std::optional<std::string> Linker::findCrossToolchain(const Target& target) cons
 
     for (const auto& cand : candidates) {
         if (cand.empty()) continue;
-        if (!findExecutableInPath(cand).empty()) {
+        if (!Process::findExecutable(cand).empty()) {
             return cand;
         }
     }
@@ -148,12 +103,17 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
                            const std::vector<std::string>& extraLibs,
                            const std::vector<std::filesystem::path>& libSearchPaths,
                            bool linkNetwork,
-                           const std::string& sanitizeFlags) const {
+                           const std::string& sanitizeFlags,
+                           bool noPie) const {
+    if (!validateLinkerInputs(extraLibs, sanitizeFlags, errorMsg)) {
+        return false;
+    }
+
     std::string tool;
     if (target.isHost()) {
         static std::string cachedHostTool;
         if (cachedHostTool.empty()) {
-            std::string found = findExecutableInPath("gcc");
+            std::string found = Process::findExecutable("gcc");
             if (!found.empty()) {
                 cachedHostTool = found;
             } else {
@@ -180,110 +140,126 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
         tool = *crossToolOpt;
     }
 
-    std::ostringstream cmd;
-    cmd << "\"" << tool << "\" ";
+    std::vector<std::string> args;
     if (!target.isHost() && tool == "clang") {
-        cmd << "--target=" << target.getLLVMTriple() << " ";
+        args.push_back("--target=" + target.getLLVMTriple());
     }
     if (debugInfo) {
-        cmd << "-g ";
+        args.push_back("-g");
     } else {
 #ifdef SPH_SANITIZE_LINK_FLAGS
-        cmd << "-pipe ";
+        args.push_back("-pipe");
 #else
-        cmd << "-s -pipe ";
+        args.push_back("-s");
+        args.push_back("-pipe");
         if (target.getOS() == TargetOS::MacOS) {
-            cmd << "-Wl,-dead_strip ";
+            args.push_back("-Wl,-dead_strip");
         } else {
-            cmd << "-Wl,--gc-sections ";
+            args.push_back("-Wl,--gc-sections");
         }
 #endif
     }
 #ifdef SPH_SANITIZE_LINK_FLAGS
     if (target.isHost() && sanitizeFlags.empty()) {
-        cmd << SPH_SANITIZE_LINK_FLAGS << " ";
+        splitSanitizerTokens(SPH_SANITIZE_LINK_FLAGS, args);
     }
 #endif
     if (target.isHost() && !sanitizeFlags.empty()) {
-        cmd << "-fsanitize=" << sanitizeFlags << " ";
+        args.push_back("-fsanitize=" + sanitizeFlags);
     }
     for (const auto& searchPath : libSearchPaths) {
-        cmd << "-L\"" << searchPath.string() << "\" ";
+        args.push_back("-L" + searchPath.string());
     }
-    cmd << "\"" << asmPath.string() << "\" ";
+    args.push_back(asmPath.string());
 
     for (const auto& rtLib : runtimeLibPaths) {
         if (!rtLib.empty() && std::filesystem::exists(rtLib)) {
-            cmd << "\"" << rtLib.string() << "\" ";
+            args.push_back(rtLib.string());
         }
     }
     const bool hasGuiLib = !guiLibPath.empty() && std::filesystem::exists(guiLibPath);
     if (hasGuiLib) {
-        cmd << "\"" << guiLibPath.string() << "\" ";
+        args.push_back(guiLibPath.string());
     }
     if (!resourceObjPath.empty() && std::filesystem::exists(resourceObjPath)) {
-        cmd << "\"" << resourceObjPath.string() << "\" ";
+        args.push_back(resourceObjPath.string());
     }
-#if defined(_WIN32)
-    if (isGui) {
-        cmd << "-mwindows ";
-    }
-    if (isGui || hasGuiLib) {
-        cmd << "-static-libgcc -lcomctl32 -lcomdlg32 -lgdi32 -luser32 -lopengl32 -lole32 -luuid -lwinmm -ldbghelp ";
-        if (linkNetwork) {
-            cmd << "-lws2_32 ";
+
+    if (target.isWindows()) {
+        if (isGui) {
+            args.push_back("-mwindows");
         }
-    } else if (linkNetwork) {
-        cmd << "-static-libgcc -lws2_32 -ldbghelp ";
-    } else {
-        cmd << "-static-libgcc -ldbghelp ";
-    }
-#else
-#ifdef SPH_SANITIZE_LINK_FLAGS
-    const bool skipNoPie = target.isHost() && std::string(SPH_SANITIZE_LINK_FLAGS).find("thread") != std::string::npos;
-#else
-    const bool skipNoPie = !sanitizeFlags.empty();
-#endif
-    if (isGui || hasGuiLib) {
-        if (target.getOS() == TargetOS::MacOS) {
-            cmd << "-lpthread -ldl -lm ";
+        args.push_back("-static-libgcc");
+        args.push_back("-Wl,--dynamicbase");
+        args.push_back("-Wl,--high-entropy-va");
+        args.push_back("-Wl,--nxcompat");
+        if (isGui || hasGuiLib) {
+            for (const char* l : {"-lcomctl32", "-lcomdlg32", "-lgdi32", "-luser32",
+                                  "-lopengl32", "-lole32", "-luuid", "-lwinmm", "-ldbghelp"}) {
+                args.emplace_back(l);
+            }
+            if (linkNetwork) args.emplace_back("-lws2_32");
         } else {
-            cmd << (skipNoPie ? "-lpthread -ldl -lm -lX11 -lGL " : "-no-pie -lpthread -ldl -lm -lX11 -lGL ");
+            if (linkNetwork) args.emplace_back("-lws2_32");
+            args.emplace_back("-ldbghelp");
         }
+    } else if (target.getOS() == TargetOS::MacOS) {
+        args.emplace_back("-lpthread");
+        args.emplace_back("-ldl");
+        args.emplace_back("-lm");
     } else {
-        cmd << (skipNoPie ? "-lpthread -ldl -lm " : "-no-pie -lpthread -ldl -lm ");
-    }
+        // Linux ELF hardening: PIE + Full RELRO + non-executable stack
+#ifdef SPH_SANITIZE_LINK_FLAGS
+        const bool isTsan = target.isHost() && std::string(SPH_SANITIZE_LINK_FLAGS).find("thread") != std::string::npos;
+#else
+        const bool isTsan = false;
 #endif
+        if (noPie) {
+            args.emplace_back("-no-pie");
+        } else if (!isTsan && sanitizeFlags.empty()) {
+            args.emplace_back("-pie");
+        }
+        args.emplace_back("-Wl,-z,relro,-z,now");
+        args.emplace_back("-Wl,-z,noexecstack");
+        args.emplace_back("-lpthread");
+        args.emplace_back("-ldl");
+        args.emplace_back("-lm");
+        if (isGui || hasGuiLib) {
+            args.emplace_back("-lX11");
+            args.emplace_back("-lGL");
+        }
+    }
 
     for (const auto& lib : extraLibs) {
-        cmd << "-l" << lib << " ";
+        args.push_back("-l" + lib);
     }
 
-    cmd << "-o \"" << outputPath.string() << "\"";
+    args.emplace_back("-o");
+    args.push_back(outputPath.string());
 
     std::error_code ec;
     for (int r = 0; r < 5; ++r) {
         std::filesystem::remove(outputPath, ec);
-        if (!std::filesystem::exists(outputPath)) {
+        if (!std::filesystem::exists(outputPath, ec)) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
     }
 
-    int result = runProcessDirect(cmd.str());
-    if (result != 0) {
-        // Retry once after a brief delay in case antivirus or indexing locked the executable
+    auto res = Process::run(tool, args);
+    if (!res.started || res.exitCode != 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         std::filesystem::remove(outputPath, ec);
-        result = runProcessDirect(cmd.str());
+        res = Process::run(tool, args);
     }
 
-    if (result != 0) {
-        errorMsg = "linker command failed with exit code " + std::to_string(result) + ": " + cmd.str();
+    if (!res.started || res.exitCode != 0) {
+        errorMsg = "linker command failed with exit code " + std::to_string(res.exitCode) + ": " +
+                   formatCommandForDiagnostics(tool, args);
         return false;
     }
 
-    if (!std::filesystem::exists(outputPath)) {
+    if (!std::filesystem::exists(outputPath, ec)) {
         errorMsg = "linker reported success but output executable not found: " + outputPath.string();
         return false;
     }
@@ -304,8 +280,13 @@ bool Linker::linkLLVMExecutable(const std::filesystem::path& llvmIrPath,
                                 const std::vector<std::string>& extraLibs,
                                 const std::vector<std::filesystem::path>& libSearchPaths,
                                 bool linkNetwork,
-                                const std::string& sanitizeFlags) const {
-    std::string clangPath = findExecutableInPath("clang");
+                                const std::string& sanitizeFlags,
+                                bool noPie) const {
+    if (!validateLinkerInputs(extraLibs, sanitizeFlags, errorMsg)) {
+        return false;
+    }
+
+    std::string clangPath = Process::findExecutable("clang");
 #if defined(_WIN32)
     if (clangPath.empty() && std::filesystem::exists("C:\\msys64\\ucrt64\\bin\\clang.exe")) {
         clangPath = "C:\\msys64\\ucrt64\\bin\\clang.exe";
@@ -318,80 +299,123 @@ bool Linker::linkLLVMExecutable(const std::filesystem::path& llvmIrPath,
         return false;
     }
 
-    std::ostringstream cmd;
-    cmd << "\"" << clangPath << "\" -Wno-override-module ";
+    std::vector<std::string> args;
+    args.emplace_back("-Wno-override-module");
     if (!target.isHost()) {
-        cmd << "--target=" << target.getLLVMTriple() << " ";
+        args.push_back("--target=" + target.getLLVMTriple());
     }
-    if (!optLevel.empty()) {
-        cmd << "-O" << optLevel << " ";
-    } else {
-        cmd << "-O0 ";
-    }
-    if (debugInfo) {
-        cmd << "-g ";
-    } else {
-        cmd << "-s ";
-    }
+    args.push_back("-O" + (optLevel.empty() ? std::string("0") : optLevel));
+    args.emplace_back(debugInfo ? "-g" : "-s");
     if (target.isHost() && !sanitizeFlags.empty()) {
-        cmd << "-fsanitize=" << sanitizeFlags << " ";
+        args.push_back("-fsanitize=" + sanitizeFlags);
     }
     for (const auto& searchPath : libSearchPaths) {
-        cmd << "-L\"" << searchPath.string() << "\" ";
+        args.push_back("-L" + searchPath.string());
     }
-    cmd << "\"" << llvmIrPath.string() << "\" ";
+    args.push_back(llvmIrPath.string());
 
     for (const auto& rtLib : runtimeLibPaths) {
         if (!rtLib.empty() && std::filesystem::exists(rtLib)) {
-            cmd << "\"" << rtLib.string() << "\" ";
+            args.push_back(rtLib.string());
         }
     }
     const bool hasGuiLib = !guiLibPath.empty() && std::filesystem::exists(guiLibPath);
     if (hasGuiLib) {
-        cmd << "\"" << guiLibPath.string() << "\" ";
+        args.push_back(guiLibPath.string());
     }
     if (!resourceObjPath.empty() && std::filesystem::exists(resourceObjPath)) {
-        cmd << "\"" << resourceObjPath.string() << "\" ";
+        args.push_back(resourceObjPath.string());
     }
-#if defined(_WIN32)
-    if (isGui) cmd << "-mwindows ";
-    if (isGui || hasGuiLib) {
-        cmd << "-lcomctl32 -lcomdlg32 -lgdi32 -luser32 -lopengl32 -lole32 -luuid -lwinmm -ldbghelp ";
-        if (linkNetwork) cmd << "-lws2_32 ";
-    } else if (linkNetwork) {
-        cmd << "-lws2_32 -ldbghelp ";
-    } else {
-        cmd << "-ldbghelp ";
-    }
-#else
-    if (isGui || hasGuiLib) {
-        if (target.getOS() == TargetOS::MacOS) {
-            cmd << "-lpthread -ldl -lm ";
+
+    if (target.isWindows()) {
+        if (isGui) args.emplace_back("-mwindows");
+        args.emplace_back("-Wl,--dynamicbase");
+        args.emplace_back("-Wl,--high-entropy-va");
+        args.emplace_back("-Wl,--nxcompat");
+        if (isGui || hasGuiLib) {
+            for (const char* l : {"-lcomctl32", "-lcomdlg32", "-lgdi32", "-luser32",
+                                  "-lopengl32", "-lole32", "-luuid", "-lwinmm", "-ldbghelp"}) {
+                args.emplace_back(l);
+            }
+            if (linkNetwork) args.emplace_back("-lws2_32");
         } else {
-            cmd << "-lpthread -ldl -lm -lX11 -lGL ";
+            if (linkNetwork) args.emplace_back("-lws2_32");
+            args.emplace_back("-ldbghelp");
         }
+    } else if (target.getOS() == TargetOS::MacOS) {
+        args.emplace_back("-lpthread");
+        args.emplace_back("-ldl");
+        args.emplace_back("-lm");
     } else {
-        cmd << "-lpthread -ldl -lm ";
+        if (noPie) {
+            args.emplace_back("-no-pie");
+        } else if (sanitizeFlags.empty()) {
+            args.emplace_back("-pie");
+        }
+        args.emplace_back("-Wl,-z,relro,-z,now");
+        args.emplace_back("-Wl,-z,noexecstack");
+        args.emplace_back("-lpthread");
+        args.emplace_back("-ldl");
+        args.emplace_back("-lm");
+        if (isGui || hasGuiLib) {
+            args.emplace_back("-lX11");
+            args.emplace_back("-lGL");
+        }
     }
-#endif
+
     for (const auto& lib : extraLibs) {
-        cmd << "-l" << lib << " ";
+        args.push_back("-l" + lib);
     }
-    cmd << "-o \"" << outputPath.string() << "\"";
+    args.emplace_back("-o");
+    args.push_back(outputPath.string());
 
     std::error_code ec;
     std::filesystem::remove(outputPath, ec);
-    int result = runProcessDirect(cmd.str());
-    if (result != 0) {
-        errorMsg = "clang LLVM link failed with exit code " + std::to_string(result) + ": " + cmd.str();
+    auto res = Process::run(clangPath, args);
+    if (!res.started || res.exitCode != 0) {
+        errorMsg = "clang LLVM link failed with exit code " + std::to_string(res.exitCode) + ": " +
+                   formatCommandForDiagnostics(clangPath, args);
         return false;
     }
-    if (!std::filesystem::exists(outputPath)) {
+    if (!std::filesystem::exists(outputPath, ec)) {
         errorMsg = "clang reported success but output executable not found: " + outputPath.string();
         return false;
     }
     return true;
 }
 
-} // namespace sph
+bool Linker::assembleToObject(const std::filesystem::path& asmPath,
+                              const std::filesystem::path& objOutPath,
+                              std::string& errorMsg,
+                              bool debugInfo,
+                              const Target& target) const {
+    std::string tool;
+    if (target.isHost()) {
+        std::string found = Process::findExecutable("gcc");
+        tool = found.empty() ? "gcc" : found;
+    } else {
+        auto crossToolOpt = findCrossToolchain(target);
+        if (!crossToolOpt) {
+            errorMsg = "cross-assembler not found for target '" + target.getCanonicalTriple() + "'";
+            return false;
+        }
+        tool = *crossToolOpt;
+    }
+    std::vector<std::string> args;
+    if (!target.isHost() && tool == "clang") {
+        args.push_back("--target=" + target.getLLVMTriple());
+    }
+    if (debugInfo) args.push_back("-g");
+    args.emplace_back("-c");
+    args.push_back(asmPath.string());
+    args.emplace_back("-o");
+    args.push_back(objOutPath.string());
+    auto res = Process::run(tool, args);
+    if (!res.started || res.exitCode != 0) {
+        errorMsg = "assembly failed";
+        return false;
+    }
+    return true;
+}
 
+} // namespace sph

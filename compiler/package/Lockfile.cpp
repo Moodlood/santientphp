@@ -49,13 +49,18 @@ std::string Lockfile::computeDirSha256(const std::filesystem::path& dirPath) {
     std::vector<std::pair<std::string, std::filesystem::path>> files;
     for (auto it = std::filesystem::recursive_directory_iterator(dirPath, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
+        if (it->is_symlink(ec)) {
+            continue;
+        }
         if (it->is_directory(ec) && it->path().filename() == ".git") {
             it.disable_recursion_pending();
             continue;
         }
         if (it->is_regular_file(ec)) {
             auto rel = std::filesystem::relative(it->path(), dirPath, ec).generic_string();
-            files.emplace_back(std::move(rel), it->path());
+            if (!rel.empty() && rel != "." && rel.rfind("..", 0) != 0) {
+                files.emplace_back(std::move(rel), it->path());
+            }
         }
     }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
@@ -107,6 +112,12 @@ std::string Lockfile::toString() const {
             out << "commit = \"" << pkg.commit << "\"\n";
         }
         out << "checksum = \"" << pkg.checksum << "\"\n";
+        if (!pkg.treeChecksum.empty()) {
+            out << "tree_checksum = \"" << pkg.treeChecksum << "\"\n";
+        }
+        if (!pkg.signature.empty()) {
+            out << "signature = \"" << pkg.signature << "\"\n";
+        }
         out << "dependencies = [";
         for (size_t i = 0; i < pkg.dependencies.size(); ++i) {
             out << "\"" << pkg.dependencies[i] << "\"";
@@ -162,6 +173,10 @@ std::optional<Lockfile> Lockfile::fromString(const std::string& content) {
                 currentPkg->commit = extractQuoted(trimmed);
             } else if (trimmed.rfind("checksum = ", 0) == 0) {
                 currentPkg->checksum = extractQuoted(trimmed);
+            } else if (trimmed.rfind("tree_checksum = ", 0) == 0) {
+                currentPkg->treeChecksum = extractQuoted(trimmed);
+            } else if (trimmed.rfind("signature = ", 0) == 0) {
+                currentPkg->signature = extractQuoted(trimmed);
             } else if (trimmed.rfind("dependencies = ", 0) == 0) {
                 // parse inline list e.g. ["a", "b"]
                 size_t start = trimmed.find('[');

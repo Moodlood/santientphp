@@ -95,6 +95,7 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "declare i32 @sph_string_slice_eq(ptr, i64, ptr, i64)\n";
     m_out << "declare ptr @sph_string_slice_concat(ptr, i64, ptr, i64)\n";
     m_out << "declare ptr @sph_string_append_len(ptr, i64, ptr, i64)\n";
+    m_out << "declare ptr @sph_string_concat_n(i32, ptr, ptr)\n";
     m_out << "declare ptr @sph_value_create_string_len(ptr, i64)\n";
     m_out << "declare void @sph_string_buf_init(ptr)\n";
     m_out << "declare void @sph_string_buf_init_with_cap(ptr, i64)\n";
@@ -121,6 +122,14 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "declare void @sph_println_i32x4(ptr)\n";
     m_out << "declare void @sph_println_f64x2(ptr)\n";
     m_out << "declare void @sph_println_i64x2(ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_zero(ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_load(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_add(ptr, ptr, ptr)\n";
+    m_out << "declare float @sph_simd_f32x4_sum(ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_zero(ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_load(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_add(ptr, ptr, ptr)\n";
+    m_out << "declare i32 @sph_simd_i32x4_sum(ptr)\n";
     m_out << "declare ptr @sph_alloc(i64)\n";
     m_out << "declare void @sph_free(ptr)\n";
     m_out << "declare void @sph_mem_dump_leaks()\n";

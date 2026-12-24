@@ -1,10 +1,10 @@
 [project]
 name = "santientphp"
-version = "0.2.2"
+version = "0.3.0"
 entry = "examples/hello.sph"
 
 [compiler]
-language_version = "0.2"
+language_version = "0.3"
 
 [target]
 triple = "host"

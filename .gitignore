@@ -11,6 +11,7 @@ cmake_install.cmake
 build.ninja
 .ninja_deps
 .ninja_log
+.sph_cache/
 
 # Compiled binaries, libraries, and debug symbols
 *.exe

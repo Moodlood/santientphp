@@ -194,6 +194,7 @@ bool DeadCodeEliminationPass::runOnFunction(IRFunction& fn) {
     if (eliminatePostTerminatorCode(fn)) changed = true;
     if (eliminateUnreachableBlocks(fn)) changed = true;
     if (eliminateDeadInstructions(fn)) changed = true;
+    if (changed) fn.invalidateDefUse();
     return changed;
 }
 

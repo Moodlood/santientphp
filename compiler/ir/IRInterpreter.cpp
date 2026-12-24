@@ -1044,10 +1044,25 @@ private:
             retOut = (a == b) ? 1ULL : 0ULL;
             return true;
         }
-        if (name == "sph_string_slice_concat") {
+        if (name == "sph_string_slice_concat" || name == "sph_string_append_len") {
             std::string a = readSliceString(arg(args, 0), static_cast<int64_t>(arg(args, 1)));
             std::string b = readSliceString(arg(args, 2), static_cast<int64_t>(arg(args, 3)));
             retOut = internString(a + b);
+            return true;
+        }
+        if (name == "sph_string_concat_n") {
+            int32_t count = static_cast<int32_t>(arg(args, 0));
+            uint64_t partsAddr = arg(args, 1);
+            uint64_t lensAddr = arg(args, 2);
+            std::string out;
+            for (int32_t i = 0; i < count; ++i) {
+                uint64_t p = 0;
+                int64_t l = 0;
+                readMem(partsAddr + static_cast<uint64_t>(i) * 8, &p, sizeof(p));
+                readMem(lensAddr + static_cast<uint64_t>(i) * 8, &l, sizeof(l));
+                out += readSliceString(p, l);
+            }
+            retOut = internString(out);
             return true;
         }
         if (name == "sph_string_slice") {
@@ -1242,6 +1257,12 @@ private:
             writeMem(arg(args, 0), v, sizeof(v));
             return true;
         }
+        if (name == "sph_simd_f32x4_load") {
+            float v[4] = {0, 0, 0, 0};
+            readMem(arg(args, 1), v, sizeof(v));
+            writeMem(arg(args, 0), v, sizeof(v));
+            return true;
+        }
         if (name == "sph_simd_f32x4_get") {
             float v[4] = {0, 0, 0, 0};
             readMem(arg(args, 0), v, sizeof(v));
@@ -1305,6 +1326,17 @@ private:
         if (name == "sph_simd_i32x4_splat") {
             int32_t s = static_cast<int32_t>(arg(args, 1));
             int32_t v[4] = {s, s, s, s};
+            writeMem(arg(args, 0), v, sizeof(v));
+            return true;
+        }
+        if (name == "sph_simd_i32x4_zero") {
+            int32_t v[4] = {0, 0, 0, 0};
+            writeMem(arg(args, 0), v, sizeof(v));
+            return true;
+        }
+        if (name == "sph_simd_i32x4_load") {
+            int32_t v[4] = {0, 0, 0, 0};
+            readMem(arg(args, 1), v, sizeof(v));
             writeMem(arg(args, 0), v, sizeof(v));
             return true;
         }

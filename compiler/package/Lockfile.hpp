@@ -14,6 +14,8 @@ struct LockedPackage {
     std::string source;     // e.g. "path:../lib", "git:https://...", "registry:..."
     std::string commit;     // Pinned git commit SHA for git dependencies
     std::string checksum;   // SHA-256 hex digest
+    std::string treeChecksum; // Optional directory tree SHA-256 for restored git checkouts
+    std::string signature;  // Optional detached Ed25519 signature hex (128 chars)
     std::vector<std::string> dependencies;
 };
 

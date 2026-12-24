@@ -1,4 +1,6 @@
 #include "compiler/package/PackageManager.hpp"
+#include "compiler/common/Process.hpp"
+#include "runtime/core/ed25519.h"
 #include <array>
 #include <cctype>
 #include <cstdio>
@@ -28,33 +30,43 @@ bool isHexCommitHash(std::string_view s) {
     return true;
 }
 
-std::string runCommandCaptureFirstLine(const std::string& cmd) {
-#if defined(_WIN32)
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-    if (!pipe) return "";
-    std::array<char, 256> buf{};
-    std::string line;
-    if (fgets(buf.data(), static_cast<int>(buf.size()), pipe)) {
-        line = buf.data();
+bool isHexString(std::string_view s, size_t expectedLen) {
+    if (s.size() != expectedLen) return false;
+    for (char c : s) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
     }
-#if defined(_WIN32)
-    int rc = _pclose(pipe);
-#else
-    int rc = pclose(pipe);
-#endif
-    if (rc != 0) return "";
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
-        line.pop_back();
+    return true;
+}
+
+bool decodeHexBytes(std::string_view hex, uint8_t* out, size_t expectedBytes) {
+    if (!isHexString(hex, expectedBytes * 2)) return false;
+    auto nibble = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+        return static_cast<uint8_t>(c - 'A' + 10);
+    };
+    for (size_t i = 0; i < expectedBytes; ++i) {
+        out[i] = static_cast<uint8_t>((nibble(hex[i * 2]) << 4) | nibble(hex[i * 2 + 1]));
     }
-    return line;
+    return true;
+}
+
+bool isSafeRelativeSubpath(const std::filesystem::path& baseDir, const std::filesystem::path& candidate) {
+    std::error_code ec;
+    auto absBase = std::filesystem::weakly_canonical(baseDir, ec);
+    if (ec) return false;
+    auto absCand = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec) return false;
+    auto rel = std::filesystem::relative(absCand, absBase, ec);
+    if (ec || rel.empty()) return false;
+    auto s = rel.generic_string();
+    return s != ".." && s.rfind("../", 0) != 0;
 }
 
 bool isSafeShellArg(std::string_view s) {
     for (char c : s) {
-        if (c == '"' || c == '\'' || c == ';' || c == '&' || c == '|' || c == '`' || c == '$') {
+        if (c == '"' || c == '\'' || c == ';' || c == '&' || c == '|' || c == '`' || c == '$' ||
+            c == '\r' || c == '\n' || c == '\0') {
             return false;
         }
     }
@@ -114,9 +126,9 @@ bool PackageManager::createProject(const std::string& projectName,
              << "version = \"0.1.0\"\n"
              << "entry = \"" << entryFile << "\"\n\n"
              << "[compiler]\n"
-             << "language_version = \"0.1\"\n\n"
+             << "language_version = \"0.3\"\n\n"
              << "[target]\n"
-             << "triple = \"x86_64-windows\"\n\n"
+             << "triple = \"host\"\n\n"
              << "[build]\n"
              << "mode = \"debug\"\n"
              << "optimization = \"0\"\n"
@@ -217,9 +229,9 @@ bool PackageManager::initProject(const std::filesystem::path& targetDir,
          << "version = \"0.1.0\"\n"
          << "entry = \"main.sph\"\n\n"
          << "[compiler]\n"
-         << "language_version = \"0.1\"\n\n"
+         << "language_version = \"0.3\"\n\n"
          << "[target]\n"
-         << "triple = \"x86_64-windows\"\n\n"
+         << "triple = \"host\"\n\n"
          << "[build]\n"
          << "mode = \"debug\"\n"
          << "optimization = \"0\"\n\n"
@@ -348,8 +360,19 @@ bool PackageManager::generateLockfile(const std::filesystem::path& projectDir,
     return true;
 }
 
+bool PackageManager::verifyEd25519SignatureHex(const std::string& data,
+                                               const std::string& signatureHex,
+                                               const std::string& publicKeyHex) {
+    uint8_t sig[64];
+    uint8_t pk[32];
+    if (!decodeHexBytes(signatureHex, sig, 64)) return false;
+    if (!decodeHexBytes(publicKeyHex, pk, 32)) return false;
+    return sph_ed25519_verify(sig, reinterpret_cast<const uint8_t*>(data.data()), data.size(), pk) == 1;
+}
+
 bool PackageManager::verifyLockfile(const std::filesystem::path& projectDir,
-                                   std::string& errorMsg) {
+                                   std::string& errorMsg,
+                                   const std::string& ed25519PubkeyHex) {
     std::filesystem::path lockPath = projectDir / "sph.lock";
     auto lockfile = Lockfile::fromFile(lockPath);
     if (!lockfile) {
@@ -357,7 +380,36 @@ bool PackageManager::verifyLockfile(const std::filesystem::path& projectDir,
         return false;
     }
 
+    auto manifest = Manifest::fromFile((projectDir / "sph.toml").string());
+
     for (const auto& pkg : lockfile->packages) {
+        if (!isValidProjectName(pkg.name)) {
+            errorMsg = "Invalid package name in lockfile: '" + pkg.name + "'";
+            return false;
+        }
+        if (manifest) {
+            for (const auto& dep : manifest->dependencies) {
+                if (dep.name == pkg.name && !dep.version.empty()) {
+                    auto req = VersionReq::parse(dep.version);
+                    auto ver = SemVer::parse(pkg.version);
+                    if (req && ver && !req->matches(*ver)) {
+                        errorMsg = "SemVer constraint mismatch for '" + pkg.name + "': locked " +
+                                   pkg.version + " does not satisfy '" + dep.version + "'";
+                        return false;
+                    }
+                }
+            }
+        }
+        if (!ed25519PubkeyHex.empty()) {
+            if (pkg.signature.empty()) {
+                errorMsg = "Missing Ed25519 signature for package '" + pkg.name + "'";
+                return false;
+            }
+            if (!verifyEd25519SignatureHex(pkg.checksum, pkg.signature, ed25519PubkeyHex)) {
+                errorMsg = "Ed25519 signature verification failed for package '" + pkg.name + "'";
+                return false;
+            }
+        }
         if (pkg.source.rfind("path:", 0) == 0) {
             std::string relPath = pkg.source.substr(5);
             std::filesystem::path depDir = projectDir / relPath;
@@ -372,12 +424,31 @@ bool PackageManager::verifyLockfile(const std::filesystem::path& projectDir,
             }
         } else if (pkg.source.rfind("git:", 0) == 0 && !pkg.commit.empty()) {
             std::filesystem::path checkoutDir = projectDir / ".sph_deps" / pkg.name;
+            if (!isSafeRelativeSubpath(projectDir / ".sph_deps", checkoutDir)) {
+                errorMsg = "Unsafe dependency checkout path for '" + pkg.name + "'";
+                return false;
+            }
             if (std::filesystem::exists(checkoutDir / ".git")) {
-                std::string head = runCommandCaptureFirstLine("git -C \"" + checkoutDir.string() + "\" rev-parse HEAD");
+                std::string head = Process::runCaptureFirstLine(
+                    "git", {"-C", checkoutDir.string(), "rev-parse", "HEAD"});
                 if (!head.empty() && head != pkg.commit) {
                     errorMsg = "Integrity check failed for git package '" + pkg.name + "': pinned commit mismatch (expected " +
                                pkg.commit + ", found " + head + ")";
                     return false;
+                }
+                ProcessOptions stOpts;
+                stOpts.captureStdout = true;
+                auto stRes = Process::run("git", {"-C", checkoutDir.string(), "status", "--porcelain"}, stOpts);
+                if (stRes.started && stRes.exitCode == 0 && !stRes.stdoutData.empty()) {
+                    errorMsg = "Integrity check failed for git package '" + pkg.name + "': working tree modified";
+                    return false;
+                }
+                if (!pkg.treeChecksum.empty()) {
+                    std::string treeHash = Lockfile::computeDirSha256(checkoutDir);
+                    if (treeHash != pkg.treeChecksum) {
+                        errorMsg = "Integrity check failed for git package '" + pkg.name + "': tree checksum mismatch";
+                        return false;
+                    }
                 }
             }
         }
@@ -391,7 +462,8 @@ std::string PackageManager::resolveGitHeadCommit(const std::string& gitUrl) {
 
     std::error_code ec;
     if (std::filesystem::exists(gitUrl, ec)) {
-        std::string localSha = runCommandCaptureFirstLine("git -C \"" + gitUrl + "\" rev-parse HEAD");
+        std::string localSha = Process::runCaptureFirstLine(
+            "git", {"-C", gitUrl, "rev-parse", "HEAD"});
         if (isHexCommitHash(localSha)) {
             return localSha;
         }
@@ -399,13 +471,11 @@ std::string PackageManager::resolveGitHeadCommit(const std::string& gitUrl) {
 
     // Avoid remote network hangs on synthetic example URLs unless it's file:// or explicit local repo
     if (gitUrl.rfind("file://", 0) == 0 || gitUrl.find("example.com") == std::string::npos) {
-        std::string cmd;
-#if defined(_WIN32)
-        cmd = "cmd /c \"set GIT_TERMINAL_PROMPT=0&& git ls-remote \"" + gitUrl + "\" HEAD 2>nul\"";
-#else
-        cmd = "GIT_TERMINAL_PROMPT=0 git ls-remote \"" + gitUrl + "\" HEAD 2>/dev/null";
-#endif
-        std::string line = runCommandCaptureFirstLine(cmd);
+        ProcessOptions opts;
+        opts.captureStdout = true;
+        opts.redirectStderrToNull = true;
+        opts.envOverrides = {{"GIT_TERMINAL_PROMPT", "0"}};
+        std::string line = Process::runCaptureFirstLine("git", {"ls-remote", gitUrl, "HEAD"}, opts);
         size_t tab = line.find('\t');
         if (tab != std::string::npos) {
             std::string sha = line.substr(0, tab);
@@ -432,6 +502,10 @@ bool PackageManager::restoreDependencies(const std::filesystem::path& projectDir
     std::filesystem::create_directories(depsRoot, ec);
 
     for (const auto& pkg : lockfile->packages) {
+        if (!isValidProjectName(pkg.name)) {
+            errorMsg = "Invalid package name in lockfile: '" + pkg.name + "'";
+            return false;
+        }
         if (pkg.source.rfind("git:", 0) == 0) {
             std::string url = pkg.source.substr(4);
             if (!isAllowedGitSource(url)) {
@@ -439,9 +513,13 @@ bool PackageManager::restoreDependencies(const std::filesystem::path& projectDir
                 return false;
             }
             std::filesystem::path target = depsRoot / pkg.name;
+            if (!isSafeRelativeSubpath(depsRoot, target)) {
+                errorMsg = "Unsafe checkout path for package '" + pkg.name + "'";
+                return false;
+            }
             if (!std::filesystem::exists(target / ".git")) {
-                std::string cloneCmd = "git clone --quiet \"" + url + "\" \"" + target.string() + "\"";
-                if (std::system(cloneCmd.c_str()) != 0) {
+                auto cloneRes = Process::run("git", {"clone", "--quiet", url, target.string()});
+                if (!cloneRes.started || cloneRes.exitCode != 0) {
                     errorMsg = "Failed to clone git dependency '" + pkg.name + "' from " + url;
                     return false;
                 }
@@ -451,8 +529,8 @@ bool PackageManager::restoreDependencies(const std::filesystem::path& projectDir
                     errorMsg = "Invalid commit SHA in lockfile for '" + pkg.name + "'";
                     return false;
                 }
-                std::string coCmd = "git -C \"" + target.string() + "\" checkout --quiet --detach " + pkg.commit;
-                if (std::system(coCmd.c_str()) != 0) {
+                auto coRes = Process::run("git", {"-C", target.string(), "checkout", "--quiet", "--detach", pkg.commit});
+                if (!coRes.started || coRes.exitCode != 0) {
                     errorMsg = "Failed to checkout pinned commit " + pkg.commit + " for '" + pkg.name + "'";
                     return false;
                 }

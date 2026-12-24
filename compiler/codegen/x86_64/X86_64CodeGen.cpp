@@ -35,6 +35,18 @@ const char* X86_64CodeGen::getParamReg(size_t index) const noexcept {
     return "";
 }
 
+const char* X86_64CodeGen::getFastCCParamReg(size_t index, bool fastCC) const noexcept {
+    if (isSysV()) {
+        return getParamReg(index);
+    }
+    if (fastCC) {
+        static const char* winFastRegs[] = {"rcx", "rdx", "r8", "r9", "r10", "r11"};
+        if (index < 6) return winFastRegs[index];
+        return "";
+    }
+    return getParamReg(index);
+}
+
 std::string X86_64CodeGen::getReg32(const std::string& reg64) const {
     if (reg64 == "rdi") return "edi";
     if (reg64 == "rsi") return "esi";
@@ -163,9 +175,9 @@ void X86_64CodeGen::emitMemoryCopy(const std::string& dstReg, const std::string&
     }
 }
 
-void X86_64CodeGen::emitCallArgs(const CallInst& callInst, bool isSret, int32_t dstOffset) {
+void X86_64CodeGen::emitCallArgs(const CallInst& callInst, bool isSret, int32_t dstOffset, bool calleeIsFastCC) {
     const auto& args = callInst.getArgs();
-    size_t maxRegs = getMaxRegisterParams();
+    size_t maxRegs = (!isSysV() && calleeIsFastCC) ? 6 : getMaxRegisterParams();
 
     struct RegMove {
         std::string dst;
@@ -233,24 +245,25 @@ void X86_64CodeGen::emitCallArgs(const CallInst& callInst, bool isSret, int32_t 
     } else {
         size_t regOffset = isSret ? 1 : 0;
         size_t totalArgs = args.size() + regOffset;
+        int32_t stackBase = calleeIsFastCC ? 0 : 32;
         for (size_t i = maxRegs; i < totalArgs; ++i) {
             size_t userArgIdx = i - regOffset;
             loadValueToReg(*args[userArgIdx], "rax");
-            int32_t stackOffset = 32 + static_cast<int32_t>((i - maxRegs) * 8);
+            int32_t stackOffset = stackBase + static_cast<int32_t>((i - maxRegs) * 8);
             m_out << "  mov [rsp + " << stackOffset << "], rax\n";
         }
 
         if (isSret) {
-            nonRegLoads.push_back({getParamReg(0), nullptr});
+            nonRegLoads.push_back({getFastCCParamReg(0, calleeIsFastCC), nullptr});
         }
         for (size_t i = 0; i < args.size() && (i + regOffset) < maxRegs; ++i) {
-            const char* regName = getParamReg(i + regOffset);
+            const char* regName = getFastCCParamReg(i + regOffset, calleeIsFastCC);
             if (isLsraGpr(args[i].get())) {
                 regMoves.push_back({regName, m_lsra->getRegister(args[i].get())});
             } else {
                 nonRegLoads.push_back({regName, args[i].get()});
             }
-            if (args[i]->getType()->isFloatingPoint()) {
+            if (args[i]->getType()->isFloatingPoint() && (i + regOffset) < 4) {
                 winFloatMoves.push_back({i + regOffset, regName, args[i]->getType()->isF32()});
             }
         }
@@ -281,10 +294,11 @@ void X86_64CodeGen::emitCallArgs(const CallInst& callInst, bool isSret, int32_t 
         } else {
             std::string cycleSrc = regMoves[0].src;
             std::string cycleDst = regMoves[0].dst;
-            m_out << "  mov r11, " << cycleDst << "\n";
+            const char* scratch = (!isSysV() && calleeIsFastCC) ? "rax" : "r11";
+            m_out << "  mov " << scratch << ", " << cycleDst << "\n";
             m_out << "  mov " << cycleDst << ", " << cycleSrc << "\n";
             for (auto& rem : regMoves) {
-                if (rem.src == cycleDst) rem.src = "r11";
+                if (rem.src == cycleDst) rem.src = scratch;
             }
             regMoves.erase(regMoves.begin());
         }
@@ -375,6 +389,35 @@ void X86_64CodeGen::generate(const IRModule& module) {
         }
     }
 
+    m_fastccFunctions.clear();
+    if (m_optLevel >= OptimizationLevel::O1) {
+        std::unordered_set<std::string> addressTaken;
+        for (const auto& vt : module.getVTables()) {
+            for (const auto& fnName : vt.functionNames) {
+                addressTaken.insert(fnName);
+            }
+        }
+        for (const auto& fn : module.getFunctions()) {
+            for (const auto& bb : fn->getBlocks()) {
+                for (const auto& inst : bb->getInstructions()) {
+                    for (const auto* op : getInstructionOperands(*inst)) {
+                        if (const auto* cg = dynamic_cast<const ConstantGlobal*>(op)) {
+                            addressTaken.insert(cg->getGlobalName());
+                        }
+                    }
+                }
+            }
+        }
+        for (const auto& fn : module.getFunctions()) {
+            if (!fn->isDeclaration() &&
+                fn->getName() != "main" &&
+                fn->getName().rfind("sph_", 0) != 0 &&
+                !addressTaken.count(fn->getName())) {
+                m_fastccFunctions.insert(fn->getName());
+            }
+        }
+    }
+
     m_stringLabels.clear();
     int strCounter = 0;
     auto recordString = [&](const IRValue* val) {
@@ -439,6 +482,10 @@ void X86_64CodeGen::generate(const IRModule& module) {
             m_out << "\n";
         }
     }
+
+    if (m_target.isLinux()) {
+        m_out << ".section .note.GNU-stack,\"\",@progbits\n";
+    }
 }
 
 void X86_64CodeGen::generateFunction(const IRFunction& fn) {
@@ -481,8 +528,9 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
     }
 
     bool hasCalls = false;
+    bool hasExternalCalls = false;
     bool hasTco = false;
-    size_t maxCallArgs = 0;
+    int32_t maxStackOutgoingArgsBytes = 0;
     size_t maxPhiCopies = 0;
     for (const auto& bb : fn.getBlocks()) {
         size_t bbPhiCount = 0;
@@ -501,20 +549,35 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
                     hasTco = true;
                 } else {
                     hasCalls = true;
-                }
-                bool isSret = isAggregateType(callInst.getType()) &&
-                    getAggregateByteSize(callInst.getType()) > 0 &&
-                    callInst.getCallee().rfind("sph_", 0) != 0;
-                size_t callArgCount = callInst.getArgs().size() + (isSret ? 1 : 0);
-                if (callArgCount > maxCallArgs) {
-                    maxCallArgs = callArgCount;
+                    bool calleeFastCC = !callInst.isIndirect() && m_fastccFunctions.count(callInst.getCallee()) > 0;
+                    if (!calleeFastCC) {
+                        hasExternalCalls = true;
+                    }
+                    bool isSret = isAggregateType(callInst.getType()) &&
+                        getAggregateByteSize(callInst.getType()) > 0 &&
+                        callInst.getCallee().rfind("sph_", 0) != 0;
+                    size_t callArgCount = callInst.getArgs().size() + (isSret ? 1 : 0);
+                    size_t calleeMaxRegs = (!isSysV() && calleeFastCC) ? 6 : getMaxRegisterParams();
+                    int32_t callOutgoing = 0;
+                    if (!isSysV() && !calleeFastCC) {
+                        callOutgoing = 32;
+                    }
+                    if (callArgCount > calleeMaxRegs) {
+                        callOutgoing += static_cast<int32_t>((callArgCount - calleeMaxRegs) * 8);
+                    }
+                    if (callOutgoing > maxStackOutgoingArgsBytes) {
+                        maxStackOutgoingArgsBytes = callOutgoing;
+                    }
                 }
             } else if (op == IROpcode::RcAlloc || op == IROpcode::RcRetain ||
                        op == IROpcode::RcRelease || op == IROpcode::ArcAlloc ||
                        op == IROpcode::ArcRetain || op == IROpcode::ArcRelease ||
                        op == IROpcode::SetJmp) {
                 hasCalls = true;
-                if (maxCallArgs < 1) maxCallArgs = 1;
+                hasExternalCalls = true;
+                if (!isSysV() && maxStackOutgoingArgsBytes < 32) {
+                    maxStackOutgoingArgsBytes = 32;
+                }
             }
             if (op == IROpcode::Alloca) {
                 const auto& allocaInst = static_cast<const AllocaInst&>(*inst);
@@ -566,17 +629,8 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
     }
     m_currentOffset += static_cast<int32_t>(scratchSlots * 8);
 
-    size_t maxRegs = getMaxRegisterParams();
-    int32_t outgoingSpace = 0;
-    if (hasCalls) {
-        if (isSysV()) {
-            outgoingSpace = (maxCallArgs > maxRegs ? static_cast<int32_t>((maxCallArgs - maxRegs) * 8) : 0);
-        } else if (isInternalFastCC(fn)) {
-            outgoingSpace = (maxCallArgs > 6 ? static_cast<int32_t>((maxCallArgs - 6) * 8) : 0);
-        } else {
-            outgoingSpace = 32 + (maxCallArgs > 4 ? static_cast<int32_t>((maxCallArgs - 4) * 8) : 0);
-        }
-    }
+    int32_t outgoingSpace = hasCalls ? maxStackOutgoingArgsBytes : 0;
+    (void)hasExternalCalls;
 
     m_out << fn.getName() << ":\n";
     if (m_debugInfo && fn.getLocation().isValid()) {
@@ -587,6 +641,14 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
     }
     if (m_debugInfo) {
         m_out << "  .cfi_startproc\n";
+    }
+
+    const IRBasicBlock* shrinkSkippedEarlyBb = nullptr;
+    const IRBasicBlock* shrinkSlowTargetBb = nullptr;
+    bool didShrinkWrap = false;
+    if (!m_useFramePointer && !m_currentFnReturnsSret && !hasTco && !m_debugInfo &&
+        (hasCalls || !m_usedCalleeSaved.empty()) && params.size() <= 4) {
+        didShrinkWrap = tryEmitShrinkWrappedEntry(fn, shrinkSkippedEarlyBb, shrinkSlowTargetBb);
     }
 
     if (m_useFramePointer) {
@@ -746,10 +808,11 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
             }
         }
     } else {
+        size_t fnMaxRegs = isInternalFastCC(fn) ? 6 : getMaxRegisterParams();
         size_t regOffset = m_currentFnReturnsSret ? 1 : 0;
-        for (size_t i = 0; i < params.size() && (i + regOffset) < maxRegs; ++i) {
+        for (size_t i = 0; i < params.size() && (i + regOffset) < fnMaxRegs; ++i) {
             bool isFloat = params[i]->getType()->isFloatingPoint();
-            if (isFloat) {
+            if (isFloat && (i + regOffset) < 4) {
                 int32_t offset = getSlotOffset(*params[i]);
                 std::string destMem = memRef(offset);
                 if (params[i]->getType()->isF32()) {
@@ -758,7 +821,7 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
                     m_out << "  movsd qword ptr " << destMem << ", xmm" << (i + regOffset) << "\n";
                 }
             } else {
-                const char* srcReg = getParamReg(i + regOffset);
+                const char* srcReg = getFastCCParamReg(i + regOffset, isInternalFastCC(fn));
                 if (m_lsra && m_lsra->hasRegister(params[i].get())) {
                     pendingParamMoves.push_back({m_lsra->getRegister(params[i].get()), srcReg});
                 } else {
@@ -767,8 +830,9 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
             }
         }
         resolveParamMoves();
-        for (size_t i = (maxRegs > regOffset ? maxRegs - regOffset : 0); i < params.size(); ++i) {
-            int32_t stackOffset = 48 + static_cast<int32_t>((i + regOffset - maxRegs) * 8);
+        int32_t winStackBase = isInternalFastCC(fn) ? 16 : 48;
+        for (size_t i = (fnMaxRegs > regOffset ? fnMaxRegs - regOffset : 0); i < params.size(); ++i) {
+            int32_t stackOffset = winStackBase + static_cast<int32_t>((i + regOffset - fnMaxRegs) * 8);
             if (m_lsra && !params[i]->getType()->isFloatingPoint() && m_lsra->hasRegister(params[i].get())) {
                 m_out << "  mov " << m_lsra->getRegister(params[i].get()) << ", " << argStackRef(stackOffset) << "\n";
             } else {
@@ -782,8 +846,28 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
     m_out << "." << fn.getName() << "_entry_loop:\n";
 
     const auto& blocks = fn.getBlocks();
+    if (didShrinkWrap && shrinkSlowTargetBb) {
+        size_t firstEmittedIdx = blocks.size();
+        for (size_t k = 1; k < blocks.size(); ++k) {
+            if (blocks[k].get() != shrinkSkippedEarlyBb) {
+                firstEmittedIdx = k;
+                break;
+            }
+        }
+        if (firstEmittedIdx >= blocks.size() || blocks[firstEmittedIdx].get() != shrinkSlowTargetBb) {
+            m_out << "  jmp " << getLabel(*shrinkSlowTargetBb, fn) << "\n";
+        }
+    }
     for (size_t bIdx = 0; bIdx < blocks.size(); ++bIdx) {
-        const IRBasicBlock* nextBlock = (bIdx + 1 < blocks.size()) ? blocks[bIdx + 1].get() : nullptr;
+        if (didShrinkWrap && (bIdx == 0 || blocks[bIdx].get() == shrinkSkippedEarlyBb)) {
+            continue;
+        }
+        const IRBasicBlock* nextBlock = nullptr;
+        for (size_t nb = bIdx + 1; nb < blocks.size(); ++nb) {
+            if (didShrinkWrap && blocks[nb].get() == shrinkSkippedEarlyBb) continue;
+            nextBlock = blocks[nb].get();
+            break;
+        }
         generateBasicBlock(*blocks[bIdx], fn, nextBlock);
     }
 
@@ -874,27 +958,59 @@ void X86_64CodeGen::generateBasicBlock(const IRBasicBlock& bb, const IRFunction&
         return true;
     };
 
+    m_foldedPtrs.clear();
     const auto& insts = bb.getInstructions();
+    for (size_t k = 0; k + 1 < insts.size(); ++k) {
+        const auto* ptrCand = insts[k].get();
+        const auto* nextOp = insts[k + 1].get();
+        if (!ptrCand || !nextOp || !fn.hasSingleUse(ptrCand)) continue;
+
+        bool canFoldPtr = false;
+        if (ptrCand->getOpcode() == IROpcode::GetElementPtr) {
+            const auto& gep = static_cast<const GetElementPtrInst&>(*ptrCand);
+            bool isAlloca = gep.getBasePtr()->isInstruction() &&
+                static_cast<const IRInstruction*>(gep.getBasePtr().get())->getOpcode() == IROpcode::Alloca &&
+                isAggregateType(static_cast<const AllocaInst*>(gep.getBasePtr().get())->getAllocatedType());
+            size_t es = gep.getElementSize();
+            if (!isAlloca && (es == 1 || es == 2 || es == 4 || es == 8) &&
+                gep.getBasePtr().get() != gep.getIndex().get()) {
+                canFoldPtr = true;
+            }
+        } else if (ptrCand->getOpcode() == IROpcode::GetFieldPtr) {
+            const auto& gfp = static_cast<const GetFieldPtrInst&>(*ptrCand);
+            bool isAlloca = gfp.getBasePtr()->isInstruction() &&
+                static_cast<const IRInstruction*>(gfp.getBasePtr().get())->getOpcode() == IROpcode::Alloca &&
+                isAggregateType(static_cast<const AllocaInst*>(gfp.getBasePtr().get())->getAllocatedType());
+            bool isCall = gfp.getBasePtr()->isInstruction() &&
+                static_cast<const IRInstruction*>(gfp.getBasePtr().get())->getOpcode() == IROpcode::Call &&
+                isAggregateType(gfp.getBasePtr()->getType()) &&
+                getAggregateByteSize(gfp.getBasePtr()->getType()) > 0 &&
+                static_cast<const CallInst*>(gfp.getBasePtr().get())->getCallee().rfind("sph_", 0) != 0;
+            if (!isAlloca && !isCall && gfp.getByteOffset() <= 2147483647ULL) {
+                canFoldPtr = true;
+            }
+        }
+        if (!canFoldPtr) continue;
+
+        if (nextOp->getOpcode() == IROpcode::Load) {
+            const auto& ld = static_cast<const LoadInst&>(*nextOp);
+            if (ld.getPointer().get() == ptrCand && !isAggregateType(ld.getType())) {
+                m_foldedPtrs.insert(ptrCand);
+            }
+        } else if (nextOp->getOpcode() == IROpcode::Store) {
+            const auto& st = static_cast<const StoreInst&>(*nextOp);
+            if (st.getPointer().get() == ptrCand && !isAggregateType(st.getValue()->getType())) {
+                m_foldedPtrs.insert(ptrCand);
+            }
+        }
+    }
+
     for (size_t i = 0; i < insts.size(); ++i) {
         // Compare-Branch Fusion (safe when target edges require no materialized Phi copies and cmp has no other uses)
         if (i + 1 < insts.size() && insts[i+1]->getOpcode() == IROpcode::CondBr) {
             const auto& condBr = static_cast<const CondBranchInst&>(*insts[i+1]);
-            auto hasSingleUseInCondBr = [&]() -> bool {
-                size_t uses = 0;
-                for (const auto& fBb : fn.getBlocks()) {
-                    for (const auto& fInst : fBb->getInstructions()) {
-                        for (const auto* op : getInstructionOperands(*fInst)) {
-                            if (op == insts[i].get()) {
-                                ++uses;
-                                if (uses > 1) return false;
-                            }
-                        }
-                    }
-                }
-                return uses == 1;
-            };
             if (condBr.getCondition().get() == insts[i].get() &&
-                hasSingleUseInCondBr() &&
+                fn.hasSingleUse(insts[i].get()) &&
                 edgeHasNoPhiMoves(condBr.getTrueTarget()) &&
                 edgeHasNoPhiMoves(condBr.getFalseTarget())) {
                 auto op = insts[i]->getOpcode();
@@ -1310,7 +1426,14 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                 int32_t ptrOffset = getSlotOffset(*storeInst.getPointer());
                 storeRegToSlot("rax", ptrOffset);
             } else {
-                loadValueToReg(*storeInst.getPointer(), "rdx");
+                std::string memOp;
+                if (m_foldedPtrs.count(storeInst.getPointer().get())) {
+                    const auto* ptrInst = static_cast<const IRInstruction*>(storeInst.getPointer().get());
+                    memOp = materializeFoldedPtrOperand(*ptrInst, "rdx", "rcx");
+                } else {
+                    loadValueToReg(*storeInst.getPointer(), "rdx");
+                    memOp = "[rdx]";
+                }
                 bool isPtrVal = valTy->isPointer() ||
                     valTy->isRc() ||
                     valTy->isArc() ||
@@ -1323,13 +1446,13 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                      static_cast<const IRInstruction*>(storeInst.getValue().get())->getOpcode() == IROpcode::GetElementPtr));
 
                 if (!isPtrVal && (valTy->isBoolean() || valTy->isU8())) {
-                    m_out << "  mov byte ptr [rdx], al\n";
+                    m_out << "  mov byte ptr " << memOp << ", al\n";
                 } else if (!isPtrVal && valTy->isU16()) {
-                    m_out << "  mov word ptr [rdx], ax\n";
+                    m_out << "  mov word ptr " << memOp << ", ax\n";
                 } else if (!isPtrVal && (valTy->isI32() || valTy->isU32() || valTy->isEnum() || valTy->isF32())) {
-                    m_out << "  mov dword ptr [rdx], eax\n";
+                    m_out << "  mov dword ptr " << memOp << ", eax\n";
                 } else {
-                    m_out << "  mov [rdx], rax\n";
+                    m_out << "  mov qword ptr " << memOp << ", rax\n";
                 }
             }
             break;
@@ -1350,17 +1473,24 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                 int32_t ptrOffset = getSlotOffset(*loadInst.getPointer());
                 m_out << "  mov rax, " << memRef(ptrOffset) << "\n";
             } else {
-                loadValueToReg(*loadInst.getPointer(), "rdx");
-                if (loadTy->isBoolean() || loadTy->isU8()) {
-                    m_out << "  movzx rax, byte ptr [rdx]\n";
-                } else if (loadTy->isU16()) {
-                    m_out << "  movzx rax, word ptr [rdx]\n";
-                } else if (loadTy->isU32() || loadTy->isF32()) {
-                    m_out << "  mov eax, dword ptr [rdx]\n";
-                } else if (loadTy->isI32() || loadTy->isEnum()) {
-                    m_out << "  movsxd rax, dword ptr [rdx]\n";
+                std::string memOp;
+                if (m_foldedPtrs.count(loadInst.getPointer().get())) {
+                    const auto* ptrInst = static_cast<const IRInstruction*>(loadInst.getPointer().get());
+                    memOp = materializeFoldedPtrOperand(*ptrInst, "rdx", "rcx");
                 } else {
-                    m_out << "  mov rax, [rdx]\n";
+                    loadValueToReg(*loadInst.getPointer(), "rdx");
+                    memOp = "[rdx]";
+                }
+                if (loadTy->isBoolean() || loadTy->isU8()) {
+                    m_out << "  movzx rax, byte ptr " << memOp << "\n";
+                } else if (loadTy->isU16()) {
+                    m_out << "  movzx rax, word ptr " << memOp << "\n";
+                } else if (loadTy->isU32() || loadTy->isF32()) {
+                    m_out << "  mov eax, dword ptr " << memOp << "\n";
+                } else if (loadTy->isI32() || loadTy->isEnum()) {
+                    m_out << "  movsxd rax, dword ptr " << memOp << "\n";
+                } else {
+                    m_out << "  mov rax, qword ptr " << memOp << "\n";
                 }
             }
             storeRegToValue("rax", loadInst);
@@ -1368,6 +1498,9 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
         }
         case IROpcode::GetFieldPtr: {
             const auto& gfp = static_cast<const GetFieldPtrInst&>(inst);
+            if (m_foldedPtrs.count(&gfp)) {
+                break;
+            }
             bool isAlloca = gfp.getBasePtr()->isInstruction() &&
                 static_cast<const IRInstruction*>(gfp.getBasePtr().get())->getOpcode() == IROpcode::Alloca &&
                 isAggregateType(static_cast<const AllocaInst*>(gfp.getBasePtr().get())->getAllocatedType());
@@ -1391,6 +1524,9 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
         }
         case IROpcode::GetElementPtr: {
             const auto& gep = static_cast<const GetElementPtrInst&>(inst);
+            if (m_foldedPtrs.count(&gep)) {
+                break;
+            }
             bool isAlloca = gep.getBasePtr()->isInstruction() &&
                 static_cast<const IRInstruction*>(gep.getBasePtr().get())->getOpcode() == IROpcode::Alloca &&
                 isAggregateType(static_cast<const AllocaInst*>(gep.getBasePtr().get())->getAllocatedType());
@@ -1908,7 +2044,8 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                 callInst.getCallee().rfind("sph_", 0) != 0;
             int32_t dstOffset = isSret ? getSlotOffset(callInst) : 0;
 
-            emitCallArgs(callInst, isSret, dstOffset);
+            bool calleeIsFastCC = !callInst.isIndirect() && m_fastccFunctions.count(callInst.getCallee()) > 0;
+            emitCallArgs(callInst, isSret, dstOffset, calleeIsFastCC);
 
             if (callInst.isIndirect()) {
                 m_out << "  call r10\n";
@@ -1996,6 +2133,229 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
             break;
         }
     }
+}
+
+std::string X86_64CodeGen::materializeFoldedPtrOperand(const IRInstruction& ptrInst,
+                                                       const std::string& scratchBase,
+                                                       const std::string& scratchIdx) {
+    if (ptrInst.getOpcode() == IROpcode::GetFieldPtr) {
+        const auto& gfp = static_cast<const GetFieldPtrInst&>(ptrInst);
+        std::string bReg = (m_lsra && m_lsra->hasRegister(gfp.getBasePtr().get()))
+            ? m_lsra->getRegister(gfp.getBasePtr().get()) : scratchBase;
+        if (bReg == scratchBase) {
+            loadValueToReg(*gfp.getBasePtr(), scratchBase);
+        }
+        if (gfp.getByteOffset() == 0) {
+            return "[" + bReg + "]";
+        }
+        return "[" + bReg + " + " + std::to_string(gfp.getByteOffset()) + "]";
+    }
+
+    const auto& gep = static_cast<const GetElementPtrInst&>(ptrInst);
+    std::string bReg = (m_lsra && m_lsra->hasRegister(gep.getBasePtr().get()))
+        ? m_lsra->getRegister(gep.getBasePtr().get()) : scratchBase;
+    if (bReg == scratchBase) {
+        loadValueToReg(*gep.getBasePtr(), scratchBase);
+    }
+    size_t elemSize = gep.getElementSize();
+    int64_t constIdx = 0;
+    if (isImm32Value(gep.getIndex().get(), constIdx)) {
+        int64_t byteOff = constIdx * static_cast<int64_t>(elemSize);
+        if (byteOff == 0) return "[" + bReg + "]";
+        if (byteOff > 0 && byteOff <= 2147483647LL) {
+            return "[" + bReg + " + " + std::to_string(byteOff) + "]";
+        }
+        if (byteOff < 0 && -byteOff <= 2147483647LL) {
+            return "[" + bReg + " - " + std::to_string(-byteOff) + "]";
+        }
+    }
+
+    std::string iReg = (m_lsra && m_lsra->hasRegister(gep.getIndex().get()) &&
+                        m_lsra->getRegister(gep.getIndex().get()) != bReg &&
+                        m_lsra->getRegister(gep.getIndex().get()) != "rax")
+        ? m_lsra->getRegister(gep.getIndex().get()) : scratchIdx;
+    if (iReg == scratchIdx) {
+        loadValueToReg(*gep.getIndex(), scratchIdx);
+    }
+    if (elemSize == 1) {
+        return "[" + bReg + " + " + iReg + "]";
+    }
+    return "[" + bReg + " + " + iReg + " * " + std::to_string(elemSize) + "]";
+}
+
+bool X86_64CodeGen::tryEmitShrinkWrappedEntry(const IRFunction& fn,
+                                              const IRBasicBlock*& outSkippedEarlyBb,
+                                              const IRBasicBlock*& outSlowTargetBb) {
+    const auto& blocks = fn.getBlocks();
+    if (blocks.size() < 2 || !blocks[0]) return false;
+
+    const IRBasicBlock* entry = blocks[0].get();
+    const auto& entryInsts = entry->getInstructions();
+    if (entryInsts.size() != 2) return false;
+    if (entryInsts[1]->getOpcode() != IROpcode::CondBr) return false;
+
+    IROpcode cmpOp = entryInsts[0]->getOpcode();
+    if (cmpOp != IROpcode::Equal && cmpOp != IROpcode::NotEqual &&
+        cmpOp != IROpcode::Less && cmpOp != IROpcode::LessEqual &&
+        cmpOp != IROpcode::Greater && cmpOp != IROpcode::GreaterEqual) {
+        return false;
+    }
+
+    const auto& cmp = static_cast<const BinaryInst&>(*entryInsts[0]);
+    const auto& condBr = static_cast<const CondBranchInst&>(*entryInsts[1]);
+    if (condBr.getCondition().get() != &cmp || !fn.hasSingleUse(&cmp)) return false;
+
+    const auto& params = fn.getParameters();
+    auto getRegForParam = [&](const IRValue* v) -> const char* {
+        for (size_t i = 0; i < params.size() && i < 4; ++i) {
+            if (params[i].get() == v && !params[i]->getType()->isFloatingPoint()) {
+                return getFastCCParamReg(i, isInternalFastCC(fn));
+            }
+        }
+        return nullptr;
+    };
+
+    const char* lhsReg = getRegForParam(cmp.getLhs().get());
+    if (!lhsReg) return false;
+    int64_t rhsImm = 0;
+    const char* rhsReg = nullptr;
+    if (!isImm32Value(cmp.getRhs().get(), rhsImm)) {
+        rhsReg = getRegForParam(cmp.getRhs().get());
+        if (!rhsReg) return false;
+    }
+
+    auto hasNoPredsOutsideEntry = [&](const IRBasicBlock* target) -> bool {
+        if (!target || target == entry) return false;
+        size_t edges = 0;
+        for (const auto& b : blocks) {
+            if (!b || !b->hasTerminator()) continue;
+            const auto* term = b->getTerminator();
+            if (term->getOpcode() == IROpcode::Br) {
+                if (static_cast<const BranchInst*>(term)->getTarget() == target) ++edges;
+            } else if (term->getOpcode() == IROpcode::CondBr) {
+                const auto* cb = static_cast<const CondBranchInst*>(term);
+                if (cb->getTrueTarget() == target) ++edges;
+                if (cb->getFalseTarget() == target) ++edges;
+            }
+        }
+        return edges == 1;
+    };
+
+    auto isLeafSingleRet = [&](const IRBasicBlock* cand, const IRValue*& outRetVal, int64_t& outRetImm, const char*& outRetReg) -> bool {
+        if (!cand || cand->getInstructions().size() != 1) return false;
+        if (cand->getInstructions()[0]->getOpcode() != IROpcode::Ret) return false;
+        const auto& r = static_cast<const RetInst&>(*cand->getInstructions()[0]);
+        if (!r.hasValue()) {
+            outRetVal = nullptr;
+            return true;
+        }
+        const IRValue* rv = r.getValue().get();
+        if (!rv || rv->getType()->isFloatingPoint() || isAggregateType(rv->getType())) return false;
+        outRetVal = rv;
+        if (isImm32Value(rv, outRetImm)) {
+            outRetReg = nullptr;
+            return true;
+        }
+        outRetReg = getRegForParam(rv);
+        return outRetReg != nullptr;
+    };
+
+    // Ensure no block jumps back to entry
+    for (const auto& b : blocks) {
+        if (!b || !b->hasTerminator()) continue;
+        const auto* term = b->getTerminator();
+        if (term->getOpcode() == IROpcode::Br && static_cast<const BranchInst*>(term)->getTarget() == entry) return false;
+        if (term->getOpcode() == IROpcode::CondBr) {
+            const auto* cb = static_cast<const CondBranchInst*>(term);
+            if (cb->getTrueTarget() == entry || cb->getFalseTarget() == entry) return false;
+        }
+    }
+
+    const IRValue* retVal = nullptr;
+    int64_t retImm = 0;
+    const char* retReg = nullptr;
+    bool earlyOnTrue = false;
+    const IRBasicBlock* earlyBb = nullptr;
+    const IRBasicBlock* slowBb = nullptr;
+
+    if (hasNoPredsOutsideEntry(condBr.getTrueTarget()) &&
+        isLeafSingleRet(condBr.getTrueTarget(), retVal, retImm, retReg)) {
+        earlyBb = condBr.getTrueTarget();
+        slowBb = condBr.getFalseTarget();
+        earlyOnTrue = true;
+    } else if (hasNoPredsOutsideEntry(condBr.getFalseTarget()) &&
+               isLeafSingleRet(condBr.getFalseTarget(), retVal, retImm, retReg)) {
+        earlyBb = condBr.getFalseTarget();
+        slowBb = condBr.getTrueTarget();
+        earlyOnTrue = false;
+    } else {
+        return false;
+    }
+
+    if (!slowBb || earlyBb == slowBb) return false;
+
+    const auto& lhsTy = cmp.getLhs()->getType();
+    bool cmp32 = lhsTy && (lhsTy->isI32() || lhsTy->isU32() || lhsTy->isEnum() ||
+                           lhsTy->isU8() || lhsTy->isU16() || lhsTy->isBoolean());
+    if (cmp32 && (lhsTy->isU8() || lhsTy->isBoolean() || lhsTy->isU16())) {
+        return false;
+    }
+
+    std::string slowLbl = "." + fn.getName() + "_slow_prologue";
+    if (cmp32) {
+        std::string l32 = getReg32(lhsReg);
+        if (rhsReg) m_out << "  cmp " << l32 << ", " << getReg32(rhsReg) << "\n";
+        else m_out << "  cmp " << l32 << ", " << rhsImm << "\n";
+    } else {
+        if (rhsReg) m_out << "  cmp " << lhsReg << ", " << rhsReg << "\n";
+        else m_out << "  cmp " << lhsReg << ", " << rhsImm << "\n";
+    }
+
+    // Jump to slow prologue if condition does NOT select earlyBb
+    std::string jumpToSlow;
+    if (earlyOnTrue) {
+        switch (cmpOp) {
+            case IROpcode::Equal:        jumpToSlow = "jne"; break;
+            case IROpcode::NotEqual:     jumpToSlow = "je"; break;
+            case IROpcode::Less:         jumpToSlow = "jge"; break;
+            case IROpcode::LessEqual:    jumpToSlow = "jg"; break;
+            case IROpcode::Greater:      jumpToSlow = "jle"; break;
+            case IROpcode::GreaterEqual: jumpToSlow = "jl"; break;
+            default:                     jumpToSlow = "jne"; break;
+        }
+    } else {
+        switch (cmpOp) {
+            case IROpcode::Equal:        jumpToSlow = "je"; break;
+            case IROpcode::NotEqual:     jumpToSlow = "jne"; break;
+            case IROpcode::Less:         jumpToSlow = "jl"; break;
+            case IROpcode::LessEqual:    jumpToSlow = "jle"; break;
+            case IROpcode::Greater:      jumpToSlow = "jg"; break;
+            case IROpcode::GreaterEqual: jumpToSlow = "jge"; break;
+            default:                     jumpToSlow = "je"; break;
+        }
+    }
+
+    m_out << "  " << jumpToSlow << " " << slowLbl << "\n";
+    if (retVal) {
+        if (retReg) {
+            const auto& rTy = retVal->getType();
+            if (rTy && (rTy->isI32() || rTy->isEnum())) {
+                m_out << "  movsxd rax, " << getReg32(retReg) << "\n";
+            } else if (rTy && (rTy->isU32() || rTy->isBoolean() || rTy->isU8() || rTy->isU16())) {
+                m_out << "  mov eax, " << getReg32(retReg) << "\n";
+            } else {
+                m_out << "  mov rax, " << retReg << "\n";
+            }
+        } else {
+            m_out << "  mov rax, " << retImm << "\n";
+        }
+    }
+    m_out << "  ret\n";
+    m_out << slowLbl << ":\n";
+
+    outSkippedEarlyBb = earlyBb;
+    outSlowTargetBb = slowBb;
+    return true;
 }
 
 } // namespace sph

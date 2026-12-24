@@ -1,13 +1,17 @@
 #pragma once
 
 #include "Json.hpp"
+#include "compiler/ast/DeclAST.hpp"
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
 #include "compiler/parser/Parser.hpp"
 #include "compiler/semantic/SemanticAnalyzer.hpp"
 #include "compiler/source/SourceManager.hpp"
+#include <cstdint>
 #include <iosfwd>
 #include <map>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sph::lsp {
@@ -16,6 +20,11 @@ struct DocumentState {
     std::string uri;
     std::string text;
     int version = 0;
+};
+
+struct CachedAstEntry {
+    uint64_t textHash = 0;
+    std::shared_ptr<ProgramAST> program;
 };
 
 class LspServer {
@@ -40,6 +49,7 @@ private:
     bool m_shutdown = false;
     bool m_exitRequested = false;
     std::map<std::string, DocumentState> m_documents;
+    mutable std::unordered_map<std::string, CachedAstEntry> m_astCache;
 
     // Dispatchers
     JsonValue handleInitialize(const JsonValue& id, const JsonValue& params);
@@ -52,6 +62,10 @@ private:
     JsonValue handleHover(const JsonValue& id, const JsonValue& params);
     JsonValue handleCompletion(const JsonValue& id, const JsonValue& params);
     JsonValue handleDefinition(const JsonValue& id, const JsonValue& params);
+    JsonValue handleReferences(const JsonValue& id, const JsonValue& params);
+    JsonValue handleCodeAction(const JsonValue& id, const JsonValue& params);
+    JsonValue handleInlayHint(const JsonValue& id, const JsonValue& params);
+    JsonValue handleFormatting(const JsonValue& id, const JsonValue& params);
     JsonValue handleDocumentSymbol(const JsonValue& id, const JsonValue& params);
     JsonValue handlePrepareRename(const JsonValue& id, const JsonValue& params);
     JsonValue handleRename(const JsonValue& id, const JsonValue& params);
@@ -61,6 +75,7 @@ private:
     void publishDiagnostics(const std::string& uri, const std::string& text, std::ostream* out);
 
     // Helpers
+    [[nodiscard]] std::shared_ptr<ProgramAST> getOrParseProgram(const std::string& uri, const std::string& text) const;
     [[nodiscard]] std::vector<std::pair<std::string, std::string>> collectWorkspaceDocuments(const std::string& primaryUri) const;
     static void sendFramedMessage(std::ostream& out, const std::string& payload);
     static std::string formatResponse(const JsonValue& id, const JsonValue& result);

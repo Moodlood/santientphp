@@ -2,7 +2,7 @@
   "name": "santientphp",
   "displayName": "SantientPHP",
   "description": "Rich language support for SantientPHP (SPH) with Language Server Protocol, syntax highlighting, diagnostics, and build tools.",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "publisher": "santientphp",
   "license": "MIT",
   "engines": {
@@ -80,6 +80,42 @@
         "command": "santientphp.format",
         "title": "Format File with sphc fmt",
         "category": "SantientPHP"
+      },
+      {
+        "command": "santientphp.lint",
+        "title": "Lint Active File with sphc lint",
+        "category": "SantientPHP"
+      },
+      {
+        "command": "santientphp.profile",
+        "title": "Profile Compiler & Memory (sphc profile)",
+        "category": "SantientPHP"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "santientphp",
+        "label": "SantientPHP Native Debug",
+        "languages": ["santientphp"],
+        "configurationAttributes": {
+          "launch": {
+            "required": ["program"],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to .sph source or compiled binary"
+              },
+              "executable": {
+                "type": "string",
+                "description": "Optional pre-compiled executable path"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": false
+              }
+            }
+          }
+        }
       }
     ],
     "configuration": {
@@ -101,6 +137,11 @@
           "type": "boolean",
           "default": false,
           "description": "Automatically format SantientPHP documents on save."
+        },
+        "santientphp.inlayHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable SantientPHP type inlay hints from the language server."
         }
       }
     }

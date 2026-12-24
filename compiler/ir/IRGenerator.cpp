@@ -5396,8 +5396,24 @@ void IRGenerator::visit(ThisExpr& /*node*/) {
 
 void IRGenerator::visit(MethodCallExpr& node) {
     LocGuard locGuard(*this, node.getSpan().start);
-    node.getReceiver().accept(*this);
-    auto recvVal = m_lastValue;
+    std::shared_ptr<IRValue> recvVal = nullptr;
+    if (auto* deref = dynamic_cast<UnaryExpr*>(&node.getReceiver())) {
+        if (deref->getOp() == UnaryOp::Deref) {
+            auto derefTy = deref->getInferredType();
+            if (!derefTy && deref->getOperand().getInferredType() && deref->getOperand().getInferredType()->isPointer()) {
+                derefTy = std::static_pointer_cast<PointerType>(deref->getOperand().getInferredType())->getPointeeType();
+            }
+            if (derefTy && (derefTy->isClass() || derefTy->isStruct() || derefTy->isStringBuf() || derefTy->isFmtBuf())) {
+                deref->getOperand().accept(*this);
+                recvVal = m_lastValue;
+                emitNullCheck(recvVal, deref->getSpan());
+            }
+        }
+    }
+    if (!recvVal) {
+        node.getReceiver().accept(*this);
+        recvVal = m_lastValue;
+    }
 
     if (recvVal->getType()->isSimd()) {
         std::string typeName = recvVal->getType()->toString();

@@ -24,8 +24,13 @@ void sph_println_str_slice(const char* ptr, int64_t len);
 // ============================================================================
 
 void* sph_alloc(int64_t size);
+void* sph_slab_alloc_untracked(int64_t size);
+void* sph_alloc_profiled(int64_t size, const char* site);
 void sph_free(void* ptr);
 void sph_ffi_free(void* ptr);
+void sph_slab_trim_thread_cache(void);
+void sph_mem_enable_profiling(int32_t enable);
+void sph_mem_dump_profile(void);
 
 int64_t sph_alloc_count(void);
 int64_t sph_free_count(void);
@@ -53,13 +58,17 @@ void sph_swap_exception_state(sph_exception_state* target, sph_exception_state* 
 
 typedef struct {
     int64_t ref_count;
-    int64_t _reserved;
+    int64_t weak_count;
 } sph_rc_header;
 
 void* sph_rc_alloc(int64_t size);
 void sph_rc_retain(void* ptr);
 void sph_rc_release(void* ptr);
 int64_t sph_rc_count(void* ptr);
+void* sph_rc_downgrade(void* ptr);
+void* sph_rc_upgrade(void* ptr);
+void sph_rc_weak_release(void* ptr);
+int64_t sph_rc_weak_count(void* ptr);
 
 // ============================================================================
 // Atomic Reference Counted Smart Pointers (Arc<T>)
@@ -67,13 +76,17 @@ int64_t sph_rc_count(void* ptr);
 
 typedef struct {
     int64_t ref_count;
-    int64_t _reserved;
+    int64_t weak_count;
 } sph_arc_header;
 
 void* sph_arc_alloc(int64_t size);
 void sph_arc_retain(void* ptr);
 void sph_arc_release(void* ptr);
 int64_t sph_arc_count(void* ptr);
+void* sph_arc_downgrade(void* ptr);
+void* sph_arc_upgrade(void* ptr);
+void sph_arc_weak_release(void* ptr);
+int64_t sph_arc_weak_count(void* ptr);
 
 // ============================================================================
 // Arena Region Allocator
@@ -107,6 +120,7 @@ int32_t sph_string_eq(const char* a, const char* b);
 char* sph_string_slice(const char* s, int64_t start, int64_t len);
 int32_t sph_string_slice_eq(const char* a, int64_t alen, const char* b, int64_t blen);
 char* sph_string_slice_concat(const char* a, int64_t alen, const char* b, int64_t blen);
+char* sph_string_concat_n(int32_t count, const char** parts, const int64_t* lens);
 char* sph_string_append_len(char* s, int64_t slen, const char* suffix, int64_t suffix_len);
 
 // ============================================================================
@@ -187,6 +201,7 @@ void sph_net_close(int32_t fd);
 int32_t sph_server_accept(int32_t server_fd, int32_t timeout_ms);
 char* sph_server_read_request(int32_t client_fd, int32_t timeout_ms);
 int32_t sph_server_write_response(int32_t client_fd, int32_t status_code, const char* content_type, const char* body);
+int32_t sph_server_write_response_ex(int32_t client_fd, int32_t status_code, const char* content_type, const char* extra_headers, const char* body);
 int32_t sph_server_write_raw(int32_t client_fd, const uint8_t* data, int64_t len);
 int32_t sph_server_poll_read(int32_t fd, int32_t timeout_ms);
 char* sph_http_get(const char* url);

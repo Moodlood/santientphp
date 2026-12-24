@@ -52,9 +52,15 @@ public:
     static bool generateLockfile(const std::filesystem::path& projectDir,
                                  std::string& errorMsg);
 
-    // Verify existing sph.lock against disk files and pinned git commits
+    // Verify existing sph.lock against disk files, pinned git commits, and SemVer constraints
     static bool verifyLockfile(const std::filesystem::path& projectDir,
-                               std::string& errorMsg);
+                               std::string& errorMsg,
+                               const std::string& ed25519PubkeyHex = "");
+
+    // Verify a detached RFC 8032 Ed25519 hex signature (128 hex chars) over data using 32-byte public key (64 hex chars)
+    static bool verifyEd25519SignatureHex(const std::string& data,
+                                          const std::string& signatureHex,
+                                          const std::string& publicKeyHex);
 
     // Resolve git HEAD commit hash for a repository URL or local repo path
     static std::string resolveGitHeadCommit(const std::string& gitUrl);

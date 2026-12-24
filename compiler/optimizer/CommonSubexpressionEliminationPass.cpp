@@ -83,14 +83,7 @@ bool CommonSubexpressionEliminationPass::runOnFunction(IRFunction& fn) {
             }
 
             if (existing) {
-                const IRValue* target = curr.get();
-                for (auto& otherBb : fn.getBlocks()) {
-                    for (auto& otherInst : otherBb->getInstructions()) {
-                        if (otherInst.get() != target) {
-                            replaceOperandInInstruction(*otherInst, target, existing);
-                        }
-                    }
-                }
+                fn.replaceAllUsesWith(curr.get(), existing);
                 changed = true;
             } else {
                 available.push_back(curr);

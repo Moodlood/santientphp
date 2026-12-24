@@ -1,6 +1,8 @@
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
 #include "compiler/lexer/Lexer.hpp"
 #include "compiler/lsp/Json.hpp"
+#include "compiler/package/Lockfile.hpp"
+#include "compiler/package/SemVer.hpp"
 #include "compiler/parser/Parser.hpp"
 #include "compiler/semantic/SemanticAnalyzer.hpp"
 #include "compiler/source/SourceManager.hpp"
@@ -52,6 +54,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     try {
         auto parsedJson = sph::lsp::JsonValue::parse(source);
         (void)parsedJson.serialize();
+    } catch (...) {
+        // Must never crash on any arbitrary input
+    }
+
+    // Lockfile & SemVer Parser Fuzzing
+    try {
+        if (auto lf = sph::Lockfile::fromString(source)) {
+            (void)lf->toString();
+        }
+        (void)sph::SemVer::parse(source);
     } catch (...) {
         // Must never crash on any arbitrary input
     }

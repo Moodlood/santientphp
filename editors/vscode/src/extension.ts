@@ -199,13 +199,46 @@ export async function activate(context: vscode.ExtensionContext) {
         }
     });
 
+    const lintCmd = vscode.commands.registerCommand('santientphp.lint', () => {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor || !editor.document.fileName.endsWith('.sph')) {
+            vscode.window.showWarningMessage('Please open a .sph file to lint.');
+            return;
+        }
+        const activeCompiler = findCompilerBinary();
+        const term = vscode.window.createTerminal('SantientPHP Lint');
+        term.show();
+        term.sendText(`& "${activeCompiler}" lint "${editor.document.fileName}"`);
+    });
+
+    const profileCmd = vscode.commands.registerCommand('santientphp.profile', () => {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor || !editor.document.fileName.endsWith('.sph')) {
+            vscode.window.showWarningMessage('Please open a .sph file to profile.');
+            return;
+        }
+        const activeCompiler = findCompilerBinary();
+        const term = vscode.window.createTerminal('SantientPHP Profile');
+        term.show();
+        term.sendText(`& "${activeCompiler}" profile --profile-time --profile-mem "${editor.document.fileName}"`);
+    });
+
+    const debugFactory = vscode.debug.registerDebugAdapterDescriptorFactory('santientphp', {
+        createDebugAdapterDescriptor(): vscode.ProviderResult<vscode.DebugAdapterDescriptor> {
+            return new vscode.DebugAdapterExecutable(findCompilerBinary(), ['dap']);
+        }
+    });
+
     context.subscriptions.push(
         restartCmd,
         doctorCmd,
         buildCmd,
         runCmd,
         formatCmd,
-        formattingProvider
+        lintCmd,
+        profileCmd,
+        formattingProvider,
+        debugFactory
     );
 }
 
