@@ -757,9 +757,156 @@ static void sph_auto_profile_init(void) {
 }
 #endif
 
+#define SPH_ALLOC_SHARDS    32
+#define SPH_ALLOC_EMPTY     ((uintptr_t)0)
+#define SPH_ALLOC_TOMBSTONE ((uintptr_t)1)
+
+typedef struct {
+    uintptr_t* slots;
+    size_t cap;
+    size_t count;
+    size_t used;
+    volatile int lock;
+} sph_alloc_shard;
+
+static sph_alloc_shard g_sph_alloc_shards[SPH_ALLOC_SHARDS];
+
+static inline size_t sph_alloc_shard_idx(uintptr_t key) {
+    return (size_t)(((key >> 5) ^ (key >> 13)) & (SPH_ALLOC_SHARDS - 1));
+}
+
+static inline size_t sph_alloc_ptr_hash(uintptr_t k, size_t mask) {
+    uint64_t x = (uint64_t)k;
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    x ^= (x >> 31);
+    return (size_t)x & mask;
+}
+
+static inline void sph_alloc_shard_lock(sph_alloc_shard* sh) {
+    while (__atomic_exchange_n(&sh->lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        sph_cpu_relax();
+    }
+}
+
+static inline void sph_alloc_shard_unlock(sph_alloc_shard* sh) {
+    __atomic_store_n(&sh->lock, 0, __ATOMIC_RELEASE);
+}
+
+static void sph_alloc_shard_rehash(sph_alloc_shard* sh, size_t new_cap) {
+    uintptr_t* next = (uintptr_t*)calloc(new_cap, sizeof(uintptr_t));
+    if (!next) sph_panic("sph_alloc: out of memory growing provenance registry");
+    size_t mask = new_cap - 1;
+    if (sh->slots) {
+        for (size_t i = 0; i < sh->cap; ++i) {
+            uintptr_t cur = sh->slots[i];
+            if (cur > SPH_ALLOC_TOMBSTONE) {
+                size_t idx = sph_alloc_ptr_hash(cur, mask);
+                while (next[idx] != SPH_ALLOC_EMPTY) {
+                    idx = (idx + 1) & mask;
+                }
+                next[idx] = cur;
+            }
+        }
+        free(sh->slots);
+    }
+    sh->slots = next;
+    sh->cap = new_cap;
+    sh->used = sh->count;
+}
+
+static void sph_alloc_registry_add(const void* ptr) {
+    uintptr_t key = (uintptr_t)ptr;
+    if (key <= SPH_ALLOC_TOMBSTONE) return;
+    sph_alloc_shard* sh = &g_sph_alloc_shards[sph_alloc_shard_idx(key)];
+    sph_alloc_shard_lock(sh);
+    if (!sh->slots) {
+        sph_alloc_shard_rehash(sh, 128);
+    } else if ((sh->used + 1) * 2 >= sh->cap) {
+        size_t next_cap = (sh->count * 4 >= sh->cap) ? (sh->cap * 2) : sh->cap;
+        sph_alloc_shard_rehash(sh, next_cap);
+    }
+    if (sh->slots && sh->cap > 0) {
+        size_t mask = sh->cap - 1;
+        size_t idx = sph_alloc_ptr_hash(key, mask);
+        size_t first_tomb = (size_t)-1;
+        for (size_t step = 0; step < sh->cap; ++step) {
+            uintptr_t cur = sh->slots[idx];
+            if (cur == key) {
+                sph_alloc_shard_unlock(sh);
+                return;
+            }
+            if (cur == SPH_ALLOC_TOMBSTONE && first_tomb == (size_t)-1) {
+                first_tomb = idx;
+            } else if (cur == SPH_ALLOC_EMPTY) {
+                size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
+                if (sh->slots[dst] == SPH_ALLOC_EMPTY) {
+                    sh->used++;
+                }
+                sh->slots[dst] = key;
+                sh->count++;
+                sph_alloc_shard_unlock(sh);
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+        if (first_tomb != (size_t)-1) {
+            sh->slots[first_tomb] = key;
+            sh->count++;
+        }
+    }
+    sph_alloc_shard_unlock(sh);
+}
+
+static void sph_alloc_registry_remove(const void* ptr) {
+    uintptr_t key = (uintptr_t)ptr;
+    if (key <= SPH_ALLOC_TOMBSTONE) return;
+    sph_alloc_shard* sh = &g_sph_alloc_shards[sph_alloc_shard_idx(key)];
+    sph_alloc_shard_lock(sh);
+    if (sh->slots && sh->cap > 0) {
+        size_t mask = sh->cap - 1;
+        size_t idx = sph_alloc_ptr_hash(key, mask);
+        for (size_t step = 0; step < sh->cap; ++step) {
+            uintptr_t cur = sh->slots[idx];
+            if (cur == SPH_ALLOC_EMPTY) break;
+            if (cur == key) {
+                sh->slots[idx] = SPH_ALLOC_TOMBSTONE;
+                if (sh->count > 0) sh->count--;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    sph_alloc_shard_unlock(sh);
+}
+
+static int sph_alloc_registry_contains(const void* ptr) {
+    uintptr_t key = (uintptr_t)ptr;
+    if (key <= SPH_ALLOC_TOMBSTONE) return 0;
+    sph_alloc_shard* sh = &g_sph_alloc_shards[sph_alloc_shard_idx(key)];
+    sph_alloc_shard_lock(sh);
+    int found = 0;
+    if (sh->slots && sh->cap > 0) {
+        size_t mask = sh->cap - 1;
+        size_t idx = sph_alloc_ptr_hash(key, mask);
+        for (size_t step = 0; step < sh->cap; ++step) {
+            uintptr_t cur = sh->slots[idx];
+            if (cur == SPH_ALLOC_EMPTY) break;
+            if (cur == key) {
+                found = 1;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+    sph_alloc_shard_unlock(sh);
+    return found;
+}
+
 int32_t sph_mem_validate_ptr(void* ptr) {
     if (!ptr || is_in_freed_history(ptr)) return 0;
     if (((uintptr_t)ptr & 0x7) != 0 || (uintptr_t)ptr < 4096) return 0;
+    if (!sph_alloc_registry_contains(ptr)) return 0;
     sph_slab_block* blk = ((sph_slab_block*)ptr) - 1;
     uint32_t magic = __atomic_load_n(&blk->magic, __ATOMIC_ACQUIRE);
     if (magic == SPH_SLAB_MAGIC) {
@@ -895,7 +1042,7 @@ void sph_slab_trim_thread_cache(void) {
     }
 }
 
-static void* sph_alloc_impl(int64_t size, int track_stats) {
+static void* sph_alloc_raw(int64_t size, int track_stats) {
     if (size < 0) {
         sph_panic("sph_alloc: negative allocation size");
     }
@@ -1051,6 +1198,14 @@ static void* sph_alloc_impl(int64_t size, int track_stats) {
     return res;
 }
 
+static void* sph_alloc_impl(int64_t size, int track_stats) {
+    void* res = sph_alloc_raw(size, track_stats);
+    if (res) {
+        sph_alloc_registry_add(res);
+    }
+    return res;
+}
+
 void* sph_alloc(int64_t size) {
     return sph_alloc_impl(size, 1);
 }
@@ -1078,6 +1233,11 @@ void sph_free(void* ptr) {
         return;
     }
 
+    // Verify pointer provenance before touching block metadata (safe against foreign malloc/stack ptrs)
+    if (!sph_alloc_registry_contains(ptr)) {
+        sph_panic("sph_free: corrupted allocation header or invalid pointer provenance");
+    }
+
     sph_slab_block* blk = ((sph_slab_block*)ptr) - 1;
     uint32_t magic = __atomic_load_n(&blk->magic, __ATOMIC_ACQUIRE);
     if (magic == SPH_SLAB_MAGIC) {
@@ -1102,6 +1262,7 @@ void sph_free(void* ptr) {
 
         sph_slab_thread_cache* tc = sph_slab_get_tls();
         add_to_freed_history(ptr);
+        sph_alloc_registry_remove(ptr);
         if (!untracked) {
             sph_global_sub_live_bytes(freed_sz);
             if (tc) {
@@ -1175,6 +1336,7 @@ void sph_free(void* ptr) {
         int untracked = (lhdr->flags & SPH_LARGE_UNTRACKED_FLAG) != 0;
         int64_t freed_sz = (int64_t)lhdr->size;
         add_to_freed_history(ptr);
+        sph_alloc_registry_remove(ptr);
         sph_slab_thread_cache* tc = sph_slab_get_tls();
         if (!untracked) {
             sph_global_sub_live_bytes(freed_sz);

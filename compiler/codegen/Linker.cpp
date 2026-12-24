@@ -164,6 +164,11 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
         splitSanitizerTokens(SPH_SANITIZE_LINK_FLAGS, args);
     }
 #endif
+#ifdef SPH_COVERAGE_ENABLED
+    if (target.isHost()) {
+        args.emplace_back("--coverage");
+    }
+#endif
     if (target.isHost() && !sanitizeFlags.empty()) {
         args.push_back("-fsanitize=" + sanitizeFlags);
     }
@@ -304,8 +309,21 @@ bool Linker::linkLLVMExecutable(const std::filesystem::path& llvmIrPath,
     if (!target.isHost()) {
         args.push_back("--target=" + target.getLLVMTriple());
     }
-    args.push_back("-O" + (optLevel.empty() ? std::string("0") : optLevel));
+    if (optLevel.empty()) {
+        args.emplace_back("-O0");
+    } else if (optLevel[0] == 'O') {
+        args.push_back("-" + optLevel);
+    } else if (optLevel[0] == '-') {
+        args.push_back(optLevel);
+    } else {
+        args.push_back("-O" + optLevel);
+    }
     args.emplace_back(debugInfo ? "-g" : "-s");
+#ifdef SPH_COVERAGE_ENABLED
+    if (target.isHost()) {
+        args.emplace_back("--coverage");
+    }
+#endif
     if (target.isHost() && !sanitizeFlags.empty()) {
         args.push_back("-fsanitize=" + sanitizeFlags);
     }

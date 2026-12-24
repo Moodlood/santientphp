@@ -233,13 +233,13 @@ jobs:
 
       - name: Configure CMake with Coverage
         run: |
-          cmake -B build-cov -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSPH_COVERAGE=ON
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSPH_COVERAGE=ON
 
       - name: Build and Run Instrumented Suite
         run: |
-          ninja -C build-cov sph_tests sphc
-          xvfb-run -a ./build-cov/bin/sph_tests
-          ./build-cov/bin/sphc test tests/sph
+          ninja -C build sph_tests sphc
+          xvfb-run -a ./build/bin/sph_tests
+          ./build/bin/sphc test tests/sph
 
       - name: Generate Coverage Report
         run: |
