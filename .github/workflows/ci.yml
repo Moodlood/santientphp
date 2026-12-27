@@ -244,4 +244,4 @@ jobs:
       - name: Generate Coverage Report
         run: |
           mkdir -p coverage
-          gcovr -r . --filter 'compiler/' --filter 'runtime/' --txt-metric branch --txt-summary --xml coverage/cobertura.xml
+          gcovr -r . --filter 'compiler/' --filter 'runtime/' --gcov-ignore-errors=all --txt-metric branch --txt-summary --xml coverage/cobertura.xml

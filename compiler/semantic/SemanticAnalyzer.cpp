@@ -44,6 +44,17 @@ std::string SemanticAnalyzer::getMangledFunctionName(const std::string& baseName
 SemanticAnalyzer::SemanticAnalyzer(DiagnosticEmitter& diagnostics)
     : m_diagnostics(diagnostics) {}
 
+SemanticAnalyzer::~SemanticAnalyzer() {
+    for (auto& [name, sym] : m_globalScope.getSymbolsMutable()) {
+        if (!sym.type) continue;
+        if (sym.type->isClass()) {
+            std::static_pointer_cast<ClassType>(sym.type)->clearMethods();
+        } else if (sym.type->isInterface()) {
+            std::static_pointer_cast<InterfaceType>(sym.type)->clearMethods();
+        }
+    }
+}
+
 void SemanticAnalyzer::error(SourceSpan span, std::string message, std::string code, std::string hint) {
     m_diagnostics.emit(Diagnostic::makeError(span, std::move(message), std::move(code), std::move(hint)));
 }

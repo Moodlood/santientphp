@@ -12,6 +12,7 @@ namespace sph {
 namespace {
 
 int g_panic_test_kind = 0;
+void* g_panic_test_arena = nullptr;
 
 void trigger_negative_alloc_panic() {
     if (g_panic_test_kind == 1) {
@@ -21,8 +22,8 @@ void trigger_negative_alloc_panic() {
     } else if (g_panic_test_kind == 3) {
         (void)sph_vec_create(1024, INT64_MAX / 8);
     } else if (g_panic_test_kind == 4) {
-        void* arena = sph_arena_create(64);
-        (void)sph_arena_alloc(arena, 8, 3);
+        g_panic_test_arena = sph_arena_create(64);
+        (void)sph_arena_alloc(g_panic_test_arena, 8, 3);
     } else if (g_panic_test_kind == 5) {
         (void)sph_rc_alloc(INT64_MAX);
     }
@@ -89,6 +90,10 @@ TEST_CASE("Allocator v0.3: 64-bit size overflow and negative size trap cleanly")
     CHECK_EQ(sph_test_exec("vec_overflow", trigger_negative_alloc_panic, 1), 1);
     g_panic_test_kind = 4;
     CHECK_EQ(sph_test_exec("arena_bad_align", trigger_negative_alloc_panic, 1), 1);
+    if (g_panic_test_arena) {
+        sph_arena_destroy(g_panic_test_arena);
+        g_panic_test_arena = nullptr;
+    }
     g_panic_test_kind = 5;
     CHECK_EQ(sph_test_exec("rc_overflow", trigger_negative_alloc_panic, 1), 1);
 }
@@ -282,9 +287,12 @@ TEST_CASE("Allocator v0.3: i61 boundaries, immediate null, SSO strings, and dyna
     sph_value_destroy(modSafe);
 
     // String append MRU cache invalidation on sph_ffi_free
-    char* s = sph_string_append_len(nullptr, 0, "abc", 3);
-    s = sph_string_append_len(s, 3, "def", 3);
+    char* s1 = sph_string_append_len(nullptr, 0, "abc", 3);
+    char* s = sph_string_append_len(s1, 3, "def", 3);
     CHECK_EQ(std::string(s), "abcdef");
+    if (s1 && s1 != s) {
+        sph_ffi_free(s1);
+    }
     sph_ffi_free(s);
 
     sph_value_destroy(vMin);

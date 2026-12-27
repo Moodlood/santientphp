@@ -229,8 +229,19 @@ public:
 
     void addMethod(std::string name, std::shared_ptr<Type> returnType,
                    std::vector<std::shared_ptr<Type>> paramTypes, bool isMutating = false) {
+        if (name == "drop" || name == "__destruct") {
+            m_hasDropMethod = true;
+        }
         m_methods[name] = ClassMethodInfo{name, std::move(returnType), std::move(paramTypes), isMutating};
     }
+
+    void clearMethods() noexcept {
+        if (!m_isBuiltinSingleton) {
+            m_methods.clear();
+        }
+    }
+
+    void markBuiltinSingleton() noexcept { m_isBuiltinSingleton = true; }
 
     [[nodiscard]] const ClassMethodInfo* findMethod(const std::string& name) const {
         auto it = m_methods.find(name);
@@ -260,13 +271,11 @@ public:
     }
 
     [[nodiscard]] bool isMoveOnly() const noexcept override {
-        return implementsInterface("Drop") || findMethod("drop") != nullptr ||
-               findMethod("__destruct") != nullptr || StructType::isMoveOnly();
+        return implementsInterface("Drop") || m_hasDropMethod || StructType::isMoveOnly();
     }
 
     [[nodiscard]] bool needsDrop() const noexcept override {
-        return implementsInterface("Drop") || findMethod("drop") != nullptr ||
-               findMethod("__destruct") != nullptr || StructType::needsDrop();
+        return implementsInterface("Drop") || m_hasDropMethod || StructType::needsDrop();
     }
 
     static std::shared_ptr<ClassType> get(std::string name, std::vector<StructMember> fields) {
@@ -276,6 +285,8 @@ public:
 private:
     std::unordered_map<std::string, ClassMethodInfo> m_methods;
     std::vector<std::string> m_implements;
+    bool m_hasDropMethod = false;
+    bool m_isBuiltinSingleton = false;
 };
 
 class PromiseType : public ClassType {
@@ -332,6 +343,7 @@ public:
 
     [[nodiscard]] const std::string& getName() const noexcept { return m_name; }
     [[nodiscard]] const std::vector<InterfaceMethodInfo>& getMethods() const noexcept { return m_methods; }
+    void clearMethods() noexcept { m_methods.clear(); }
 
     [[nodiscard]] const InterfaceMethodInfo* findMethod(const std::string& name) const {
         for (const auto& m : m_methods) {

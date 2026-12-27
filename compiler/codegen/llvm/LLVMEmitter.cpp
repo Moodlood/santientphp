@@ -2,7 +2,9 @@
 #include "compiler/ir/IRBasicBlock.hpp"
 #include "compiler/ir/IRFunction.hpp"
 #include "compiler/ir/IRInstruction.hpp"
+#include <functional>
 #include <iostream>
+#include <unordered_set>
 
 namespace sph {
 
@@ -77,6 +79,59 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "; ModuleID = '" << module.getName() << "'\n";
     m_out << "target datalayout = \"" << m_target.getDataLayout() << "\"\n";
     m_out << "target triple = \"" << m_target.getLLVMTriple() << "\"\n\n";
+
+    std::unordered_set<std::string> visitedTypeDefs;
+    std::vector<const StructType*> orderedTypeDefs;
+    std::function<void(const std::shared_ptr<Type>&)> collectTypeDefs = [&](const std::shared_ptr<Type>& t) {
+        if (!t) return;
+        if (t->isPointer()) {
+            collectTypeDefs(std::static_pointer_cast<PointerType>(t)->getPointeeType());
+            return;
+        }
+        if (t->isArray()) {
+            collectTypeDefs(std::static_pointer_cast<ArrayType>(t)->getElementType());
+            return;
+        }
+        if (t->isStruct() || t->isClass()) {
+            const auto* st = static_cast<const StructType*>(t.get());
+            std::string llvmName = mapType(*t);
+            if (!visitedTypeDefs.insert(llvmName).second) return;
+            for (const auto& m : st->getMembers()) {
+                collectTypeDefs(m.type);
+            }
+            orderedTypeDefs.push_back(st);
+        }
+    };
+    for (const auto& fn : module.getFunctions()) {
+        collectTypeDefs(fn->getReturnType());
+        for (const auto& p : fn->getParameters()) {
+            collectTypeDefs(p->getType());
+        }
+        for (const auto& bb : fn->getBlocks()) {
+            for (const auto& inst : bb->getInstructions()) {
+                collectTypeDefs(inst->getType());
+                if (inst->getOpcode() == IROpcode::Alloca) {
+                    collectTypeDefs(static_cast<const AllocaInst*>(inst.get())->getAllocatedType());
+                }
+                for (const auto* op : getInstructionOperands(*inst)) {
+                    if (op) collectTypeDefs(op->getType());
+                }
+            }
+        }
+    }
+    for (const auto* st : orderedTypeDefs) {
+        std::string llvmName = mapType(*st);
+        m_out << llvmName << " = type { ";
+        const auto& members = st->getMembers();
+        for (size_t i = 0; i < members.size(); ++i) {
+            if (i > 0) m_out << ", ";
+            m_out << mapType(*members[i].type);
+        }
+        m_out << " }\n";
+    }
+    if (!orderedTypeDefs.empty()) {
+        m_out << "\n";
+    }
 
     for (const auto& vt : module.getVTables()) {
         m_out << "@" << vt.name << " = constant [" << vt.functionNames.size() << " x ptr] [";
@@ -165,11 +220,21 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "declare void @sph_println_i64x2(ptr)\n";
     m_out << "declare void @sph_simd_f32x4_zero(ptr)\n";
     m_out << "declare void @sph_simd_f32x4_load(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_store(ptr, ptr)\n";
     m_out << "declare void @sph_simd_f32x4_add(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_sub(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_mul(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_div(ptr, ptr, ptr)\n";
+    m_out << "declare float @sph_simd_f32x4_dot(ptr, ptr)\n";
     m_out << "declare float @sph_simd_f32x4_sum(ptr)\n";
     m_out << "declare void @sph_simd_i32x4_zero(ptr)\n";
     m_out << "declare void @sph_simd_i32x4_load(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_store(ptr, ptr)\n";
     m_out << "declare void @sph_simd_i32x4_add(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_sub(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_mul(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_div(ptr, ptr, ptr)\n";
+    m_out << "declare i32 @sph_simd_i32x4_dot(ptr, ptr)\n";
     m_out << "declare i32 @sph_simd_i32x4_sum(ptr)\n";
     m_out << "declare ptr @sph_alloc(i64)\n";
     m_out << "declare void @sph_free(ptr)\n";
@@ -647,7 +712,10 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
             const auto& args = callInst.getArgs();
             for (size_t i = 0; i < args.size(); ++i) {
                 if (i > 0) m_out << ", ";
-                m_out << mapType(*args[i]->getType()) << " " << formatValue(*args[i]);
+                bool isAllocaPtr = args[i]->isInstruction() &&
+                    static_cast<const IRInstruction*>(args[i].get())->getOpcode() == IROpcode::Alloca;
+                std::string argTy = isAllocaPtr ? std::string("ptr") : mapType(*args[i]->getType());
+                m_out << argTy << " " << formatValue(*args[i]);
             }
             m_out << ")";
             break;

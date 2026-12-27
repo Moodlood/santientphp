@@ -18,6 +18,7 @@ class SourceManager;
 class IRGenerator : public ASTVisitor {
 public:
     IRGenerator() = default;
+    ~IRGenerator();
 
     std::unique_ptr<IRModule> generate(ProgramAST& program, const std::string& moduleName = "main", const SourceManager* sm = nullptr);
 

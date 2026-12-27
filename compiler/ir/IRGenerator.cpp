@@ -16,6 +16,17 @@ struct LocGuard {
 
 } // namespace
 
+IRGenerator::~IRGenerator() {
+    for (auto& [name, type] : m_types) {
+        if (!type) continue;
+        if (type->isClass()) {
+            std::static_pointer_cast<ClassType>(type)->clearMethods();
+        } else if (type->isInterface()) {
+            std::static_pointer_cast<InterfaceType>(type)->clearMethods();
+        }
+    }
+}
+
 void IRGenerator::emitInst(std::shared_ptr<IRInstruction> inst) {
     if (inst && m_currentBlock) {
         if (!inst->getLocation().isValid()) {

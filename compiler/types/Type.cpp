@@ -254,6 +254,7 @@ std::shared_ptr<ClassType> Type::getF32x4() {
         t->addMethod("dot", Type::getF32(), {t}, false);
         t->addMethod("store", Type::getVoid(), {PointerType::get(Type::getF32())}, false);
         t->addMethod("to_string", Type::getString(), {}, false);
+        t->markBuiltinSingleton();
         return t;
     }();
     return instance;
@@ -282,6 +283,7 @@ std::shared_ptr<ClassType> Type::getI32x4() {
         t->addMethod("dot", Type::getI32(), {t}, false);
         t->addMethod("store", Type::getVoid(), {PointerType::get(Type::getI32())}, false);
         t->addMethod("to_string", Type::getString(), {}, false);
+        t->markBuiltinSingleton();
         return t;
     }();
     return instance;
@@ -309,6 +311,7 @@ std::shared_ptr<ClassType> Type::getF64x2() {
         t->addMethod("dot", Type::getF64(), {t}, false);
         t->addMethod("store", Type::getVoid(), {PointerType::get(Type::getF64())}, false);
         t->addMethod("to_string", Type::getString(), {}, false);
+        t->markBuiltinSingleton();
         return t;
     }();
     return instance;
@@ -335,6 +338,7 @@ std::shared_ptr<ClassType> Type::getI64x2() {
         t->addMethod("dot", Type::getI64(), {t}, false);
         t->addMethod("store", Type::getVoid(), {PointerType::get(Type::getI64())}, false);
         t->addMethod("to_string", Type::getString(), {}, false);
+        t->markBuiltinSingleton();
         return t;
     }();
     return instance;

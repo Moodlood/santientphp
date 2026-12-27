@@ -16,6 +16,7 @@ namespace sph {
 class SemanticAnalyzer : public ASTVisitor {
 public:
     explicit SemanticAnalyzer(DiagnosticEmitter& diagnostics);
+    ~SemanticAnalyzer();
 
     void setDynamicMode(bool enabled) noexcept { m_isDynamicMode = enabled; }
     [[nodiscard]] bool isDynamicMode() const noexcept { return m_isDynamicMode; }
