@@ -55,6 +55,10 @@ jobs:
         run: |
           $Version = "${{ github.ref_name }}".TrimStart('v')
           .\tools\package_release.ps1 -Version $Version
+          $hdr = objdump -p .\build\bin\sphc.exe | Out-String
+          if (($hdr -notmatch "DYNAMIC_BASE") -or ($hdr -notmatch "NX_COMPAT")) {
+              throw "Release PE security check failed"
+          }
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
@@ -98,6 +102,8 @@ jobs:
           cp -r examples/* "dist/${DIST_NAME}/examples/"
           cp -r docs/* "dist/${DIST_NAME}/docs/"
           cp sph.ini sph.ini-development sph.ini-production sph.toml LICENSE README.md "dist/${DIST_NAME}/"
+          readelf -l "dist/${DIST_NAME}/bin/sphc" | grep -q "GNU_RELRO"
+          ! readelf -l "dist/${DIST_NAME}/bin/sphc" | grep -A1 "GNU_STACK" | grep -q "RWE"
           tar -czvf "dist/${DIST_NAME}.tar.gz" -C dist "${DIST_NAME}"
 
       - name: Upload Linux Artifact

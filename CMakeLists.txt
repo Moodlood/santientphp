@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" SPH_PROJECT_VERSION LIMIT_COUNT 1)
 string(STRIP "${SPH_PROJECT_VERSION}" SPH_PROJECT_VERSION)
 project(SantientPHP
@@ -385,11 +386,13 @@ add_executable(sph_tests
     tests/compat/test_php_compat.cpp
     tests/optimizer/test_optimizer.cpp
     tests/debug/test_debugger.cpp
+    tests/debug/test_dap_dwarf_v032.cpp
     tests/target/test_target.cpp
     tests/formatter/test_formatter.cpp
     tests/docgen/test_docgen.cpp
     tests/package/test_package.cpp
     tests/lsp/test_lsp.cpp
+    tests/lsp/test_lsp_v032.cpp
     tests/doctor/test_doctor.cpp
     tests/stdlib/test_stdlib.cpp
     tests/gui/test_gui.cpp
@@ -416,10 +419,14 @@ add_executable(sph_tests
     tests/optimizer/test_property_based_exhaustive.cpp
     tests/playground/test_playground_engine.cpp
     tests/runtime/test_allocator_v03.cpp
+    tests/runtime/test_allocator_v032.cpp
     tests/security/test_process_and_net_security.cpp
+    tests/security/test_security_adversarial_v032.cpp
     tests/optimizer/test_v03_optimizations.cpp
+    tests/optimizer/test_v032_optimizer_ir.cpp
     tests/cache/test_incremental_cache.cpp
     tests/tooling/test_lint_profile_dap.cpp
+    tests/profiler/test_profiler_v032.cpp
 )
 
 target_link_libraries(sph_tests PRIVATE sphc_core sph_runtime sph_runtime_gui)

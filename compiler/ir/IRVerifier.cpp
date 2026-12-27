@@ -33,7 +33,21 @@ bool IRVerifier::verify(const IRFunction& fn, std::vector<std::string>& errors) 
         return false;
     }
 
-    // Step 1: Verify all basic blocks structurally
+    // Step 1: Collect valid blocks & verify basic block ownership, uniqueness, and structure
+    std::unordered_set<const IRBasicBlock*> blockSet;
+    std::unordered_set<std::string> blockNames;
+    for (const auto& bb : fn.getBlocks()) {
+        if (!bb) continue;
+        blockSet.insert(bb.get());
+        if (bb->getName().empty()) {
+            errors.push_back("function '@" + fn.getName() + "' contains a basic block with an empty name");
+            ok = false;
+        } else if (!blockNames.insert(bb->getName()).second) {
+            errors.push_back("function '@" + fn.getName() + "' contains duplicate basic block name '" + bb->getName() + "'");
+            ok = false;
+        }
+    }
+
     for (const auto& bb : fn.getBlocks()) {
         if (!bb) {
             errors.push_back("function '@" + fn.getName() + "' contains a null basic block");
@@ -46,6 +60,26 @@ bool IRVerifier::verify(const IRFunction& fn, std::vector<std::string>& errors) 
         }
         if (!verify(*bb, fn, errors)) {
             ok = false;
+        }
+        const IRInstruction* term = bb->getTerminator();
+        if (term) {
+            if (term->getOpcode() == IROpcode::Br) {
+                const auto* tgt = static_cast<const BranchInst*>(term)->getTarget();
+                if (tgt && !blockSet.count(tgt)) {
+                    errors.push_back("branch target block '" + tgt->getName() + "' is not owned by function '@" + fn.getName() + "' block list");
+                    ok = false;
+                }
+            } else if (term->getOpcode() == IROpcode::CondBr) {
+                const auto* cb = static_cast<const CondBranchInst*>(term);
+                if (cb->getTrueTarget() && !blockSet.count(cb->getTrueTarget())) {
+                    errors.push_back("cond_br true target '" + cb->getTrueTarget()->getName() + "' is not in function '@" + fn.getName() + "' block list");
+                    ok = false;
+                }
+                if (cb->getFalseTarget() && !blockSet.count(cb->getFalseTarget())) {
+                    errors.push_back("cond_br false target '" + cb->getFalseTarget()->getName() + "' is not in function '@" + fn.getName() + "' block list");
+                    ok = false;
+                }
+            }
         }
     }
 
@@ -193,11 +227,6 @@ bool IRVerifier::verify(const IRBasicBlock& bb, const IRFunction& fn, std::vecto
                 }
                 break;
             }
-            case IROpcode::Add:
-            case IROpcode::Sub:
-            case IROpcode::Mul:
-            case IROpcode::Div:
-            case IROpcode::Mod:
             case IROpcode::Equal:
             case IROpcode::NotEqual:
             case IROpcode::Less:
@@ -205,7 +234,22 @@ bool IRVerifier::verify(const IRBasicBlock& bb, const IRFunction& fn, std::vecto
             case IROpcode::Greater:
             case IROpcode::GreaterEqual:
             case IROpcode::LogicalAnd:
-            case IROpcode::LogicalOr:
+            case IROpcode::LogicalOr: {
+                const auto& binInst = static_cast<const BinaryInst&>(*inst);
+                if (!binInst.getLhs() || !binInst.getRhs()) {
+                    errors.push_back("binary instruction has null operand");
+                    ok = false;
+                } else if (binInst.getType() && !binInst.getType()->isDynamic() && !binInst.getType()->isBoolean()) {
+                    errors.push_back("comparison/logical instruction in block '" + bb.getName() + "' must produce bool, got '" + binInst.getType()->toString() + "'");
+                    ok = false;
+                }
+                break;
+            }
+            case IROpcode::Add:
+            case IROpcode::Sub:
+            case IROpcode::Mul:
+            case IROpcode::Div:
+            case IROpcode::Mod:
             case IROpcode::BitwiseAnd:
             case IROpcode::BitwiseOr:
             case IROpcode::BitwiseXor:
@@ -225,6 +269,10 @@ bool IRVerifier::verify(const IRBasicBlock& bb, const IRFunction& fn, std::vecto
                 if (!unInst.getOperand()) {
                     errors.push_back("unary instruction has null operand");
                     ok = false;
+                } else if (inst->getOpcode() == IROpcode::LogicalNot &&
+                           unInst.getType() && !unInst.getType()->isDynamic() && !unInst.getType()->isBoolean()) {
+                    errors.push_back("logical not instruction in block '" + bb.getName() + "' must produce bool");
+                    ok = false;
                 }
                 break;
             }
@@ -232,6 +280,9 @@ bool IRVerifier::verify(const IRBasicBlock& bb, const IRFunction& fn, std::vecto
                 const auto& castInst = static_cast<const CastInst&>(*inst);
                 if (!castInst.getOperand()) {
                     errors.push_back("cast instruction has null operand");
+                    ok = false;
+                } else if (!castInst.getType() || castInst.getType()->isVoid()) {
+                    errors.push_back("cast instruction in block '" + bb.getName() + "' has invalid void/null destination type");
                     ok = false;
                 }
                 break;

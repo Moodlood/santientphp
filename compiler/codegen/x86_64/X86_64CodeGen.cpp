@@ -700,6 +700,9 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
 
         for (const auto& [reg, offset] : m_calleeSavedSlots) {
             m_out << "  mov [rbp - " << offset << "], " << reg << "\n";
+            if (m_debugInfo) {
+                m_out << "  .cfi_offset " << reg << ", -" << (16 + offset) << "\n";
+            }
         }
     } else {
         m_calleePushCount = m_usedCalleeSaved.size();

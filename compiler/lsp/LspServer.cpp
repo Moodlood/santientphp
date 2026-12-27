@@ -3,6 +3,7 @@
 #include "compiler/formatter/Formatter.hpp"
 #include "compiler/lexer/Lexer.hpp"
 #include "compiler/lint/LintEngine.hpp"
+#include <algorithm>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -127,6 +128,9 @@ std::string LspServer::handleMessage(const std::string& rawJson, std::ostream* o
     if (method == "textDocument/documentSymbol") {
         return formatResponse(id, handleDocumentSymbol(id, params));
     }
+    if (method == "workspace/symbol") {
+        return formatResponse(id, handleWorkspaceSymbol(id, params));
+    }
     if (method == "textDocument/prepareRename") {
         return formatResponse(id, handlePrepareRename(id, params));
     }
@@ -153,7 +157,7 @@ JsonValue LspServer::handleInitialize(const JsonValue& /*id*/, const JsonValue& 
     };
 
     JsonValue capabilities = JsonValue::Object{
-        {"textDocumentSync", JsonValue(1)}, // Full sync
+        {"textDocumentSync", JsonValue(2)}, // Incremental + full fallback
         {"hoverProvider", JsonValue(true)},
         {"completionProvider", JsonValue::Object{
             {"resolveProvider", JsonValue(false)},
@@ -165,6 +169,7 @@ JsonValue LspServer::handleInitialize(const JsonValue& /*id*/, const JsonValue& 
         {"inlayHintProvider", JsonValue(true)},
         {"documentFormattingProvider", JsonValue(true)},
         {"documentSymbolProvider", JsonValue(true)},
+        {"workspaceSymbolProvider", JsonValue(true)},
         {"renameProvider", JsonValue::Object{
             {"prepareProvider", JsonValue(true)}
         }},
@@ -207,6 +212,139 @@ void LspServer::handleDidOpen(const JsonValue& params, std::ostream* out) {
     publishDiagnostics(uri, text, out);
 }
 
+namespace {
+
+std::filesystem::path uriToFilesystemPath(const std::string& uri) {
+    std::string pathStr = uri;
+    if (pathStr.rfind("file:///", 0) == 0) {
+        pathStr = pathStr.substr(8);
+#if !defined(_WIN32)
+        pathStr = "/" + pathStr;
+#endif
+    } else if (pathStr.rfind("file://", 0) == 0) {
+        pathStr = pathStr.substr(7);
+    }
+    return std::filesystem::path(pathStr);
+}
+
+size_t lspPosToOffset(const std::string& text, int targetLine, int targetChar) {
+    if (targetLine <= 0 && targetChar <= 0) return 0;
+    size_t i = 0;
+    int line = 0;
+    while (i < text.size() && line < targetLine) {
+        if (text[i] == '\n') {
+            ++line;
+        }
+        ++i;
+    }
+    int col = 0;
+    while (i < text.size() && text[i] != '\n' && col < targetChar) {
+        if (text[i] == '\r') break;
+        ++col;
+        ++i;
+    }
+    return i;
+}
+
+void applyContentChange(std::string& text, const JsonValue& change) {
+    const std::string replacement = change["text"].asString();
+    const auto& range = change["range"];
+    if (!range.isObject()) {
+        text = replacement;
+        return;
+    }
+    const auto& startPos = range["start"];
+    const auto& endPos = range["end"];
+    size_t startOff = lspPosToOffset(text, static_cast<int>(startPos["line"].asInt(0)),
+                                     static_cast<int>(startPos["character"].asInt(0)));
+    size_t endOff = lspPosToOffset(text, static_cast<int>(endPos["line"].asInt(0)),
+                                   static_cast<int>(endPos["character"].asInt(0)));
+    if (endOff < startOff) endOff = startOff;
+    if (startOff > text.size()) startOff = text.size();
+    if (endOff > text.size()) endOff = text.size();
+    text.replace(startOff, endOff - startOff, replacement);
+}
+
+struct RecoveredSymbol {
+    std::string name;
+    int kind = 12; // 12=Function, 23=Struct, 5=Class, 11=Interface, 10=Enum, 13=Variable
+    std::string detail;
+    int line0 = 0;
+    int col0 = 0;
+};
+
+std::vector<RecoveredSymbol> scanSymbolsRecovery(const std::string& uri, const std::string& text) {
+    std::vector<RecoveredSymbol> syms;
+    std::unordered_set<std::string> seen;
+    SourceManager sm;
+    uint32_t fid = sm.addSource(uri, text);
+    DiagnosticEmitter emitter(sm, nullptr);
+    Lexer lexer(fid, sm, &emitter);
+
+    std::vector<Token> toks;
+    while (true) {
+        Token t = lexer.nextToken();
+        if (t.is(TokenKind::EndOfFile)) break;
+        toks.push_back(std::move(t));
+    }
+
+    for (size_t i = 0; i + 1 < toks.size(); ++i) {
+        const std::string& kw = toks[i].text;
+        int kind = 0;
+        if (kw == "fn" || kw == "function") kind = 12;
+        else if (kw == "struct") kind = 23;
+        else if (kw == "class") kind = 5;
+        else if (kw == "interface") kind = 11;
+        else if (kw == "enum") kind = 10;
+        else if (kw == "let") {
+            size_t nextIdx = i + 1;
+            if (nextIdx < toks.size() && toks[nextIdx].text == "mut") ++nextIdx;
+            if (nextIdx < toks.size() && toks[nextIdx].is(TokenKind::Identifier)) {
+                const auto& idTok = toks[nextIdx];
+                if (seen.insert("v:" + idTok.text).second) {
+                    syms.push_back(RecoveredSymbol{
+                        idTok.text, 13, "let " + idTok.text,
+                        idTok.span.start.line > 0 ? static_cast<int>(idTok.span.start.line - 1) : 0,
+                        idTok.span.start.column > 0 ? static_cast<int>(idTok.span.start.column - 1) : 0
+                    });
+                }
+            }
+            continue;
+        }
+        if (kind != 0 && toks[i + 1].is(TokenKind::Identifier)) {
+            const auto& idTok = toks[i + 1];
+            if (seen.insert(kw + ":" + idTok.text).second) {
+                syms.push_back(RecoveredSymbol{
+                    idTok.text, kind, kw + " " + idTok.text,
+                    idTok.span.start.line > 0 ? static_cast<int>(idTok.span.start.line - 1) : 0,
+                    idTok.span.start.column > 0 ? static_cast<int>(idTok.span.start.column - 1) : 0
+                });
+            }
+        }
+    }
+    return syms;
+}
+
+std::vector<std::string> scanImportPathsRecovery(const std::string& uri, const std::string& text) {
+    std::vector<std::string> paths;
+    SourceManager sm;
+    uint32_t fid = sm.addSource(uri, text);
+    DiagnosticEmitter emitter(sm, nullptr);
+    Lexer lexer(fid, sm, &emitter);
+    Token prev = lexer.nextToken();
+    while (!prev.is(TokenKind::EndOfFile)) {
+        Token cur = lexer.nextToken();
+        if (cur.is(TokenKind::EndOfFile)) break;
+        if (prev.text == "import" && cur.is(TokenKind::StringLiteral) && !cur.text.empty()) {
+            paths.push_back(cur.text);
+        }
+        prev = std::move(cur);
+    }
+    return paths;
+}
+
+} // namespace
+
 void LspServer::handleDidChange(const JsonValue& params, std::ostream* out) {
     const auto& doc = params["textDocument"];
     std::string uri = doc["uri"].asString();
@@ -214,10 +352,17 @@ void LspServer::handleDidChange(const JsonValue& params, std::ostream* out) {
 
     const auto& changes = params["contentChanges"].asArray();
     if (!changes.empty()) {
-        // Full text synchronization
-        std::string newText = changes.back()["text"].asString();
-        m_documents[uri] = DocumentState{uri, newText, version};
-        publishDiagnostics(uri, newText, out);
+        std::string curText;
+        auto existingIt = m_documents.find(uri);
+        if (existingIt != m_documents.end()) {
+            curText = existingIt->second.text;
+        }
+        for (const auto& ch : changes) {
+            applyContentChange(curText, ch);
+        }
+        m_astCache.erase(uri);
+        m_documents[uri] = DocumentState{uri, curText, version};
+        publishDiagnostics(uri, curText, out);
     }
 }
 
@@ -251,8 +396,9 @@ void LspServer::publishDiagnostics(const std::string& uri, const std::string& te
     if (!out) return;
 
     SourceManager sm;
-    uint32_t fileId = sm.addSource(uri, text);
-    DiagnosticEmitter emitter(sm, nullptr); // Do not output to std::cerr, capture into diagnostics vector
+    std::string sourcePath = (uri.rfind("file://", 0) == 0) ? uriToFilesystemPath(uri).string() : uri;
+    uint32_t fileId = sm.addSource(sourcePath, text);
+    DiagnosticEmitter emitter(sm, nullptr); // Capture diagnostics for LSP publishDiagnostics
 
     Parser parser(fileId, sm, &emitter);
     auto program = parser.parseProgram();
@@ -612,23 +758,40 @@ JsonValue LspServer::handleCompletion(const JsonValue& /*id*/, const JsonValue& 
         addItem(b, 3, det);
     }
 
-    // 4. In-scope AST symbols from document (via AST cache)
-    auto it = m_documents.find(uri);
-    if (it != m_documents.end()) {
-        auto program = getOrParseProgram(uri, it->second.text);
+    // 4. In-scope AST + imported workspace + error-recovery symbols
+    std::unordered_set<std::string> addedLabels;
+    for (const auto& item : items) {
+        addedLabels.insert(item["label"].asString());
+    }
+    auto addUniqueItem = [&](const std::string& label, int kind, const std::string& detail, const std::string& doc = "") {
+        if (label.empty() || !addedLabels.insert(label).second) return;
+        addItem(label, kind, detail, doc);
+    };
+
+    auto workspaceDocs = collectWorkspaceDocuments(uri);
+    for (const auto& [docUri, docText] : workspaceDocs) {
+        auto program = getOrParseProgram(docUri, docText);
         if (program) {
             for (const auto& fn : program->getFunctions()) {
-                addItem(fn->getName(), 3, "fn " + fn->getName() + "(...): " + fn->getReturnType());
+                addUniqueItem(fn->getName(), 3, "fn " + fn->getName() + "(...): " + fn->getReturnType());
             }
             for (const auto& st : program->getStructs()) {
-                addItem(st->getName(), 22, "struct " + st->getName());
+                addUniqueItem(st->getName(), 22, "struct " + st->getName());
             }
             for (const auto& cl : program->getClasses()) {
-                addItem(cl->getName(), 7, "class " + cl->getName());
+                addUniqueItem(cl->getName(), 7, "class " + cl->getName());
             }
             for (const auto& en : program->getEnums()) {
-                addItem(en->getName(), 13, "enum " + en->getName());
+                addUniqueItem(en->getName(), 13, "enum " + en->getName());
             }
+            for (const auto& iface : program->getInterfaces()) {
+                addUniqueItem(iface->getName(), 8, "interface " + iface->getName());
+            }
+        }
+        // Error recovery pass ensures partial/incomplete files still supply symbols after imports
+        for (const auto& rec : scanSymbolsRecovery(docUri, docText)) {
+            int compKind = (rec.kind == 12) ? 3 : (rec.kind == 23 ? 22 : (rec.kind == 5 ? 7 : (rec.kind == 11 ? 8 : (rec.kind == 10 ? 13 : 6))));
+            addUniqueItem(rec.name, compKind, rec.detail);
         }
     }
 
@@ -636,19 +799,6 @@ JsonValue LspServer::handleCompletion(const JsonValue& /*id*/, const JsonValue& 
 }
 
 namespace {
-
-std::filesystem::path uriToFilesystemPath(const std::string& uri) {
-    std::string pathStr = uri;
-    if (pathStr.rfind("file:///", 0) == 0) {
-        pathStr = pathStr.substr(8);
-#if !defined(_WIN32)
-        pathStr = "/" + pathStr;
-#endif
-    } else if (pathStr.rfind("file://", 0) == 0) {
-        pathStr = pathStr.substr(7);
-    }
-    return std::filesystem::path(pathStr);
-}
 
 std::string filesystemPathToUri(const std::filesystem::path& p) {
     std::error_code ec;
@@ -693,20 +843,21 @@ std::vector<std::pair<std::string, std::string>> LspServer::collectWorkspaceDocu
         pushDoc(u, docState.text);
     }
 
-    // Recursively resolve on-disk imports from queued documents
+    // Recursively resolve on-disk imports from queued documents (with lexer fallback when incomplete)
     std::error_code ec;
     for (size_t idx = 0; idx < docs.size() && docs.size() < 64; ++idx) {
-        SourceManager sm;
-        uint32_t fid = sm.addSource(docs[idx].first, docs[idx].second);
-        DiagnosticEmitter emitter(sm, nullptr);
-        Parser parser(fid, sm, &emitter);
-        auto prog = parser.parseProgram();
-        if (!prog) continue;
+        std::vector<std::string> importRelPaths;
+        if (auto prog = getOrParseProgram(docs[idx].first, docs[idx].second)) {
+            for (const auto& imp : prog->getImports()) {
+                if (imp) importRelPaths.push_back(imp->getPath());
+            }
+        }
+        if (importRelPaths.empty()) {
+            importRelPaths = scanImportPathsRecovery(docs[idx].first, docs[idx].second);
+        }
 
         std::filesystem::path baseDir = uriToFilesystemPath(docs[idx].first).parent_path();
-        for (const auto& imp : prog->getImports()) {
-            if (!imp) continue;
-            std::string rel = imp->getPath();
+        for (const auto& rel : importRelPaths) {
             std::vector<std::filesystem::path> candidates;
             if (!baseDir.empty()) candidates.push_back(baseDir / rel);
             candidates.push_back(std::filesystem::path("stdlib") / rel);
@@ -1103,6 +1254,80 @@ JsonValue LspServer::handleDocumentSymbol(const JsonValue& /*id*/, const JsonVal
     }
 
     return JsonValue(std::move(symbols));
+}
+
+JsonValue LspServer::handleWorkspaceSymbol(const JsonValue& /*id*/, const JsonValue& params) {
+    std::string query = params["query"].asString();
+    std::string queryLower = query;
+    std::transform(queryLower.begin(), queryLower.end(), queryLower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    std::string primaryUri = m_documents.empty() ? "" : m_documents.begin()->first;
+    auto docs = collectWorkspaceDocuments(primaryUri);
+
+    JsonValue::Array results;
+    std::unordered_set<std::string> seenKeys;
+
+    auto pushSym = [&](const std::string& docUri, const std::string& name, int kind, int line0, int col0) {
+        if (name.empty()) return;
+        if (!queryLower.empty()) {
+            std::string nameLower = name;
+            std::transform(nameLower.begin(), nameLower.end(), nameLower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (nameLower.find(queryLower) == std::string::npos) return;
+        }
+        if (!seenKeys.insert(docUri + ":" + name + ":" + std::to_string(line0)).second) return;
+        JsonValue rng = JsonValue::Object{
+            {"start", JsonValue::Object{{"line", JsonValue(line0)}, {"character", JsonValue(col0)}}},
+            {"end", JsonValue::Object{{"line", JsonValue(line0)}, {"character", JsonValue(col0 + static_cast<int>(name.size()))}}}
+        };
+        results.push_back(JsonValue::Object{
+            {"name", JsonValue(name)},
+            {"kind", JsonValue(kind)},
+            {"location", JsonValue::Object{
+                {"uri", JsonValue(docUri)},
+                {"range", rng}
+            }}
+        });
+    };
+
+    for (const auto& [docUri, docText] : docs) {
+        auto prog = getOrParseProgram(docUri, docText);
+        if (prog) {
+            for (const auto& fn : prog->getFunctions()) {
+                pushSym(docUri, fn->getName(), 12,
+                        fn->getSpan().start.line > 0 ? static_cast<int>(fn->getSpan().start.line - 1) : 0,
+                        fn->getSpan().start.column > 0 ? static_cast<int>(fn->getSpan().start.column - 1) : 0);
+            }
+            for (const auto& st : prog->getStructs()) {
+                pushSym(docUri, st->getName(), 23,
+                        st->getSpan().start.line > 0 ? static_cast<int>(st->getSpan().start.line - 1) : 0,
+                        st->getSpan().start.column > 0 ? static_cast<int>(st->getSpan().start.column - 1) : 0);
+            }
+            for (const auto& cl : prog->getClasses()) {
+                pushSym(docUri, cl->getName(), 5,
+                        cl->getSpan().start.line > 0 ? static_cast<int>(cl->getSpan().start.line - 1) : 0,
+                        cl->getSpan().start.column > 0 ? static_cast<int>(cl->getSpan().start.column - 1) : 0);
+            }
+            for (const auto& iface : prog->getInterfaces()) {
+                pushSym(docUri, iface->getName(), 11,
+                        iface->getSpan().start.line > 0 ? static_cast<int>(iface->getSpan().start.line - 1) : 0,
+                        iface->getSpan().start.column > 0 ? static_cast<int>(iface->getSpan().start.column - 1) : 0);
+            }
+            for (const auto& en : prog->getEnums()) {
+                pushSym(docUri, en->getName(), 10,
+                        en->getSpan().start.line > 0 ? static_cast<int>(en->getSpan().start.line - 1) : 0,
+                        en->getSpan().start.column > 0 ? static_cast<int>(en->getSpan().start.column - 1) : 0);
+            }
+        }
+        for (const auto& rec : scanSymbolsRecovery(docUri, docText)) {
+            if (rec.kind != 13) {
+                pushSym(docUri, rec.name, rec.kind, rec.line0, rec.col0);
+            }
+        }
+    }
+
+    return JsonValue(std::move(results));
 }
 
 std::shared_ptr<ProgramAST> LspServer::getOrParseProgram(const std::string& uri, const std::string& text) const {

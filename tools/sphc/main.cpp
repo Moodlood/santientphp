@@ -118,6 +118,7 @@ void printHelp() {
               << "  fmt        [file.sph]   Format source code (--check, --stdout)\n"
               << "  doc        [file.sph]   Generate API documentation (--format=html|md, -o <path>)\n"
               << "  lsp                     Run Language Server Protocol engine (JSON-RPC over stdio)\n"
+              << "  explain    <code>       Display explanation and guidance for a diagnostic code (e.g. E0308)\n"
               << "  doctor                  Run environment and toolchain health diagnostics\n"
               << "  bench                   Run multi-language compiler benchmark suite\n"
               << "  new        <name>       Create a new SantientPHP project structure\n"
@@ -144,6 +145,8 @@ void printHelp() {
               << "  --release               Optimize at -O2 (bounds checks remain enabled unless --no-bounds-check is passed)\n"
               << "  --no-pie                Disable Position Independent Executable (PIE) linking on ELF targets\n"
               << "  --no-cache              Bypass the .sph_cache incremental .sphir/.o artifact cache\n"
+              << "  --cache-stats           Print .sph_cache hit/miss/eviction statistics after build\n"
+              << "  --diagnostics-format=<f> Output compiler diagnostics as 'text' (default) or 'json'\n"
               << "  --verify-each-pass      Verify SPHIR invariants after every optimization pass and report culprit\n"
               << "  --sanitize=<modes>      Forward sanitizer instrumentation flags (e.g. address,undefined)\n"
               << "  --filter=<substr>       Filter #[test] tests by name substring (for 'test')\n"
@@ -430,9 +433,11 @@ int cmdAst(const std::string& path) {
     return 0;
 }
 
-int cmdCheck(const std::string& path, bool forceDynamic = false, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0) {
+int cmdCheck(const std::string& path, bool forceDynamic = false, sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0,
+             sph::DiagnosticFormat diagFormat = sph::DiagnosticFormat::Text) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
+    emitter.setFormat(diagFormat);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel);
     if (!irModule) {
         return 1;
@@ -566,9 +571,11 @@ int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDy
                sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
                const sph::Target& target = sph::Target::getHostTarget(),
                RuntimeDeps* outDeps = nullptr, bool checkBounds = true,
-               std::string* outIrText = nullptr, bool verifyEachPass = false) {
+               std::string* outIrText = nullptr, bool verifyEachPass = false,
+               sph::DiagnosticFormat diagFormat = sph::DiagnosticFormat::Text) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
+    emitter.setFormat(diagFormat);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds, verifyEachPass);
     if (!irModule) {
         return 1;
@@ -609,9 +616,11 @@ int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDy
 int cmdEmitLlvm(const std::string& path, const std::string& outPath, bool forceDynamic = false,
                 sph::OptimizationLevel optLevel = sph::OptimizationLevel::O0, bool debugInfo = false,
                 const sph::Target& target = sph::Target::getHostTarget(), bool checkBounds = true,
-                RuntimeDeps* outDeps = nullptr, bool verifyEachPass = false) {
+                RuntimeDeps* outDeps = nullptr, bool verifyEachPass = false,
+                sph::DiagnosticFormat diagFormat = sph::DiagnosticFormat::Text) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
+    emitter.setFormat(diagFormat);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds, verifyEachPass);
     if (!irModule) {
         return 1;
@@ -675,14 +684,19 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
              const std::vector<std::filesystem::path>& libSearchPaths = {},
              bool subsystemExplicit = false, bool checkBounds = true,
              const std::string& sanitizeFlags = "", bool useLlvmBackend = false,
-             bool noPie = false, bool noCache = false, bool verifyEachPass = false) {
+             bool noPie = false, bool noCache = false, bool verifyEachPass = false,
+             bool explicitVerifyPasses = false, bool cacheStats = false,
+             sph::DiagnosticFormat diagFormat = sph::DiagnosticFormat::Text) {
     std::filesystem::path srcPath(path);
     if (outExe.empty()) {
         outExe = srcPath.stem().string() + target.getExecutableExtension();
     }
 
+    if (target.getArch() == sph::TargetArch::AArch64) {
+        useLlvmBackend = true;
+    }
     bool effectiveLlvm = useLlvmBackend || (target.getArch() == sph::TargetArch::AArch64);
-    bool useCache = !noCache && !verifyEachPass && !effectiveLlvm && !target.isCrossCompileFromHost() && sanitizeFlags.empty();
+    bool useCache = !noCache && !explicitVerifyPasses && !effectiveLlvm && !target.isCrossCompileFromHost() && sanitizeFlags.empty();
 
     RuntimeDeps runtimeDeps;
     sph::IncrementalCache cache;
@@ -759,9 +773,9 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
     std::string irTextForCache;
     if (linkInputPath.empty()) {
         int emitRes = effectiveLlvm
-            ? cmdEmitLlvm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, checkBounds, &runtimeDeps, verifyEachPass)
+            ? cmdEmitLlvm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, checkBounds, &runtimeDeps, verifyEachPass, diagFormat)
             : cmdEmitAsm(path, codePath.string(), forceDynamic, optLevel, debugInfo, target, &runtimeDeps, checkBounds,
-                         useCache ? &irTextForCache : nullptr, verifyEachPass);
+                         useCache ? &irTextForCache : nullptr, verifyEachPass, diagFormat);
         if (emitRes != 0) {
             std::error_code rmEc;
             std::filesystem::remove(codePath, rmEc);
@@ -830,6 +844,16 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
     std::cout << "Successfully compiled: " << outExe << " (target: " << target.getShortName()
               << ", backend: " << (effectiveLlvm ? "llvm" : "native")
               << (guiSubsystem ? ", subsystem: windows" : ", subsystem: console") << ")\n";
+    if (cacheStats) {
+        auto st = cache.getStats();
+        std::cout << "[Cache] hits=" << st.hits
+                  << " misses=" << st.misses
+                  << " corrupt_rejected=" << st.corruptRejected
+                  << " stores=" << st.stores
+                  << " evictions=" << st.evictions
+                  << " entries=" << st.entries
+                  << " bytes=" << st.totalBytes << "\n";
+    }
     return 0;
 }
 
@@ -1442,8 +1466,48 @@ int cmdLint(const std::string& targetPath, bool denyWarnings, const std::string&
     return 0;
 }
 
+static void instrumentFunctionProfiling(sph::IRModule& module) {
+    for (auto& fn : module.getFunctions()) {
+        if (!fn || fn->isDeclaration() || fn->getBlocks().empty()) continue;
+        auto nameConst = sph::ConstantString::get(fn->getName());
+        auto& entryBb = fn->getBlocks().front();
+        if (entryBb) {
+            auto& entryInsts = entryBb->getInstructions();
+            size_t insertPos = 0;
+            while (insertPos < entryInsts.size() &&
+                   entryInsts[insertPos] &&
+                   entryInsts[insertPos]->getOpcode() == sph::IROpcode::Alloca) {
+                ++insertPos;
+            }
+            auto enterCall = std::make_shared<sph::CallInst>(
+                "sph_prof_func_enter",
+                std::vector<std::shared_ptr<sph::IRValue>>{nameConst},
+                sph::Type::getVoid(),
+                "");
+            entryBb->insertInstruction(insertPos, enterCall);
+        }
+        for (auto& bb : fn->getBlocks()) {
+            if (!bb) continue;
+            auto& insts = bb->getInstructions();
+            for (size_t i = 0; i < insts.size(); ++i) {
+                if (insts[i] && insts[i]->getOpcode() == sph::IROpcode::Ret) {
+                    auto exitCall = std::make_shared<sph::CallInst>(
+                        "sph_prof_func_exit",
+                        std::vector<std::shared_ptr<sph::IRValue>>{nameConst},
+                        sph::Type::getVoid(),
+                        "");
+                    bb->insertInstruction(i, exitCall);
+                    ++i;
+                }
+            }
+        }
+        fn->invalidateDefUse();
+    }
+}
+
 int cmdProfile(const std::string& path, bool forceDynamic, sph::OptimizationLevel optLevel,
-               const sph::Target& target, bool profileMem, const std::string& traceOutPath,
+               const sph::Target& target, bool profileMem, bool profileFuncs,
+               const std::string& traceOutPath, const std::string& runtimeTraceOutPath,
                bool verifyEachPass = false) {
     sph::CompileProfiler profiler;
     sph::SourceManager sm;
@@ -1451,13 +1515,19 @@ int cmdProfile(const std::string& path, bool forceDynamic, sph::OptimizationLeve
 
     uint32_t fileId = 0;
     {
-        sph::ScopedProfileStage st(&profiler, "LoadAndLex");
+        sph::ScopedProfileStage st(&profiler, "LoadFile");
         auto optId = sm.loadFile(path);
         if (!optId) {
             std::cerr << "error: could not open file '" << path << "'\n";
             return 1;
         }
         fileId = *optId;
+    }
+
+    {
+        sph::ScopedProfileStage st(&profiler, "Lex");
+        sph::Lexer lex(fileId, sm);
+        (void)lex.tokenizeAll();
     }
 
     std::unique_ptr<sph::ProgramAST> program;
@@ -1487,8 +1557,13 @@ int cmdProfile(const std::string& path, bool forceDynamic, sph::OptimizationLeve
         sph::ScopedProfileStage st(&profiler, "Optimizer");
         auto pm = sph::PassManager::createForLevel(optLevel);
         pm.setVerifyEachPass(verifyEachPass);
+        pm.setProfiler(&profiler);
         pm.run(*irModule);
         if (pm.hasVerificationErrors()) return 1;
+    }
+
+    if (profileFuncs || !runtimeTraceOutPath.empty()) {
+        instrumentFunctionProfiling(*irModule);
     }
 
     std::filesystem::path srcPath(path);
@@ -1528,18 +1603,26 @@ int cmdProfile(const std::string& path, bool forceDynamic, sph::OptimizationLeve
     }
 
     int runRc = 0;
-    if (profileMem) {
+    if (profileMem || profileFuncs || !runtimeTraceOutPath.empty()) {
 #if defined(_WIN32)
-        _putenv_s("SPH_MEM_PROFILE", "1");
+        if (profileMem) _putenv_s("SPH_MEM_PROFILE", "1");
+        if (profileFuncs) _putenv_s("SPH_FUNC_PROFILE", "1");
+        if (!runtimeTraceOutPath.empty()) _putenv_s("SPH_TRACE_OUT", runtimeTraceOutPath.c_str());
 #else
-        setenv("SPH_MEM_PROFILE", "1", 1);
+        if (profileMem) setenv("SPH_MEM_PROFILE", "1", 1);
+        if (profileFuncs) setenv("SPH_FUNC_PROFILE", "1", 1);
+        if (!runtimeTraceOutPath.empty()) setenv("SPH_TRACE_OUT", runtimeTraceOutPath.c_str(), 1);
 #endif
         auto r = sph::Process::run(tempExe.string(), {});
         runRc = r.started ? r.exitCode : 1;
 #if defined(_WIN32)
         _putenv_s("SPH_MEM_PROFILE", "0");
+        _putenv_s("SPH_FUNC_PROFILE", "0");
+        _putenv_s("SPH_TRACE_OUT", "");
 #else
         unsetenv("SPH_MEM_PROFILE");
+        unsetenv("SPH_FUNC_PROFILE");
+        unsetenv("SPH_TRACE_OUT");
 #endif
     }
 
@@ -1592,6 +1675,20 @@ int main(int argc, char* argv[]) {
         return dapServer.run(std::cin, std::cout);
     }
 
+    if (arg1 == "explain") {
+        if (argc < 3) {
+            std::cerr << "error: missing diagnostic code argument (e.g. 'sphc explain E0308')\n";
+            return 1;
+        }
+        std::string info = sph::formatDiagnosticExplanation(argv[2]);
+        if (info.empty()) {
+            std::cerr << "error: unknown diagnostic code '" << argv[2] << "'\n";
+            return 1;
+        }
+        std::cout << info;
+        return 0;
+    }
+
     if (arg1 == "init") {
         return cmdInit();
     }
@@ -1629,13 +1726,22 @@ int main(int argc, char* argv[]) {
     bool useLlvmBackend = false;
     bool noPie = false;
     bool noCache = false;
+    bool cacheStats = false;
+    sph::DiagnosticFormat diagFormat = sph::DiagnosticFormat::Text;
+#ifndef NDEBUG
+    bool verifyEachPass = true;
+#else
     bool verifyEachPass = false;
+#endif
+    bool explicitVerifyPasses = false;
     std::string sanitizeFlags;
     std::string testFilter;
     bool denyWarnings = false;
     bool profileTime = false;
     bool profileMem = false;
+    bool profileFuncs = false;
     std::string traceOutPath;
+    std::string runtimeTraceOutPath;
     std::string iconPath;
     std::vector<std::string> extraLibs;
     std::vector<std::filesystem::path> libSearchPaths;
@@ -1679,16 +1785,35 @@ int main(int argc, char* argv[]) {
             noPie = true;
         } else if (a == "--no-cache") {
             noCache = true;
+        } else if (a == "--cache-stats") {
+            cacheStats = true;
+        } else if (a.rfind("--diagnostics-format=", 0) == 0) {
+            std::string fmt = std::string(a.substr(21));
+            if (fmt == "json") {
+                diagFormat = sph::DiagnosticFormat::Json;
+            } else if (fmt == "text") {
+                diagFormat = sph::DiagnosticFormat::Text;
+            } else {
+                std::cerr << "error: unknown --diagnostics-format '" << fmt << "' (expected 'text' or 'json')\n";
+                return 1;
+            }
         } else if (a == "--verify-each-pass") {
             verifyEachPass = true;
+            explicitVerifyPasses = true;
+        } else if (a == "--no-verify-each-pass") {
+            verifyEachPass = false;
         } else if (a == "--deny-warnings") {
             denyWarnings = true;
         } else if (a == "--profile-time") {
             profileTime = true;
         } else if (a == "--profile-mem") {
             profileMem = true;
+        } else if (a == "--profile-funcs" || a == "--instrument-funcs") {
+            profileFuncs = true;
         } else if (a.rfind("--trace-out=", 0) == 0) {
             traceOutPath = std::string(a.substr(12));
+        } else if (a.rfind("--runtime-trace-out=", 0) == 0) {
+            runtimeTraceOutPath = std::string(a.substr(20));
         } else if (a.rfind("--backend=", 0) == 0) {
             std::string b = std::string(a.substr(10));
             if (b == "llvm") {
@@ -1871,7 +1996,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: missing source file argument for 'check'\n";
             return 1;
         }
-        return cmdCheck(srcFile, forceDynamic, optLevel);
+        return cmdCheck(srcFile, forceDynamic, optLevel, diagFormat);
     }
 
     if (arg1 == "ir") {
@@ -1909,7 +2034,7 @@ int main(int argc, char* argv[]) {
         }
         int brc = cmdBuild(srcFile, outPath, forceDynamic, optLevel, debugInfo, target, isGui, iconPath,
                            extraLibs, libSearchPaths, subsystemExplicit, checkBounds, sanitizeFlags,
-                           useLlvmBackend, noPie, noCache, verifyEachPass);
+                           useLlvmBackend, noPie, noCache, verifyEachPass, explicitVerifyPasses, cacheStats, diagFormat);
         if (profileTime || !traceOutPath.empty()) {
             buildProf.endStage("Build");
             if (profileTime) {
@@ -1953,7 +2078,7 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: missing source file argument for 'profile'\n";
             return 1;
         }
-        return cmdProfile(srcFile, forceDynamic, optLevel, target, profileMem, traceOutPath, verifyEachPass);
+        return cmdProfile(srcFile, forceDynamic, optLevel, target, profileMem, profileFuncs, traceOutPath, runtimeTraceOutPath, verifyEachPass);
     }
 
     if (arg1 == "clean") {

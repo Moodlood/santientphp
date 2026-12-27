@@ -2,6 +2,7 @@
 
 #include "compiler/source/SourceLocation.hpp"
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sph {
@@ -19,6 +20,12 @@ struct DiagnosticSpan {
     std::string label;
 };
 
+struct DiagnosticFix {
+    std::string description;
+    SourceSpan replacementSpan;
+    std::string replacementText;
+};
+
 struct Diagnostic {
     DiagnosticSeverity severity = DiagnosticSeverity::Error;
     SourceSpan span;
@@ -26,6 +33,7 @@ struct Diagnostic {
     std::string code;
     std::string hint;
     std::vector<DiagnosticSpan> relatedSpans;
+    std::vector<DiagnosticFix> fixes;
 
     Diagnostic() = default;
     Diagnostic(DiagnosticSeverity sev, SourceSpan sp, std::string msg, std::string c = "", std::string h = "")
@@ -33,6 +41,10 @@ struct Diagnostic {
 
     void addRelatedSpan(SourceSpan sp, std::string label) {
         relatedSpans.push_back(DiagnosticSpan{sp, std::move(label)});
+    }
+
+    void addFix(std::string desc, SourceSpan replacementSpan, std::string replacementText) {
+        fixes.push_back(DiagnosticFix{std::move(desc), replacementSpan, std::move(replacementText)});
     }
 
     static Diagnostic makeError(SourceSpan span, std::string message, std::string code = "", std::string hint = "") {
@@ -47,6 +59,16 @@ struct Diagnostic {
         return Diagnostic(DiagnosticSeverity::Note, span, std::move(message), std::move(code), std::move(hint));
     }
 };
+
+struct DiagnosticCodeInfo {
+    const char* code;
+    const char* category;
+    const char* title;
+    const char* explanation;
+};
+
+[[nodiscard]] const DiagnosticCodeInfo* lookupDiagnosticCode(std::string_view code) noexcept;
+[[nodiscard]] std::string formatDiagnosticExplanation(std::string_view code);
 
 } // namespace sph
 

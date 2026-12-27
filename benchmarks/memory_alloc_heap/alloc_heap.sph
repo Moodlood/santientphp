@@ -1,0 +1,28 @@
+<?php
+
+extern "C" fn sph_alloc(sz: i64): *u8;
+extern "C" fn sph_free(p: *u8): void;
+
+struct HeapNode {
+    v: i64,
+}
+
+fn keep_or_sum(nodes: *u8, idx: i64): i64 {
+    unsafe {
+        return (nodes as i64) ^ idx;
+    }
+}
+
+fn main(): i32 {
+    let mut sum: i64 = 0;
+    let mut i: i64 = 0;
+    while (i < 1000000) {
+        let p: *u8 = sph_alloc(16);
+        sum = sum + (keep_or_sum(p, i) & 255);
+        sph_free(p);
+        i = i + 1;
+    }
+    println(sum);
+    return 0;
+}
+

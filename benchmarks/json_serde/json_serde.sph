@@ -1,0 +1,22 @@
+<?php
+
+import "std/core.sph";
+import "std/collections.sph";
+import "std/json.sph";
+
+fn main(): i32 {
+    let src: string = "{\"name\":\"SantientPHP\",\"ver\":32,\"ok\":true,\"vals\":[1,2,3,4,5]}";
+    let mut i: i32 = 0;
+    let mut total: i64 = 0;
+    while (i < 5000) {
+        let doc: JsonDoc = json_parse(src).unwrap();
+        let root: i64 = doc.root();
+        let ver_val: i64 = doc.as_i64(doc.get(root, "ver").unwrap()).unwrap();
+        let sb: StringBuf = doc.stringify();
+        total = total + ver_val + sb.len();
+        i = i + 1;
+    }
+    println(total);
+    return 0;
+}
+

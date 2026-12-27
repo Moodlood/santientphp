@@ -12,7 +12,7 @@
 | Feature | Status | Implementation Notes |
 | :--- | :--- | :--- |
 | **`<?php` Opening Tag & Basic Syntax** | **Supported** | Required at start of `.sph` files; closing `?>` omitted. |
-| **Dynamic `$var` Bindings** | **Supported** | Backed by heap-allocated `sph_value` tagged union (`null`, `bool`, `i64`, `f64`, `string`, `array`, `object`). |
+| **Dynamic `$var` Bindings** | **Supported** | Backed by heap-allocated `sph_value` tagged union (`null`, `bool`, `i64`, `f64`, `string`, `array`, `object`) with integer-boundary and overflow checks (v0.3.2). |
 | **Loose Arithmetic & Comparisons** | **Supported** | `sph_dynamic_add/sub/mul/div/mod/concat` and `sph_dynamic_eq/ne/lt/le/gt/ge`. |
 | **Associative & Indexed Arrays** | **Supported** | `sph_array` (`$arr = ["a" => 1]`, `$arr[] = 2`, `foreach ($arr as $k => $v)`). |
 | **Core PHP Helpers** | **Supported** | `echo`, `var_dump`, `strlen`, `substr`, `strpos`, `explode`, `implode`, `array_push`, `array_pop`, `array_keys`, `array_values`, `in_array`, `array_key_exists`, `intval`, `sprintf`. |

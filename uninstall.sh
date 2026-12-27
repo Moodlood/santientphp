@@ -37,7 +37,7 @@ for bin in sphc sph santientphp sph_tests; do
 done
 
 log_step "Removing runtime static libraries from ${INSTALL_PREFIX}/lib..."
-for lib in libsph_runtime.a libsph_core.a libsph_async.a libsph_compat.a libsphc_core.a; do
+for lib in libsph_runtime.a libsph_core.a libsph_async.a libsph_net.a libsph_compat.a libsph_gui.a libsphc_core.a; do
     if [ -f "${INSTALL_PREFIX}/lib/$lib" ]; then
         sudo rm -f "${INSTALL_PREFIX}/lib/$lib"
         log_ok "Removed ${INSTALL_PREFIX}/lib/$lib"

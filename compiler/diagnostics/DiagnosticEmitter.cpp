@@ -16,8 +16,80 @@ void DiagnosticEmitter::emit(const Diagnostic& diagnostic) {
     }
 
     if (m_outStream) {
-        *m_outStream << format(diagnostic) << "\n";
+        if (m_format == DiagnosticFormat::Json) {
+            *m_outStream << formatJson(diagnostic) << "\n";
+        } else {
+            *m_outStream << format(diagnostic) << "\n";
+        }
     }
+}
+
+namespace {
+
+std::string jsonEscapeDiag(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::string DiagnosticEmitter::formatJson(const Diagnostic& diagnostic) const {
+    const SourceFile* file = m_sourceManager.getFile(diagnostic.span.start.fileId);
+    std::string filename = file ? file->getFilename() : "<unknown>";
+    std::ostringstream ss;
+    ss << "{"
+       << "\"severity\":\"" << diagnosticSeverityToString(diagnostic.severity) << "\","
+       << "\"code\":\"" << jsonEscapeDiag(diagnostic.code) << "\","
+       << "\"message\":\"" << jsonEscapeDiag(diagnostic.message) << "\","
+       << "\"file\":\"" << jsonEscapeDiag(filename) << "\","
+       << "\"span\":{"
+       << "\"start\":{\"line\":" << diagnostic.span.start.line << ",\"column\":" << diagnostic.span.start.column << "},"
+       << "\"end\":{\"line\":" << diagnostic.span.end.line << ",\"column\":" << diagnostic.span.end.column << "}"
+       << "}";
+    if (!diagnostic.hint.empty()) {
+        ss << ",\"hint\":\"" << jsonEscapeDiag(diagnostic.hint) << "\"";
+    }
+    if (!diagnostic.fixes.empty()) {
+        ss << ",\"fixes\":[";
+        for (size_t i = 0; i < diagnostic.fixes.size(); ++i) {
+            const auto& fx = diagnostic.fixes[i];
+            if (i > 0) ss << ",";
+            ss << "{\"description\":\"" << jsonEscapeDiag(fx.description) << "\","
+               << "\"replacement\":\"" << jsonEscapeDiag(fx.replacementText) << "\"}";
+        }
+        ss << "]";
+    }
+    ss << "}";
+    return ss.str();
+}
+
+std::string DiagnosticEmitter::formatAllJson() const {
+    std::ostringstream ss;
+    ss << "[";
+    for (size_t i = 0; i < m_diagnostics.size(); ++i) {
+        if (i > 0) ss << ",";
+        ss << formatJson(m_diagnostics[i]);
+    }
+    ss << "]";
+    return ss.str();
 }
 
 std::string DiagnosticEmitter::format(const Diagnostic& diagnostic) const {

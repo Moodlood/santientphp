@@ -1,0 +1,24 @@
+<?php
+
+import "std/core.sph";
+import "std/fs.sph";
+
+fn main(): i32 {
+    let path: string = "sph_bench_io_tmp.txt";
+    let payload: string = "SantientPHP v0.3.2 file I/O throughput payload line 0123456789ABCDEF\n";
+    let mut i: i32 = 0;
+    let mut ok: i32 = 0;
+    while (i < 200) {
+        if (write_file(path, payload)) {
+            let content: string = read_file(path);
+            if (content == payload) {
+                ok = ok + 1;
+            }
+        }
+        i = i + 1;
+    }
+    delete_file(path);
+    println(ok);
+    return 0;
+}
+

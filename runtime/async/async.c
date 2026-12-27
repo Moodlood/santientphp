@@ -328,11 +328,19 @@ static sph_event_loop_state g_event_loop = {0};
 
 #if defined(_WIN32)
 static CRITICAL_SECTION g_event_loop_lock;
-static int g_event_loop_lock_init = 0;
+static volatile int g_event_loop_lock_state = 0;
 static void sph_event_loop_lock_enter(void) {
-    if (!g_event_loop_lock_init) {
-        InitializeCriticalSection(&g_event_loop_lock);
-        g_event_loop_lock_init = 1;
+    if (__atomic_load_n(&g_event_loop_lock_state, __ATOMIC_ACQUIRE) != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_event_loop_lock_state, &expected, 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            InitializeCriticalSection(&g_event_loop_lock);
+            __atomic_store_n(&g_event_loop_lock_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&g_event_loop_lock_state, __ATOMIC_ACQUIRE) != 2) {
+                Sleep(0);
+            }
+        }
     }
     EnterCriticalSection(&g_event_loop_lock);
 }
@@ -457,17 +465,25 @@ __attribute__((unused))
 #endif
 static void sph_promise_add_waiter(sph_promise* p, void* fiber) {
     if (!p || !fiber) return;
+    sph_event_loop_lock_enter();
     for (int32_t i = 0; i < p->waiting_count; ++i) {
-        if (p->waiting_fibers[i] == fiber) return;
+        if (p->waiting_fibers[i] == fiber) {
+            sph_event_loop_lock_leave();
+            return;
+        }
     }
     if (p->waiting_count >= p->waiting_capacity) {
         int32_t new_cap = (p->waiting_capacity == 0) ? 4 : (p->waiting_capacity * 2);
         void** new_arr = (void**)realloc(p->waiting_fibers, sizeof(void*) * new_cap);
-        if (!new_arr) return;
+        if (!new_arr) {
+            sph_event_loop_lock_leave();
+            return;
+        }
         p->waiting_fibers = new_arr;
         p->waiting_capacity = new_cap;
     }
     p->waiting_fibers[p->waiting_count++] = fiber;
+    sph_event_loop_lock_leave();
 }
 
 #define SPH_PROMISE_COMPLETING (-1)
@@ -804,6 +820,23 @@ void sph_event_loop_run(void) {
     }
 }
 
+void sph_event_loop_shutdown(void) {
+    void* queued = NULL;
+    while ((queued = sph_event_loop_pop_fiber()) != NULL) {
+        sph_coroutine_start_info* info = (sph_coroutine_start_info*)queued;
+        if (info->promise) {
+            sph_promise_cancel(info->promise);
+            sph_promise_release(info->promise);
+            info->promise = NULL;
+        }
+        if (info->fiber && info->fiber != g_event_loop.main_fiber) {
+            DeleteFiber(info->fiber);
+        }
+        free(info);
+    }
+    g_event_loop.running_fiber = g_event_loop.main_fiber;
+}
+
 #else
 
 // POSIX Coroutine Fiber implementation via ucontext_t
@@ -998,6 +1031,21 @@ void sph_event_loop_run(void) {
             free(coro);
         }
     }
+}
+
+void sph_event_loop_shutdown(void) {
+    void* queued = NULL;
+    while ((queued = sph_event_loop_pop_fiber()) != NULL) {
+        sph_posix_coro* coro = (sph_posix_coro*)queued;
+        if (coro->promise) {
+            sph_promise_cancel(coro->promise);
+            sph_promise_release(coro->promise);
+            coro->promise = NULL;
+        }
+        free(coro);
+    }
+    g_current_coro = NULL;
+    g_event_loop.running_fiber = g_event_loop.main_fiber;
 }
 
 #endif

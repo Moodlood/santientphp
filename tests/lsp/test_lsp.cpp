@@ -51,7 +51,7 @@ TEST_CASE("LSP: initialize, initialized, shutdown, and exit lifecycle") {
     CHECK_EQ(respObj["id"].asInt(), 1);
     CHECK(respObj["result"].isObject());
     CHECK(respObj["result"]["capabilities"].isObject());
-    CHECK_EQ(respObj["result"]["capabilities"]["textDocumentSync"].asInt(), 1);
+    CHECK_EQ(respObj["result"]["capabilities"]["textDocumentSync"].asInt(), 2);
     CHECK_EQ(respObj["result"]["capabilities"]["hoverProvider"].asBool(), true);
     CHECK_EQ(respObj["result"]["capabilities"]["definitionProvider"].asBool(), true);
     CHECK_EQ(respObj["result"]["serverInfo"]["name"].asString(), "sphc-lsp");

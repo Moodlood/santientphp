@@ -13,6 +13,7 @@ param(
     [switch]$NoAssociation,
     [switch]$NoRegistry,
     [switch]$SkipResourceCheck,
+    [switch]$NoElevate,
     [switch]$Quiet
 )
 
@@ -45,7 +46,7 @@ function Write-Err {
 
 # 1. Administrator Privilege Check & Auto-Elevation
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
+if (-not $isAdmin -and -not $NoElevate) {
     Write-Warn "Administrator privileges are recommended to install to '$InstallDir' and update System PATH."
     Write-Step "Attempting elevation via Windows UAC prompt..."
     

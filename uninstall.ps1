@@ -11,6 +11,9 @@ param(
     [switch]$InstallResources,
     [switch]$Repair,
     [switch]$Uninstall,
+    [switch]$NoPathUpdate,
+    [switch]$NoRegistry,
+    [switch]$NoElevate,
     [switch]$Quiet,
     [switch]$Force
 )
@@ -50,7 +53,7 @@ function Write-Info {
 
 # 1. Administrator Check & Auto-Elevation
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
+if (-not $isAdmin -and -not $NoElevate) {
     Write-Warn "Administrator privileges are recommended to manage SantientPHP system installation."
     Write-Step "Attempting elevation via Windows UAC prompt..."
     $elevated = $false
@@ -270,71 +273,75 @@ function Install-MissingResources {
 function Uninstall-SantientPHP {
     Write-Step "Starting clean uninstallation of SantientPHP..."
 
-    # 1. Remove Environment Variables
-    Write-Step "Removing environment variables (SPH_HOME, SANTIENTPHP_HOME)..."
-    [Environment]::SetEnvironmentVariable("SPH_HOME", $null, [EnvironmentVariableTarget]::Machine)
-    [Environment]::SetEnvironmentVariable("SANTIENTPHP_HOME", $null, [EnvironmentVariableTarget]::Machine)
+    if (-not $NoPathUpdate) {
+        # 1. Remove Environment Variables
+        Write-Step "Removing environment variables (SPH_HOME, SANTIENTPHP_HOME)..."
+        [Environment]::SetEnvironmentVariable("SPH_HOME", $null, [EnvironmentVariableTarget]::Machine)
+        [Environment]::SetEnvironmentVariable("SANTIENTPHP_HOME", $null, [EnvironmentVariableTarget]::Machine)
 
-    # 2. Clean System PATH
-    $binDir = Join-Path $InstallDir "bin"
-    $cBinDir = Join-Path $DriveCLink "bin"
-    $machinePath = [Environment]::GetEnvironmentVariable("PATH", [EnvironmentVariableTarget]::Machine)
-    if ($machinePath) {
-        $pathParts = $machinePath -split ';' | Where-Object { 
-            $_ -ne "" -and 
-            $_ -ne $binDir -and 
-            $_ -ne "$binDir\" -and 
-            $_ -ne $cBinDir -and 
-            $_ -ne "$cBinDir\" 
+        # 2. Clean System PATH
+        $binDir = Join-Path $InstallDir "bin"
+        $cBinDir = Join-Path $DriveCLink "bin"
+        $machinePath = [Environment]::GetEnvironmentVariable("PATH", [EnvironmentVariableTarget]::Machine)
+        if ($machinePath) {
+            $pathParts = $machinePath -split ';' | Where-Object { 
+                $_ -ne "" -and 
+                $_ -ne $binDir -and 
+                $_ -ne "$binDir\" -and 
+                $_ -ne $cBinDir -and 
+                $_ -ne "$cBinDir\" 
+            }
+            $newPath = $pathParts -join ';'
+            [Environment]::SetEnvironmentVariable("PATH", $newPath, [EnvironmentVariableTarget]::Machine)
+            Write-Success "Cleaned System PATH."
         }
-        $newPath = $pathParts -join ';'
-        [Environment]::SetEnvironmentVariable("PATH", $newPath, [EnvironmentVariableTarget]::Machine)
-        Write-Success "Cleaned System PATH."
-    }
 
-    # 3. Clean PATHEXT
-    $machinePathext = [Environment]::GetEnvironmentVariable("PATHEXT", [EnvironmentVariableTarget]::Machine)
-    if ($machinePathext) {
-        $pathextParts = $machinePathext -split ';' | Where-Object { $_ -ne "" -and $_ -ne ".SPH" }
-        $newPathext = $pathextParts -join ';'
-        [Environment]::SetEnvironmentVariable("PATHEXT", $newPathext, [EnvironmentVariableTarget]::Machine)
-        Write-Success "Cleaned System PATHEXT."
-    }
+        # 3. Clean PATHEXT
+        $machinePathext = [Environment]::GetEnvironmentVariable("PATHEXT", [EnvironmentVariableTarget]::Machine)
+        if ($machinePathext) {
+            $pathextParts = $machinePathext -split ';' | Where-Object { $_ -ne "" -and $_ -ne ".SPH" }
+            $newPathext = $pathextParts -join ';'
+            [Environment]::SetEnvironmentVariable("PATHEXT", $newPathext, [EnvironmentVariableTarget]::Machine)
+            Write-Success "Cleaned System PATHEXT."
+        }
 
-    # Broadcast environment changes to all running processes
-    try {
-        Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @"
-        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
-        public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+        # Broadcast environment changes to all running processes
+        try {
+            Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @"
+            [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
+            public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 "@ -ErrorAction SilentlyContinue
-        $HWND_BROADCAST = [IntPtr]0xffff
-        $WM_SETTINGCHANGE = 0x001A
-        $res = [UIntPtr]::Zero
-        [Win32.NativeMethods]::SendMessageTimeout($HWND_BROADCAST, $WM_SETTINGCHANGE, [UIntPtr]::Zero, "Environment", 2, 2000, [ref]$res) | Out-Null
-    } catch {}
+            $HWND_BROADCAST = [IntPtr]0xffff
+            $WM_SETTINGCHANGE = 0x001A
+            $res = [UIntPtr]::Zero
+            [Win32.NativeMethods]::SendMessageTimeout($HWND_BROADCAST, $WM_SETTINGCHANGE, [UIntPtr]::Zero, "Environment", 2, 2000, [ref]$res) | Out-Null
+        } catch {}
+    }
 
-    # 4. Remove Windows File Associations
-    Write-Step "Removing Windows file associations (.sph)..."
-    $KeysToRemove = @(
-        "HKLM:\SOFTWARE\Classes\.sph",
-        "HKLM:\SOFTWARE\Classes\SantientPHP.Script",
-        "HKCU:\SOFTWARE\Classes\.sph",
-        "HKCU:\SOFTWARE\Classes\SantientPHP.Script"
-    )
-    foreach ($key in $KeysToRemove) {
-        if (Test-Path $key) {
-            Remove-Item -Path $key -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $NoRegistry) {
+        # 4. Remove Windows File Associations
+        Write-Step "Removing Windows file associations (.sph)..."
+        $KeysToRemove = @(
+            "HKLM:\SOFTWARE\Classes\.sph",
+            "HKLM:\SOFTWARE\Classes\SantientPHP.Script",
+            "HKCU:\SOFTWARE\Classes\.sph",
+            "HKCU:\SOFTWARE\Classes\SantientPHP.Script"
+        )
+        foreach ($key in $KeysToRemove) {
+            if (Test-Path $key) {
+                Remove-Item -Path $key -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
-    }
-    Write-Success "File associations removed."
+        Write-Success "File associations removed."
 
-    # 5. Remove Add/Remove Programs Registry Key
-    Write-Step "Removing Windows Programs & Features registration..."
-    $uninstallKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SantientPHP"
-    if (Test-Path $uninstallKey) {
-        Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+        # 5. Remove Add/Remove Programs Registry Key
+        Write-Step "Removing Windows Programs & Features registration..."
+        $uninstallKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SantientPHP"
+        if (Test-Path $uninstallKey) {
+            Remove-Item -Path $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Write-Success "Uninstalled from Windows Programs & Features."
     }
-    Write-Success "Uninstalled from Windows Programs & Features."
 
     # 6. Remove Drive C Junction Link
     if (Test-Path $DriveCLink) {

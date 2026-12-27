@@ -191,7 +191,7 @@ Open `docs/api/index.html` in your browser to explore interactive symbol docs an
 
 1. Install the official SantientPHP extension:
    ```powershell
-   code --install-extension editors\vscode\santientphp-0.1.0.vsix
+   code --install-extension editors\vscode\santientphp-0.3.2.vsix
    ```
 2. Open your project folder in VS Code:
    ```powershell
@@ -199,7 +199,19 @@ Open `docs/api/index.html` in your browser to explore interactive symbol docs an
    ```
 3. Enjoy:
    - Full `.sph` syntax highlighting and file iconography.
-   - Real-time compiler error squiggles from `sphc lsp`.
-   - Hover type signatures and docstrings.
-   - Autocompletion for keywords, native types, and PHP functions.
+   - Real-time compiler and cross-file import diagnostics from `sphc lsp`.
+   - Hover type signatures, workspace symbol search (`Ctrl+T`), cross-file references/rename, and error-tolerant autocomplete.
+   - Zero-config F5 debugging via `sphc dap` (GDB MI2) with breakpoints, conditional breakpoints, and stack/variable inspection.
+
+## 9. Profiling & Structured Diagnostics (v0.3.2)
+
+- Profile compiler passes and runtime allocations (including per-function telemetry and Chrome Trace output):
+  ```powershell
+  sphc profile -O3 --profile-mem --profile-funcs --trace-out=compile.json --runtime-trace-out=runtime.json src/main.sph
+  ```
+- Inspect machine-readable diagnostics or look up an error code:
+  ```powershell
+  sphc check --diagnostics-format=json src/main.sph
+  sphc explain E0308
+  ```
 

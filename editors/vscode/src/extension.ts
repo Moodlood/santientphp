@@ -136,10 +136,11 @@ export async function activate(context: vscode.ExtensionContext) {
 
         const term = vscode.window.createTerminal('SantientPHP Build');
         term.show();
+        const invokePrefix = process.platform === 'win32' ? '& ' : '';
         if (targetPath) {
-            term.sendText(`& "${activeCompiler}" build "${targetPath}"`);
+            term.sendText(`${invokePrefix}"${activeCompiler}" build "${targetPath}"`);
         } else {
-            term.sendText(`& "${activeCompiler}" build`);
+            term.sendText(`${invokePrefix}"${activeCompiler}" build`);
         }
     });
 
@@ -153,7 +154,8 @@ export async function activate(context: vscode.ExtensionContext) {
         const activeCompiler = findCompilerBinary();
         const term = vscode.window.createTerminal('SantientPHP Run');
         term.show();
-        term.sendText(`& "${activeCompiler}" run "${editor.document.fileName}"`);
+        const invokePrefix = process.platform === 'win32' ? '& ' : '';
+        term.sendText(`${invokePrefix}"${activeCompiler}" run "${editor.document.fileName}"`);
     });
 
     // 6. Command: Format (delegates to Language Server textDocument/formatting)
@@ -172,7 +174,8 @@ export async function activate(context: vscode.ExtensionContext) {
         const activeCompiler = findCompilerBinary();
         const term = vscode.window.createTerminal('SantientPHP Lint');
         term.show();
-        term.sendText(`& "${activeCompiler}" lint "${editor.document.fileName}"`);
+        const invokePrefix = process.platform === 'win32' ? '& ' : '';
+        term.sendText(`${invokePrefix}"${activeCompiler}" lint "${editor.document.fileName}"`);
     });
 
     const profileCmd = vscode.commands.registerCommand('santientphp.profile', () => {
@@ -184,7 +187,8 @@ export async function activate(context: vscode.ExtensionContext) {
         const activeCompiler = findCompilerBinary();
         const term = vscode.window.createTerminal('SantientPHP Profile');
         term.show();
-        term.sendText(`& "${activeCompiler}" profile --profile-time --profile-mem "${editor.document.fileName}"`);
+        const invokePrefix = process.platform === 'win32' ? '& ' : '';
+        term.sendText(`${invokePrefix}"${activeCompiler}" profile --profile-time --profile-mem "${editor.document.fileName}"`);
     });
 
     const debugConfigProvider = vscode.debug.registerDebugConfigurationProvider('santientphp', {

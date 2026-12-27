@@ -56,7 +56,7 @@ Source Code (.sph)
 ### 2.1 Source Management & Diagnostics (`compiler/source/`, `compiler/diagnostics/`)
 - `SourceManager`: Ingests source files or in-memory string buffers, assigns unique 32-bit `fileId` values, and performs fast $O(\log N)$ binary search line and column coordinate resolution.
 - `SourceSpan`: Tracks source ranges `(start, end)` encompassing start/end line and column numbers.
-- `DiagnosticEmitter`: Formats clean diagnostics with caret underline banners (`^^^^^`), collects structured diagnostics for the LSP server, and tracks error/warning tallies without cascading crashes.
+- `DiagnosticEmitter`: Formats clean diagnostics with caret underline banners (`^^^^^`), structured JSON output (`--diagnostics-format=json`), `DiagnosticFix` remediation metadata, code explanations (`sphc explain <code>`), and LSP diagnostic publishing.
 
 ### 2.2 Lexer & Tokens (`compiler/lexer/`)
 - Generates a stream of strongly-typed `Token` objects.
@@ -94,7 +94,7 @@ SantientPHP uses an explicit, typed intermediate representation rather than tran
   - Concurrency: `AtomicLoad`, `AtomicStore`, `AtomicFetchAdd`, `AtomicCompareExchange`.
   - High-Performance Strings: In-place geometric append lowering (`sph_string_append`).
   - PHP Dynamic Bridge: `CallDynamic`, `DynamicCoerce`, `ArrayGet`, `ArraySet`.
-- **`IRVerifier`**: Enforces CFG and instruction invariants prior to optimization and code generation.
+- **`IRVerifier`**: Enforces CFG, branch-target, comparison/cast type, and instruction invariants prior to optimization, automatically after every optimization pass in Debug builds (`#ifndef NDEBUG`, overridable via `--no-verify-each-pass`), and on demand via `--verify-each-pass`.
 
 ---
 
@@ -123,7 +123,8 @@ The `PassManager` executes fixed-point iterative passes over SPHIR:
 - **Assembly Peephole Optimizer**: Second-stage pass scanning emitted basic blocks to eliminate redundant store-followed-by-load cycles (`mov [rbp - X], reg` followed by `mov reg, [rbp - X]`) and dead 64-bit self-moves.
 - **Address-Of Function Pointers**: Emits RIP-relative effective address loads (`lea reg, [rip + fn_name]`) for function pointers (`&fn_name`), allowing SantientPHP functions to be passed directly as C callbacks (e.g. Win32 `WNDPROC`, `LPTHREAD_START_ROUTINE`).
 - **C Struct & Union Layout**: Computes C-compatible alignments and offsets; unions map every member to offset 0, and `sizeof(T)` lowers to immediate constants.
-- Emits DWARF line tables (`.file`, `.loc`) and GNU CFI directives (`.cfi_startproc`, `.cfi_def_cfa_offset`, `.cfi_endproc`) for full GDB call stack backtracing.
+- Emits DWARF line tables (`.file`, `.loc`) and GNU CFI directives (`.cfi_startproc`, `.cfi_def_cfa_offset`, `.cfi_offset`, `.cfi_endproc`) for full GDB stack unwinding and conditional/hit-count DAP debugging (`sphc dap`).
+- **Incremental Build Cache (`compiler/cache/`)**: Lockfile-coordinated concurrent writes (`.sph_cache`), SHA-256 tamper detection, compiler/ABI version pinning, transitive import invalidation, and `--cache-stats` reporting.
 
 ### LLVM IR Generator (`LLVMEmitter`)
 - Produces valid, standardized LLVM assembly (`.ll`) annotated with target datalayouts and canonical triples.

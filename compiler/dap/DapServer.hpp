@@ -11,6 +11,8 @@ namespace sph::dap {
 struct BreakpointSpec {
     std::string sourcePath;
     int line = 0;
+    std::string condition;
+    std::string hitCondition;
 };
 
 class DapServer {
@@ -41,7 +43,7 @@ private:
     std::string runMiExecAndWait(const std::string& miCmd, uint32_t timeoutMs = 15000);
     std::string readMiUntil(bool waitForStop, uint32_t timeoutMs);
     void handleMiStopOutput(const std::string& miOut, std::vector<std::string>& replies);
-    lsp::JsonValue applyFileBreakpoints(const std::string& srcPath, const std::vector<int>& lines);
+    lsp::JsonValue applyFileBreakpoints(const std::string& srcPath, const std::vector<BreakpointSpec>& specs);
     void stopGdb();
 
     int m_seq = 1;
@@ -49,9 +51,11 @@ private:
     bool m_exitRequested = false;
     bool m_stopOnEntry = false;
     bool m_entryStopPending = false;
+    std::string m_optLevel = "0";
     std::string m_compilerPath;
     std::string m_executablePath;
     std::map<std::string, std::vector<int>> m_breakpoints;
+    std::map<std::string, std::vector<BreakpointSpec>> m_breakpointSpecs;
     std::map<std::string, std::vector<int>> m_gdbBpIdsByFile;
 
     struct MiPipeState;

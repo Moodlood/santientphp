@@ -382,19 +382,36 @@ bool PackageManager::verifyLockfile(const std::filesystem::path& projectDir,
 
     auto manifest = Manifest::fromFile((projectDir / "sph.toml").string());
 
-    for (const auto& pkg : lockfile->packages) {
+    for (size_t i = 0; i < lockfile->packages.size(); ++i) {
+        const auto& pkg = lockfile->packages[i];
         if (!isValidProjectName(pkg.name)) {
             errorMsg = "Invalid package name in lockfile: '" + pkg.name + "'";
             return false;
         }
+        for (size_t j = 0; j < i; ++j) {
+            if (lockfile->packages[j].name == pkg.name) {
+                errorMsg = "Duplicate package entry in lockfile: '" + pkg.name + "'";
+                return false;
+            }
+        }
         if (manifest) {
             for (const auto& dep : manifest->dependencies) {
-                if (dep.name == pkg.name && !dep.version.empty()) {
-                    auto req = VersionReq::parse(dep.version);
-                    auto ver = SemVer::parse(pkg.version);
-                    if (req && ver && !req->matches(*ver)) {
-                        errorMsg = "SemVer constraint mismatch for '" + pkg.name + "': locked " +
-                                   pkg.version + " does not satisfy '" + dep.version + "'";
+                if (dep.name == pkg.name) {
+                    if (!dep.version.empty()) {
+                        auto req = VersionReq::parse(dep.version);
+                        auto ver = SemVer::parse(pkg.version);
+                        if (!ver || (req && !req->matches(*ver))) {
+                            errorMsg = "SemVer constraint mismatch for '" + pkg.name + "': locked " +
+                                       pkg.version + " does not satisfy '" + dep.version + "'";
+                            return false;
+                        }
+                    }
+                    std::string expectedSource =
+                        !dep.path.empty() ? ("path:" + dep.path) :
+                        (!dep.gitUrl.empty() ? ("git:" + dep.gitUrl) : ("registry:" + dep.name));
+                    if (!pkg.source.empty() && pkg.source != expectedSource) {
+                        errorMsg = "Dependency substitution mismatch for '" + pkg.name +
+                                   "': expected '" + expectedSource + "', found '" + pkg.source + "'";
                         return false;
                     }
                 }
@@ -413,6 +430,10 @@ bool PackageManager::verifyLockfile(const std::filesystem::path& projectDir,
         if (pkg.source.rfind("path:", 0) == 0) {
             std::string relPath = pkg.source.substr(5);
             std::filesystem::path depDir = projectDir / relPath;
+            if (!isSafeRelativeSubpath(projectDir, depDir)) {
+                errorMsg = "Unsafe path dependency escaping project root for '" + pkg.name + "'";
+                return false;
+            }
             if (!std::filesystem::exists(depDir)) {
                 errorMsg = "Package '" + pkg.name + "' not found on disk at " + depDir.string();
                 return false;

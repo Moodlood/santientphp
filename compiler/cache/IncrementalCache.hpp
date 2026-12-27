@@ -33,6 +33,16 @@ struct CachedBuildArtifact {
     bool needsCompat = false;
 };
 
+struct IncrementalCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t stores = 0;
+    uint64_t corruptRejected = 0;
+    uint64_t evictions = 0;
+    uint64_t entries = 0;
+    uint64_t totalBytes = 0;
+};
+
 class IncrementalCache {
 public:
     explicit IncrementalCache(std::filesystem::path cacheDir = ".sph_cache",
@@ -50,12 +60,18 @@ public:
                      bool needsAsync,
                      bool needsCompat) const;
     void evictIfNeeded() const;
+    [[nodiscard]] IncrementalCacheStats getStats() const;
     [[nodiscard]] const std::filesystem::path& getCacheDir() const noexcept { return m_cacheDir; }
 
 private:
     std::filesystem::path m_cacheDir;
     size_t m_maxEntries;
     uint64_t m_maxBytes;
+    mutable uint64_t m_hits = 0;
+    mutable uint64_t m_misses = 0;
+    mutable uint64_t m_stores = 0;
+    mutable uint64_t m_corruptRejected = 0;
+    mutable uint64_t m_evictions = 0;
 };
 
 } // namespace sph

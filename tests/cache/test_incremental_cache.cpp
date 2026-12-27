@@ -125,6 +125,25 @@ TEST_CASE("IncrementalCache: supports concurrent writes and enforces LRU evictio
     }
     CHECK(metaCount <= 3u);
 
+    auto stats = cache.getStats();
+    CHECK(stats.stores > 0u);
+    CHECK(stats.entries <= 3u);
+    CHECK(stats.totalBytes > 0u);
+    CHECK(!std::filesystem::exists(tmpDir / "cache" / ".write.lock", ec));
+
+    // Corrupt rejection counter increment check
+    IncrementalCache singleCache(tmpDir / "cache_single");
+    std::string dummyKey(64, 'f');
+    CHECK(!singleCache.lookup(dummyKey).has_value());
+    CHECK_EQ(singleCache.getStats().misses, uint64_t(1));
+    std::filesystem::create_directories(tmpDir / "cache_single", ec);
+    {
+        std::ofstream partial(tmpDir / "cache_single" / (dummyKey + ".o"), std::ios::binary);
+        partial << "orphan";
+    }
+    CHECK(!singleCache.lookup(dummyKey).has_value());
+    CHECK_EQ(singleCache.getStats().corruptRejected, uint64_t(1));
+
     std::filesystem::remove_all(tmpDir, ec);
 }
 

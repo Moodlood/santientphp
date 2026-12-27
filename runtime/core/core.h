@@ -24,14 +24,34 @@ void sph_println_str_slice(const char* ptr, int64_t len);
 // ============================================================================
 
 void* sph_alloc(int64_t size);
+void* sph_alloc_aligned(int64_t size, int64_t align);
 void* sph_slab_alloc_untracked(int64_t size);
 void* sph_alloc_profiled(int64_t size, const char* site);
 void sph_free(void* ptr);
 void sph_ffi_free(void* ptr);
 void sph_slab_trim_thread_cache(void);
+void sph_runtime_shutdown_cleanup(void);
 void sph_mem_enable_profiling(int32_t enable);
 void sph_mem_dump_profile(void);
 
+typedef struct sph_mem_stats_ex {
+    int64_t total_allocs;
+    int64_t total_frees;
+    int64_t current_bytes;
+    int64_t peak_bytes;
+    uint64_t tier_hits[5];
+    uint64_t large_hits;
+    int64_t total_allocated_bytes;
+    int64_t total_freed_bytes;
+    int64_t aux_alloc_count;
+    int64_t aux_free_count;
+    int64_t aux_alloc_bytes;
+} sph_mem_stats_ex;
+
+void sph_get_mem_stats_ex(sph_mem_stats_ex* out);
+void sph_prof_enable_func_profiling(int32_t enable, const char* trace_out_path);
+void sph_prof_func_enter(const char* name);
+void sph_prof_func_exit(const char* name);
 int64_t sph_alloc_count(void);
 int64_t sph_free_count(void);
 int64_t sph_current_bytes(void);
@@ -189,6 +209,7 @@ int32_t sph_file_write(const char* path, const char* content);
 int32_t sph_file_append(const char* path, const char* content);
 int32_t sph_file_exists(const char* path);
 int32_t sph_file_delete(const char* path);
+int32_t sph_path_is_within_root(const char* root, const char* target);
 void sph_process_exit(int32_t code);
 char* sph_env_get(const char* name);
 int32_t sph_env_set(const char* name, const char* value);
@@ -205,6 +226,7 @@ int32_t sph_server_write_response(int32_t client_fd, int32_t status_code, const 
 int32_t sph_server_write_response_ex(int32_t client_fd, int32_t status_code, const char* content_type, const char* extra_headers, const char* body);
 int32_t sph_server_write_raw(int32_t client_fd, const uint8_t* data, int64_t len);
 int32_t sph_server_poll_read(int32_t fd, int32_t timeout_ms);
+int32_t sph_http_validate_request(const char* raw_req, int64_t* out_content_length);
 char* sph_http_get(const char* url);
 char* sph_http_post(const char* url, const char* body);
 

@@ -9,6 +9,7 @@ import argparse
 import datetime
 import json
 import os
+import platform
 import re
 import shutil
 import statistics
@@ -72,7 +73,7 @@ def fmt_speedup_vs_baseline(sph_ms, other_ms):
     return f"{round(sph_ms / other_ms, 1)}x slower"
 
 
-def build_readme_benchmark_section(results):
+def build_readme_benchmark_section(results, env_info=None, compile_metrics=None):
     lines = [
         "### Execution Time (milliseconds, warmed median — lower is faster)",
         "",
@@ -83,7 +84,16 @@ def build_readme_benchmark_section(results):
         "Fibonacci (N=35)": "benchmarks/fibonacci/",
         "Matrix Multi (200x200)": "benchmarks/matrix_mult/",
         "String Concat (50k)": "benchmarks/string_concat/",
-        "Heap Alloc (1M items)": "benchmarks/memory_alloc/",
+        "Heap Alloc (EA 1M)": "benchmarks/memory_alloc/",
+        "Heap Alloc (Live 1M)": "benchmarks/memory_alloc_heap/",
+        "Deep Calls (24x500k)": "benchmarks/deep_calls/",
+        "Collections (List 100k)": "benchmarks/collections/",
+        "HashMap (20k ops)": "benchmarks/hashmap/",
+        "File I/O (200 ops)": "benchmarks/file_io/",
+        "JSON Serde (5k ops)": "benchmarks/json_serde/",
+        "Async Sched (500 fibers)": "benchmarks/async_sched/",
+        "Threads (4x50k atomic)": "benchmarks/threads/",
+        "SIMD f32x4 (2M)": "benchmarks/simd/",
     }
     for r in results:
         name = r["name"]
@@ -105,10 +115,12 @@ def build_readme_benchmark_section(results):
             f"{fmt_speedup_vs_baseline(sph_t, php_t)} | {fmt_speedup_vs_baseline(sph_t, rs_t)} |"
         )
 
-    plat = "Windows x86_64" if os.name == "nt" else os.uname().sysname + " x86_64"
+    plat = env_info.get("os") if env_info else ("Windows x86_64" if os.name == "nt" else os.uname().sysname + " x86_64")
+    cpus = env_info.get("cpu_count", "?") if env_info else os.cpu_count()
+    iters = env_info.get("iterations", 5) if env_info else 5
     lines.extend([
         "",
-        f"*Environment: {plat}. Warmed median across 5 runs. Generated automatically from `benchmarks/results.json` via `python tools/benchmarks/run_benchmarks.py --update-docs`.*",
+        f"*Environment: {plat} ({cpus} logical CPUs). Warmed median across {iters} runs. Generated automatically from `benchmarks/results.json` via `python tools/benchmarks/run_benchmarks.py --update-docs`.*",
         "",
         "### Executable Binary Footprint & Single-File Compile Time (`-O3`)",
         "",
@@ -128,21 +140,42 @@ def build_readme_benchmark_section(results):
         go_kb_s = f"{go_kb} KB" if isinstance(go_kb, (int, float)) else str(go_kb)
         lines.append(f"| **{r['name']}** | {sph_kb_s} | {sph_cm_s} | {c_kb_s} | {rs_kb_s} | {go_kb_s} |")
 
+    if compile_metrics:
+        lines.extend([
+            "",
+            "### Compiler Throughput (`-O2` Cold vs Incremental Warm)",
+            "",
+            "| Scenario | Cold (`--no-cache` / fresh) | Incremental Warm |",
+            "| :--- | :--- | :--- |",
+            f"| 400-function single file | {compile_metrics.get('large_file_O2_cold_ms', 'N/A')} ms | - |",
+            f"| 6-module workspace | {compile_metrics.get('multimod_O2_cold_ms', 'N/A')} ms | {compile_metrics.get('multimod_O2_warm_ms', 'N/A')} ms |",
+        ])
+
     return "\n".join(lines)
 
 
-def write_docs_from_results(results, version):
-    section_md = build_readme_benchmark_section(results)
+def write_docs_from_results(results, version, env_info=None, compile_metrics=None):
+    section_md = build_readme_benchmark_section(results, env_info=env_info, compile_metrics=compile_metrics)
     bench_doc_dir = ROOT_DIR / "docs" / "releases" / f"v{version}"
     bench_doc_dir.mkdir(parents=True, exist_ok=True)
     bench_doc_path = bench_doc_dir / "BENCHMARKS.md"
 
     today = datetime.date.today().isoformat()
+    env_block = ""
+    if env_info:
+        env_block = (
+            f"\n**Environment:** {env_info.get('os', 'unknown')} | "
+            f"CPUs: {env_info.get('cpu_count', '?')} | "
+            f"GCC: `{env_info.get('gcc') or 'N/A'}` | "
+            f"Rustc: `{env_info.get('rustc') or 'N/A'}` | "
+            f"Go: `{env_info.get('go') or 'N/A'}` | "
+            f"PHP: `{env_info.get('php') or 'N/A'}`\n"
+        )
     doc_content = f"""# SantientPHP v{version} — Benchmark Results & Performance Analysis
 
 **Document Status:** Automated Release Benchmark Report  
 **Release:** SantientPHP v{version}  
-**Date:** {today}  
+**Date:** {today}{env_block}
 **Source of Truth:** Generated directly from `benchmarks/results.json`
 
 ---
@@ -174,7 +207,46 @@ def write_docs_from_results(results, version):
             readme_path.write_text(updated, encoding="utf-8")
 
 
-def run_benchmarks(warmup=2, iterations=5, update_docs=False):
+def get_tool_version(cmd):
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+        out = (r.stdout or r.stderr or "").strip()
+        return out.splitlines()[0] if out else "unknown"
+    except Exception:
+        return None
+
+
+def generate_compile_stress_sources(tmp_path):
+    large_path = tmp_path / "compile_large.sph"
+    with open(large_path, "w", encoding="utf-8") as f:
+        f.write("<?php\n")
+        for i in range(400):
+            f.write(f"fn helper_{i}(x: i64): i64 {{ return (x + {i}) * 3 - ({i % 7 + 1}); }}\n")
+        f.write("fn main(): i32 {\n  let mut acc: i64 = 0;\n")
+        for i in range(400):
+            f.write(f"  acc = acc + helper_{i}({i});\n")
+        f.write("  println(acc);\n  return 0;\n}\n")
+
+    mod_dir = tmp_path / "multimod"
+    mod_dir.mkdir(exist_ok=True)
+    for m in range(6):
+        with open(mod_dir / f"mod_{m}.sph", "w", encoding="utf-8") as f:
+            f.write("<?php\n")
+            for k in range(30):
+                f.write(f"fn mod{m}_fn{k}(v: i64): i64 {{ return v + {m * 100 + k}; }}\n")
+    entry_path = mod_dir / "main_multi.sph"
+    with open(entry_path, "w", encoding="utf-8") as f:
+        f.write("<?php\n")
+        for m in range(6):
+            f.write(f'import "mod_{m}.sph";\n')
+        f.write("fn main(): i32 {\n  let mut s: i64 = 0;\n")
+        for m in range(6):
+            f.write(f"  s = s + mod{m}_fn0(s);\n")
+        f.write("  println(s);\n  return 0;\n}\n")
+    return large_path, entry_path
+
+
+def run_benchmarks(warmup=2, iterations=5, update_docs=False, baseline_path=None, max_regression_pct=25.0):
     version = read_project_version()
     print("=" * 72)
     print(f" SantientPHP v{version} Automated Benchmark Suite")
@@ -185,6 +257,19 @@ def run_benchmarks(warmup=2, iterations=5, update_docs=False):
     has_php = shutil.which("php") is not None
     has_rust = shutil.which("rustc") is not None
     has_go = shutil.which("go") is not None
+
+    env_info = {
+        "os": platform.platform(),
+        "machine": platform.machine(),
+        "cpu_count": os.cpu_count(),
+        "sphc_version": version,
+        "gcc": get_tool_version(["gcc", "--version"]) if has_gcc else None,
+        "rustc": get_tool_version(["rustc", "--version"]) if has_rust else None,
+        "go": get_tool_version(["go", "version"]) if has_go else None,
+        "php": get_tool_version(["php", "--version"]) if has_php else None,
+        "warmup": warmup,
+        "iterations": iterations,
+    }
 
     print("Compiler Detection:")
     print(f"  [OK] SantientPHP (sphc): {SPHC_BIN if has_sphc else 'Not Found'}")
@@ -198,7 +283,16 @@ def run_benchmarks(warmup=2, iterations=5, update_docs=False):
         {"name": "Fibonacci (N=35)", "category": "CPU / Deep Recursion", "dir": BENCHMARKS_DIR / "fibonacci", "sph": "fib.sph", "c": "fib.c", "rust": "fib.rs", "go": "fib.go", "php": "fib.php"},
         {"name": "Matrix Multi (200x200)", "category": "Arithmetic & Loops", "dir": BENCHMARKS_DIR / "matrix_mult", "sph": "matmul.sph", "c": "matmul.c", "rust": "matmul.rs", "go": "matmul.go", "php": "matmul.php"},
         {"name": "String Concat (50k)", "category": "String Manipulation", "dir": BENCHMARKS_DIR / "string_concat", "sph": "strings.sph", "c": "strings.c", "rust": "strings.rs", "go": "strings.go", "php": "strings.php"},
-        {"name": "Heap Alloc (1M items)", "category": "Allocator & Memory", "dir": BENCHMARKS_DIR / "memory_alloc", "sph": "alloc.sph", "c": "alloc.c", "rust": "alloc.rs", "go": "alloc.go", "php": "alloc.php"},
+        {"name": "Heap Alloc (EA 1M)", "category": "Allocator & EA Stack", "dir": BENCHMARKS_DIR / "memory_alloc", "sph": "alloc.sph", "c": "alloc.c", "rust": "alloc.rs", "go": "alloc.go", "php": "alloc.php"},
+        {"name": "Heap Alloc (Live 1M)", "category": "Slab Allocator Path", "dir": BENCHMARKS_DIR / "memory_alloc_heap", "sph": "alloc_heap.sph", "c": "alloc_heap.c"},
+        {"name": "Deep Calls (24x500k)", "category": "Call Overhead", "dir": BENCHMARKS_DIR / "deep_calls", "sph": "deep_calls.sph", "c": "deep_calls.c"},
+        {"name": "Collections (List 100k)", "category": "Dynamic Collections", "dir": BENCHMARKS_DIR / "collections", "sph": "collections.sph", "c": "collections.c"},
+        {"name": "HashMap (20k ops)", "category": "Hash Table Lookups", "dir": BENCHMARKS_DIR / "hashmap", "sph": "hashmap.sph", "c": "hashmap.c"},
+        {"name": "File I/O (200 ops)", "category": "Filesystem I/O", "dir": BENCHMARKS_DIR / "file_io", "sph": "file_io.sph", "c": "file_io.c"},
+        {"name": "JSON Serde (5k ops)", "category": "JSON Parse & Stringify", "dir": BENCHMARKS_DIR / "json_serde", "sph": "json_serde.sph"},
+        {"name": "Async Sched (500 fibers)", "category": "Coroutine Scheduler", "dir": BENCHMARKS_DIR / "async_sched", "sph": "async_sched.sph"},
+        {"name": "Threads (4x50k atomic)", "category": "Threads & Atomics", "dir": BENCHMARKS_DIR / "threads", "sph": "threads.sph"},
+        {"name": "SIMD f32x4 (2M)", "category": "Vectorized SIMD", "dir": BENCHMARKS_DIR / "simd", "sph": "simd.sph", "c": "simd.c"},
     ]
 
     results = []
@@ -250,7 +344,7 @@ def run_benchmarks(warmup=2, iterations=5, update_docs=False):
                 else:
                     print(f"  SantientPHP: Build failed ({comp_res.stderr.strip()})")
 
-            if has_gcc and (b_dir / bench["c"]).exists():
+            if has_gcc and bench.get("c") and (b_dir / bench["c"]).exists():
                 c_src = b_dir / bench["c"]
                 c_bin = tmp_path / f"bench_{idx}_c{EXE_SUFFIX}"
                 t0 = time.perf_counter()
@@ -295,7 +389,7 @@ def run_benchmarks(warmup=2, iterations=5, update_docs=False):
                         bench_result["go"] = {"compile_ms": t_comp, "bin_size_kb": go_size, **metrics}
                         print(f"  Go (go build):     {metrics['exec_ms']} ms (compile: {t_comp} ms, size: {go_size} KB)")
 
-            if has_php and (b_dir / bench["php"]).exists():
+            if has_php and bench.get("php") and (b_dir / bench["php"]).exists():
                 php_src = b_dir / bench["php"]
                 metrics, _ = measure_command(["php", str(php_src)], warmup=1, iterations=iterations)
                 if metrics:
@@ -311,15 +405,57 @@ def run_benchmarks(warmup=2, iterations=5, update_docs=False):
 
             results.append(bench_result)
 
+        # Compiler compile-throughput benchmarks (Large file + Multi-module Cold vs Incremental)
+        compile_metrics = {}
+        if has_sphc:
+            large_src, multi_src = generate_compile_stress_sources(tmp_path)
+            large_bin = tmp_path / f"compile_large{EXE_SUFFIX}"
+            t0 = time.perf_counter()
+            r_large = subprocess.run([str(SPHC_BIN), "build", "-O2", "--no-cache", str(large_src), "-o", str(large_bin)],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if r_large.returncode == 0:
+                compile_metrics["large_file_O2_cold_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+
+            multi_bin = tmp_path / f"compile_multi{EXE_SUFFIX}"
+            t0 = time.perf_counter()
+            r_cold = subprocess.run([str(SPHC_BIN), "build", "-O2", str(multi_src), "-o", str(multi_bin)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if r_cold.returncode == 0:
+                compile_metrics["multimod_O2_cold_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+            t0 = time.perf_counter()
+            r_warm = subprocess.run([str(SPHC_BIN), "build", "-O2", str(multi_src), "-o", str(multi_bin)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if r_warm.returncode == 0:
+                compile_metrics["multimod_O2_warm_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+            print(f"\n[COMPILER THROUGHPUT] {compile_metrics}")
+
+    payload = {
+        "environment": env_info,
+        "compiler_throughput": compile_metrics,
+        "benchmarks": results,
+    }
     results_file = BENCHMARKS_DIR / "results.json"
     with open(results_file, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2)
+        json.dump(payload, f, indent=2)
+
+    if baseline_path and os.path.exists(baseline_path):
+        base_data = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+        base_list = base_data.get("benchmarks", base_data if isinstance(base_data, list) else [])
+        base_map = {b["name"]: b.get("sphc", {}).get("exec_ms") for b in base_list}
+        for r in results:
+            b_ms = base_map.get(r["name"])
+            c_ms = r.get("sphc", {}).get("exec_ms")
+            if isinstance(b_ms, (int, float)) and isinstance(c_ms, (int, float)) and b_ms > 1.0:
+                reg = ((c_ms - b_ms) / b_ms) * 100.0
+                if reg > max_regression_pct:
+                    print(f"REGRESSION: {r['name']} regressed by {reg:.1f}% ({b_ms} ms -> {c_ms} ms)")
+                    sys.exit(2)
 
     print("\n" + "=" * 115)
     print(f"Reproducible results saved to: {results_file}")
 
     if update_docs:
-        write_docs_from_results(results, version)
+        write_docs_from_results(results, version, env_info=env_info, compile_metrics=compile_metrics)
         print(f"Updated docs/releases/v{version}/BENCHMARKS.md and README.md benchmark tables.")
 
 
@@ -328,5 +464,8 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=2, help="Warmup iterations per binary")
     parser.add_argument("--iterations", type=int, default=5, help="Timed iterations per binary")
     parser.add_argument("--update-docs", action="store_true", help="Regenerate release BENCHMARKS.md and README.md table")
+    parser.add_argument("--baseline", type=str, default=None, help="Optional baseline JSON to check for regressions")
+    parser.add_argument("--max-regression-pct", type=float, default=25.0, help="Allowed percentage slowdown vs baseline")
     args = parser.parse_args()
-    run_benchmarks(warmup=args.warmup, iterations=args.iterations, update_docs=args.update_docs)
+    run_benchmarks(warmup=args.warmup, iterations=args.iterations, update_docs=args.update_docs,
+                   baseline_path=args.baseline, max_regression_pct=args.max_regression_pct)

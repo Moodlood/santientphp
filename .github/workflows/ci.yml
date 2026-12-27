@@ -63,6 +63,15 @@ jobs:
           .\build\bin\sphc.exe run examples/hello.sph
           Write-Host "=== Running: sphc.exe run examples/flagship_showcase.sph ==="
           .\build\bin\sphc.exe run examples/flagship_showcase.sph
+          Write-Host "=== Verifying PE Security Flags (ASLR + NX/DEP) ==="
+          .\build\bin\sphc.exe build examples/hello.sph -O2 -o hello_sec_check.exe
+          foreach ($bin in @(".\build\bin\sphc.exe", ".\hello_sec_check.exe")) {
+              $hdr = objdump -p $bin | Out-String
+              if (($hdr -notmatch "DYNAMIC_BASE") -or ($hdr -notmatch "NX_COMPAT")) {
+                  throw "Missing PE ASLR/NX flags on $bin"
+              }
+          }
+          Remove-Item .\hello_sec_check.exe -ErrorAction SilentlyContinue
 
   build-and-test-linux:
     name: Build & Test (Ubuntu Linux x86_64)
@@ -125,6 +134,13 @@ jobs:
           echo "=== Running: LLVM backend parity check (--backend=llvm) ==="
           ./build/bin/sphc run --backend=llvm -O2 examples/hello.sph
           ./build/bin/sphc run --backend=llvm -O2 examples/flagship_showcase.sph
+          echo "=== Verifying Linux ELF Security Flags (PIE / NX / RELRO) ==="
+          ./build/bin/sphc build examples/hello.sph -O2 -o /tmp/hello_sec_check
+          for bin in ./build/bin/sphc /tmp/hello_sec_check; do
+              readelf -l "$bin" | grep -q "GNU_STACK"
+              ! readelf -l "$bin" | grep -A1 "GNU_STACK" | grep -q "RWE"
+              readelf -l "$bin" | grep -q "GNU_RELRO"
+          done
 
   build-and-test-macos:
     name: Build & Test (macOS ARM64 Tier 2 - LLVM Backend)
@@ -151,6 +167,7 @@ jobs:
           ./build/bin/sphc doctor
           ./build/bin/sphc run --backend=llvm -O2 examples/hello.sph
           ./build/bin/sphc run --backend=llvm -O2 examples/flagship_showcase.sph
+          otool -hv ./build/bin/sphc | grep -q "PIE"
 
   sanitize-asan-ubsan:
     name: Sanitize (Linux ASan + UBSan)

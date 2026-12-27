@@ -1,0 +1,15 @@
+<?php
+
+fn main(): i32 {
+    let v1 = new f32x4(1.0, 2.0, 3.0, 4.0);
+    let v2 = new f32x4(0.5, 0.25, 0.125, 0.0625);
+    let mut acc: f64 = 0.0;
+    let mut i: i32 = 0;
+    while (i < 2000000) {
+        let sum_v = v1 + v2;
+        acc = acc + (sum_v.dot(v2) as f64);
+        i = i + 1;
+    }
+    println(acc);
+    return 0;
+}

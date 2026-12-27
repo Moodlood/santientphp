@@ -1,34 +1,73 @@
 #include "ConstantFoldingPass.hpp"
 #include <cmath>
+#include <cstdint>
+#include <limits>
 
 namespace sph {
+
+namespace {
+
+int64_t wrapIntResult(uint64_t raw, const std::shared_ptr<Type>& ty) {
+    if (ty && ty->isI32()) {
+        return static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(raw)));
+    }
+    return static_cast<int64_t>(raw);
+}
+
+} // namespace
 
 std::shared_ptr<IRValue> ConstantFoldingPass::foldBinary(const BinaryInst& bin) {
     auto lhs = bin.getLhs();
     auto rhs = bin.getRhs();
     if (!lhs || !rhs) return nullptr;
 
-    // Integer constant folding
+    // Integer constant folding (overflow-safe unsigned arithmetic + INT_MIN/-1 guard)
     if (auto cLhs = dynamic_cast<const ConstantInt*>(lhs.get())) {
         if (auto cRhs = dynamic_cast<const ConstantInt*>(rhs.get())) {
             int64_t a = cLhs->getValue();
             int64_t b = cRhs->getValue();
+            uint64_t ua = static_cast<uint64_t>(a);
+            uint64_t ub = static_cast<uint64_t>(b);
+            const auto& resTy = bin.getType();
 
             switch (bin.getOpcode()) {
-                case IROpcode::Add: return ConstantInt::get(a + b, bin.getType());
-                case IROpcode::Sub: return ConstantInt::get(a - b, bin.getType());
-                case IROpcode::Mul: return ConstantInt::get(a * b, bin.getType());
+                case IROpcode::Add: return ConstantInt::get(wrapIntResult(ua + ub, resTy), resTy);
+                case IROpcode::Sub: return ConstantInt::get(wrapIntResult(ua - ub, resTy), resTy);
+                case IROpcode::Mul: return ConstantInt::get(wrapIntResult(ua * ub, resTy), resTy);
                 case IROpcode::Div:
-                    if (b != 0) return ConstantInt::get(a / b, bin.getType());
-                    break;
+                    if (b == 0) break;
+                    if (resTy && resTy->isI32()) {
+                        int32_t a32 = static_cast<int32_t>(a);
+                        int32_t b32 = static_cast<int32_t>(b);
+                        if (a32 == std::numeric_limits<int32_t>::min() && b32 == -1) break;
+                        return ConstantInt::get(static_cast<int64_t>(a32 / b32), resTy);
+                    }
+                    if (a == std::numeric_limits<int64_t>::min() && b == -1) break;
+                    return ConstantInt::get(a / b, resTy);
                 case IROpcode::Mod:
-                    if (b != 0) return ConstantInt::get(a % b, bin.getType());
-                    break;
-                case IROpcode::BitwiseAnd: return ConstantInt::get(a & b, bin.getType());
-                case IROpcode::BitwiseOr:  return ConstantInt::get(a | b, bin.getType());
-                case IROpcode::BitwiseXor: return ConstantInt::get(a ^ b, bin.getType());
-                case IROpcode::ShiftLeft:  return ConstantInt::get(a << (b & 63), bin.getType());
-                case IROpcode::ShiftRight: return ConstantInt::get(a >> (b & 63), bin.getType());
+                    if (b == 0) break;
+                    if (resTy && resTy->isI32()) {
+                        int32_t a32 = static_cast<int32_t>(a);
+                        int32_t b32 = static_cast<int32_t>(b);
+                        if (a32 == std::numeric_limits<int32_t>::min() && b32 == -1) break;
+                        return ConstantInt::get(static_cast<int64_t>(a32 % b32), resTy);
+                    }
+                    if (a == std::numeric_limits<int64_t>::min() && b == -1) break;
+                    return ConstantInt::get(a % b, resTy);
+                case IROpcode::BitwiseAnd: return ConstantInt::get(wrapIntResult(ua & ub, resTy), resTy);
+                case IROpcode::BitwiseOr:  return ConstantInt::get(wrapIntResult(ua | ub, resTy), resTy);
+                case IROpcode::BitwiseXor: return ConstantInt::get(wrapIntResult(ua ^ ub, resTy), resTy);
+                case IROpcode::ShiftLeft: {
+                    unsigned sh = (resTy && resTy->isI32()) ? (static_cast<unsigned>(b) & 31U) : (static_cast<unsigned>(b) & 63U);
+                    return ConstantInt::get(wrapIntResult(ua << sh, resTy), resTy);
+                }
+                case IROpcode::ShiftRight: {
+                    if (resTy && resTy->isI32()) {
+                        unsigned sh = static_cast<unsigned>(b) & 31U;
+                        return ConstantInt::get(static_cast<int64_t>(static_cast<int32_t>(a) >> sh), resTy);
+                    }
+                    return ConstantInt::get(a >> (b & 63), resTy);
+                }
 
                 case IROpcode::Equal:        return ConstantBool::get(a == b);
                 case IROpcode::NotEqual:     return ConstantBool::get(a != b);
@@ -100,9 +139,11 @@ std::shared_ptr<IRValue> ConstantFoldingPass::foldUnary(const UnaryInst& un) {
     if (auto cInt = dynamic_cast<const ConstantInt*>(op.get())) {
         int64_t val = cInt->getValue();
         switch (un.getOpcode()) {
-            case IROpcode::Negate:     return ConstantInt::get(-val, un.getType());
+            case IROpcode::Negate:
+                return ConstantInt::get(wrapIntResult(0ULL - static_cast<uint64_t>(val), un.getType()), un.getType());
             case IROpcode::LogicalNot: return ConstantBool::get(val == 0);
-            case IROpcode::BitwiseNot: return ConstantInt::get(~val, un.getType());
+            case IROpcode::BitwiseNot:
+                return ConstantInt::get(wrapIntResult(~static_cast<uint64_t>(val), un.getType()), un.getType());
             default: break;
         }
     } else if (auto cFloat = dynamic_cast<const ConstantFloat*>(op.get())) {
@@ -138,6 +179,8 @@ std::shared_ptr<IRValue> ConstantFoldingPass::foldCast(const CastInst& cast) {
     } else if (auto cFloat = dynamic_cast<const ConstantFloat*>(op.get())) {
         double val = cFloat->getValue();
         if (cast.getType()->isInteger()) {
+            if (!std::isfinite(val)) return nullptr;
+            if (val < -9223372036854775808.0 || val >= 9223372036854775808.0) return nullptr;
             return ConstantInt::get(static_cast<int64_t>(val), cast.getType());
         }
         if (cast.getType()->isFloatingPoint()) {
@@ -167,15 +210,26 @@ bool ConstantFoldingPass::runOnFunction(IRFunction& fn) {
 
             if (inst->getOpcode() == IROpcode::CondBr) {
                 auto condBr = std::static_pointer_cast<CondBranchInst>(inst);
+                IRBasicBlock* taken = nullptr;
+                IRBasicBlock* untaken = nullptr;
                 if (auto cBool = dynamic_cast<const ConstantBool*>(condBr->getCondition().get())) {
-                    IRBasicBlock* target = cBool->getValue() ? condBr->getTrueTarget() : condBr->getFalseTarget();
-                    bb->replaceInstruction(i, std::make_shared<BranchInst>(target));
-                    changed = true;
-                    continue;
+                    taken = cBool->getValue() ? condBr->getTrueTarget() : condBr->getFalseTarget();
+                    untaken = cBool->getValue() ? condBr->getFalseTarget() : condBr->getTrueTarget();
+                } else if (auto cInt = dynamic_cast<const ConstantInt*>(condBr->getCondition().get())) {
+                    taken = (cInt->getValue() != 0) ? condBr->getTrueTarget() : condBr->getFalseTarget();
+                    untaken = (cInt->getValue() != 0) ? condBr->getFalseTarget() : condBr->getTrueTarget();
                 }
-                if (auto cInt = dynamic_cast<const ConstantInt*>(condBr->getCondition().get())) {
-                    IRBasicBlock* target = (cInt->getValue() != 0) ? condBr->getTrueTarget() : condBr->getFalseTarget();
-                    bb->replaceInstruction(i, std::make_shared<BranchInst>(target));
+                if (taken) {
+                    if (untaken && untaken != taken) {
+                        for (auto& uInst : untaken->getInstructions()) {
+                            if (uInst && uInst->getOpcode() == IROpcode::Phi) {
+                                static_cast<PhiInst*>(uInst.get())->removeIncoming(bb.get());
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    bb->replaceInstruction(i, std::make_shared<BranchInst>(taken));
                     changed = true;
                     continue;
                 }

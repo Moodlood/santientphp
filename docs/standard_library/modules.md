@@ -246,6 +246,7 @@ fn write_file(path: string, content: string): bool
 fn append_file(path: string, content: string): bool
 fn file_exists(path: string): bool
 fn delete_file(path: string): bool
+fn path_is_within_root(root: string, target: string): bool
 
 // FileHandle methods
 fn open_file(path: string): FileHandle

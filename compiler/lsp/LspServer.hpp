@@ -68,6 +68,7 @@ private:
     JsonValue handleInlayHint(const JsonValue& id, const JsonValue& params);
     JsonValue handleFormatting(const JsonValue& id, const JsonValue& params);
     JsonValue handleDocumentSymbol(const JsonValue& id, const JsonValue& params);
+    JsonValue handleWorkspaceSymbol(const JsonValue& id, const JsonValue& params);
     JsonValue handlePrepareRename(const JsonValue& id, const JsonValue& params);
     JsonValue handleRename(const JsonValue& id, const JsonValue& params);
     JsonValue handleSignatureHelp(const JsonValue& id, const JsonValue& params);

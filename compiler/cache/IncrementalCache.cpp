@@ -96,6 +96,40 @@ bool writeBufferAtomically(const std::filesystem::path& dst, const void* data, s
     return true;
 }
 
+struct ScopedCacheDirLock {
+    std::filesystem::path lockDir;
+    bool locked = false;
+
+    explicit ScopedCacheDirLock(const std::filesystem::path& dir) : lockDir(dir / ".write.lock") {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            if (std::filesystem::create_directory(lockDir, ec)) {
+                locked = true;
+                return;
+            }
+            if (std::filesystem::exists(lockDir, ec)) {
+                auto mt = std::filesystem::last_write_time(lockDir, ec);
+                if (!ec) {
+                    auto age = std::filesystem::file_time_type::clock::now() - mt;
+                    if (age > std::chrono::seconds(30)) {
+                        std::filesystem::remove_all(lockDir, ec);
+                        continue;
+                    }
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    ~ScopedCacheDirLock() {
+        if (locked) {
+            std::error_code ec;
+            std::filesystem::remove_all(lockDir, ec);
+        }
+    }
+};
+
 std::optional<std::filesystem::path> resolveImportCandidate(const std::filesystem::path& currentFile, const std::string& rel) {
     std::error_code ec;
     auto isReg = [&](const std::filesystem::path& p) {
@@ -225,17 +259,33 @@ std::optional<CachedBuildArtifact> IncrementalCache::lookup(const std::string& k
     if (!std::filesystem::exists(objPath, ec) ||
         !std::filesystem::exists(metaPath, ec) ||
         !std::filesystem::exists(irPath, ec)) {
+        if (std::filesystem::exists(objPath, ec) ||
+            std::filesystem::exists(metaPath, ec) ||
+            std::filesystem::exists(irPath, ec)) {
+            ++m_corruptRejected;
+        } else {
+            ++m_misses;
+        }
         return std::nullopt;
     }
 
     auto meta = readWholeFile(metaPath);
-    if (!meta) return std::nullopt;
+    if (!meta) {
+        ++m_corruptRejected;
+        return std::nullopt;
+    }
 
     std::istringstream iss(*meta);
     std::string header;
-    if (!std::getline(iss, header)) return std::nullopt;
+    if (!std::getline(iss, header)) {
+        ++m_corruptRejected;
+        return std::nullopt;
+    }
     if (!header.empty() && header.back() == '\r') header.pop_back();
-    if (header != "SPHCACHE1") return std::nullopt;
+    if (header != "SPHCACHE1") {
+        ++m_corruptRejected;
+        return std::nullopt;
+    }
 
     std::string flagsVal;
     std::string verVal;
@@ -267,21 +317,26 @@ std::optional<CachedBuildArtifact> IncrementalCache::lookup(const std::string& k
 
     if (verVal != SPH_VERSION_STRING || flagsVal.size() < 4 ||
         !hasObjSize || objSize == 0 || objHash.size() != 64 || irHash.size() != 64) {
+        ++m_corruptRejected;
         return std::nullopt;
     }
 
     auto objBytes = readWholeFile(objPath);
     auto irBytes = readWholeFile(irPath);
     if (!objBytes || !irBytes || objBytes->size() != objSize) {
+        ++m_corruptRejected;
         return std::nullopt;
     }
     if (computeBufferSha256(objBytes->data(), objBytes->size()) != objHash) {
+        ++m_corruptRejected;
         return std::nullopt;
     }
     if (computeBufferSha256(irBytes->data(), irBytes->size()) != irHash) {
+        ++m_corruptRejected;
         return std::nullopt;
     }
 
+    ++m_hits;
     // Touch meta mtime for LRU tracking
     std::filesystem::last_write_time(metaPath, std::filesystem::file_time_type::clock::now(), ec);
 
@@ -310,6 +365,8 @@ bool IncrementalCache::storeObject(const std::string& keyHex,
     auto objBytes = readWholeFile(objSrcPath);
     if (!objBytes || objBytes->empty()) return false;
 
+    ScopedCacheDirLock lock(m_cacheDir);
+
     std::filesystem::path objDst = m_cacheDir / (keyHex + ".o");
     std::filesystem::path metaDst = m_cacheDir / (keyHex + ".meta");
     std::filesystem::path irDst = m_cacheDir / (keyHex + ".sphir");
@@ -337,8 +394,30 @@ bool IncrementalCache::storeObject(const std::string& keyHex,
         return false;
     }
 
+    ++m_stores;
     evictIfNeeded();
     return true;
+}
+
+IncrementalCacheStats IncrementalCache::getStats() const {
+    IncrementalCacheStats st;
+    st.hits = m_hits;
+    st.misses = m_misses;
+    st.stores = m_stores;
+    st.corruptRejected = m_corruptRejected;
+    st.evictions = m_evictions;
+
+    std::error_code ec;
+    if (std::filesystem::exists(m_cacheDir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(m_cacheDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            if (entry.path().extension() == ".meta") {
+                ++st.entries;
+            }
+            st.totalBytes += entry.file_size(ec);
+        }
+    }
+    return st;
 }
 
 void IncrementalCache::evictIfNeeded() const {
@@ -381,6 +460,7 @@ void IncrementalCache::evictIfNeeded() const {
         std::filesystem::remove(m_cacheDir / (e.keyHex + ".meta"), ec);
         std::filesystem::remove(m_cacheDir / (e.keyHex + ".o"), ec);
         std::filesystem::remove(m_cacheDir / (e.keyHex + ".sphir"), ec);
+        ++m_evictions;
         if (totalBytes >= e.bytes) totalBytes -= e.bytes;
         else totalBytes = 0;
         if (remaining > 0) --remaining;

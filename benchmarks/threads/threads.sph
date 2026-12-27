@@ -1,0 +1,23 @@
+<?php
+
+fn worker_fn(counter: *AtomicI64): void {
+    let mut i: i64 = 0;
+    while (i < 50000) {
+        counter->fetch_add(1, MemoryOrder::Relaxed);
+        i = i + 1;
+    }
+}
+
+fn main(): i32 {
+    let mut shared = new AtomicI64(0);
+    let t1 = Thread::spawn(worker_fn, &shared);
+    let t2 = Thread::spawn(worker_fn, &shared);
+    let t3 = Thread::spawn(worker_fn, &shared);
+    let t4 = Thread::spawn(worker_fn, &shared);
+    Thread::join(t1);
+    Thread::join(t2);
+    Thread::join(t3);
+    Thread::join(t4);
+    println(shared->load());
+    return 0;
+}

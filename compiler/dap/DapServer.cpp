@@ -527,7 +527,7 @@ void DapServer::stopGdb() {
     m_mi->active = false;
 }
 
-lsp::JsonValue DapServer::applyFileBreakpoints(const std::string& srcPath, const std::vector<int>& lines) {
+lsp::JsonValue DapServer::applyFileBreakpoints(const std::string& srcPath, const std::vector<BreakpointSpec>& specs) {
     lsp::JsonValue::Array bpResp;
     if (m_mi && m_mi->active) {
         auto prevIt = m_gdbBpIdsByFile.find(srcPath);
@@ -542,7 +542,8 @@ lsp::JsonValue DapServer::applyFileBreakpoints(const std::string& srcPath, const
     std::string normSrc = normalizeMiSourcePath(srcPath);
     std::vector<int> newIds;
     bool gdbActive = (m_mi && m_mi->active);
-    for (int ln : lines) {
+    for (const auto& sp : specs) {
+        int ln = sp.line;
         if (ln <= 0) continue;
         bool verified = !gdbActive; // Provisional true until GDB attaches/resolves
         int actualLine = ln;
@@ -550,7 +551,12 @@ lsp::JsonValue DapServer::applyFileBreakpoints(const std::string& srcPath, const
         std::string errMsg;
         if (gdbActive && !normSrc.empty()) {
             std::string loc = escapeMiArg(normSrc + ":" + std::to_string(ln));
-            std::string mi = sendMiCommand("-break-insert " + loc);
+            std::string cmdStr = "-break-insert";
+            if (!sp.condition.empty()) {
+                cmdStr += " -c " + escapeMiArg(sp.condition);
+            }
+            cmdStr += " " + loc;
+            std::string mi = sendMiCommand(cmdStr);
             std::istringstream iss(mi);
             std::string rec;
             while (std::getline(iss, rec)) {
@@ -568,6 +574,14 @@ lsp::JsonValue DapServer::applyFileBreakpoints(const std::string& srcPath, const
                     MiNode root = parseMiRecordTuple(rec, 7);
                     errMsg = root.getStr("msg", "Failed to set breakpoint");
                 }
+            }
+            if (gdbId > 0 && !sp.hitCondition.empty()) {
+                try {
+                    int hitCount = std::stoi(sp.hitCondition);
+                    if (hitCount > 1) {
+                        sendMiCommand("-break-after " + std::to_string(gdbId) + " " + std::to_string(hitCount - 1));
+                    }
+                } catch (...) {}
             }
         }
         lsp::JsonValue::Object bpObj{
@@ -685,6 +699,8 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
         m_initialized = true;
         lsp::JsonValue caps = lsp::JsonValue::Object{
             {"supportsConfigurationDoneRequest", lsp::JsonValue(true)},
+            {"supportsConditionalBreakpoints", lsp::JsonValue(true)},
+            {"supportsHitConditionalBreakpoints", lsp::JsonValue(true)},
             {"supportsFunctionBreakpoints", lsp::JsonValue(false)},
             {"supportsTerminateRequest", lsp::JsonValue(true)},
             {"supportsEvaluateForHovers", lsp::JsonValue(true)},
@@ -702,6 +718,9 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
         std::string prog = args["program"].asString();
         m_executablePath = args["executable"].asString();
         std::string compilerOverride = args["compilerPath"].asString();
+        m_optLevel = args["optLevel"].asString("0");
+        if (m_optLevel.empty()) m_optLevel = args["optimization"].asString("0");
+        if (m_optLevel.empty()) m_optLevel = "0";
         std::vector<std::string> progArgs;
         if (args["args"].isArray()) {
             for (const auto& a : args["args"].asArray()) {
@@ -733,7 +752,18 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
                 ProcessOptions opts;
                 opts.captureStdout = true;
                 opts.captureStderr = true;
-                ProcessResult buildRes = Process::run(sphcExe, {"build", "-g", prog, "-o", m_executablePath}, opts);
+                std::vector<std::string> buildArgs{"build", "-g"};
+                if (m_optLevel == "1" || m_optLevel == "2" || m_optLevel == "3") {
+                    buildArgs.push_back("-O" + m_optLevel);
+                    replies.push_back(makeEvent("output", lsp::JsonValue::Object{
+                        {"category", lsp::JsonValue("console")},
+                        {"output", lsp::JsonValue("Note: debugging -O" + m_optLevel + " build; some variables may be optimized out or register-allocated.\n")}
+                    }).serialize());
+                }
+                buildArgs.push_back(prog);
+                buildArgs.push_back("-o");
+                buildArgs.push_back(m_executablePath);
+                ProcessResult buildRes = Process::run(sphcExe, buildArgs, opts);
                 if (!buildRes.started || buildRes.exitCode != 0) {
                     std::string errMsg = buildRes.stderrData + buildRes.stdoutData;
                     if (errMsg.empty()) {
@@ -777,14 +807,24 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
     if (cmd == "setBreakpoints") {
         std::string srcPath = args["source"]["path"].asString();
         std::vector<int> lines;
+        std::vector<BreakpointSpec> specs;
         for (const auto& bp : args["breakpoints"].asArray()) {
             int ln = static_cast<int>(bp["line"].asInt(0));
-            if (ln > 0) lines.push_back(ln);
+            if (ln > 0) {
+                lines.push_back(ln);
+                BreakpointSpec sp;
+                sp.sourcePath = srcPath;
+                sp.line = ln;
+                sp.condition = bp["condition"].asString();
+                sp.hitCondition = bp["hitCondition"].asString();
+                specs.push_back(std::move(sp));
+            }
         }
         if (!srcPath.empty()) {
             m_breakpoints[srcPath] = lines;
+            m_breakpointSpecs[srcPath] = specs;
         }
-        lsp::JsonValue bpArr = applyFileBreakpoints(srcPath, lines);
+        lsp::JsonValue bpArr = applyFileBreakpoints(srcPath, specs);
         replies.push_back(makeResponse(reqSeq, cmd, true,
             lsp::JsonValue::Object{{"breakpoints", std::move(bpArr)}}).serialize());
         return replies;
@@ -792,9 +832,9 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
 
     if (cmd == "configurationDone") {
         // Apply any breakpoints registered before launch completed and emit breakpoint status updates
-        for (const auto& [srcPath, lines] : m_breakpoints) {
+        for (const auto& [srcPath, specs] : m_breakpointSpecs) {
             if (m_gdbBpIdsByFile.find(srcPath) == m_gdbBpIdsByFile.end()) {
-                lsp::JsonValue resolved = applyFileBreakpoints(srcPath, lines);
+                lsp::JsonValue resolved = applyFileBreakpoints(srcPath, specs);
                 for (const auto& bpItem : resolved.asArray()) {
                     replies.push_back(makeEvent("breakpoint", lsp::JsonValue::Object{
                         {"reason", lsp::JsonValue("changed")},
@@ -946,6 +986,23 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
         }
         replies.push_back(makeResponse(reqSeq, cmd, false, lsp::JsonValue::Object{},
             "No response from GDB").serialize());
+        return replies;
+    }
+
+    if (cmd == "pause") {
+        replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{}).serialize());
+        if (m_mi && m_mi->active) {
+            std::string stopOut = runMiExecAndWait("-exec-interrupt", 2000);
+            if (!stopOut.empty()) {
+                handleMiStopOutput(stopOut, replies);
+            }
+        } else {
+            replies.push_back(makeEvent("stopped", lsp::JsonValue::Object{
+                {"reason", lsp::JsonValue("pause")},
+                {"threadId", lsp::JsonValue(1)},
+                {"allThreadsStopped", lsp::JsonValue(true)}
+            }).serialize());
+        }
         return replies;
     }
 

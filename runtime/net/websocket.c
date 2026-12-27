@@ -190,9 +190,21 @@ static int sph_ws_send_all(SOCKET s, const uint8_t* buf, int64_t len) {
     return 0;
 }
 
-static int sph_ws_recv_exact(SOCKET s, uint8_t* buf, int64_t len) {
+static int sph_ws_recv_exact_timeout(SOCKET s, uint8_t* buf, int64_t len, int32_t timeout_ms) {
     int64_t total = 0;
+    int32_t effective_timeout = (timeout_ms > 0) ? timeout_ms : 5000;
+    int64_t deadline = sph_time_millis() + (int64_t)effective_timeout;
     while (total < len) {
+        int64_t rem = deadline - sph_time_millis();
+        if (rem <= 0) return -1;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        struct timeval tv;
+        tv.tv_sec = (long)(rem / 1000);
+        tv.tv_usec = (long)((rem % 1000) * 1000);
+        int ready = select((int)(s + 1), &rfds, NULL, NULL, &tv);
+        if (ready <= 0) return -1;
         int r = recv(s, (char*)(buf + total), (int)(len - total), 0);
         if (r <= 0) return -1;
         total += r;
@@ -404,6 +416,23 @@ int32_t sph_ws_send_pong(sph_ws_client* ws, const uint8_t* payload, int64_t len)
     return sph_ws_send_frame(ws, 0xA, !ws->is_server, payload, len);
 }
 
+int32_t sph_ws_validate_frame_header(uint8_t b0, uint8_t b1, int64_t payload_len, int32_t is_server) {
+    uint8_t fin = (b0 & 0x80) != 0;
+    uint8_t rsv = (b0 & 0x70);
+    uint8_t opcode = (b0 & 0x0F);
+    uint8_t is_masked = (b1 & 0x80) != 0;
+
+    if (rsv != 0) return -1; // RFC 6455 §5.2: RSV1-3 must be 0 without negotiated extensions
+    if (!(opcode <= 0x2 || opcode == 0x8 || opcode == 0x9 || opcode == 0xA)) return -1;
+    if ((opcode & 0x8) != 0) {
+        if (!fin) return -1; // Control frames MUST NOT be fragmented
+        if (payload_len > 125) return -1; // Control frames <= 125 bytes
+    }
+    if (is_server && !is_masked) return -1; // RFC 6455 §5.1: client->server frames MUST be masked
+    if (payload_len < 0 || payload_len > SPH_WS_MAX_FRAME_BYTES) return -1;
+    return 0;
+}
+
 int32_t sph_ws_recv(sph_ws_client* ws, int32_t timeout_ms) {
     if (!ws || !ws->is_open || ws->fd == INVALID_SOCKET) return -1;
 
@@ -419,7 +448,7 @@ int32_t sph_ws_recv(sph_ws_client* ws, int32_t timeout_ms) {
     if (ready <= 0) return 0; // 0 = no data / timeout
 
     uint8_t header[2];
-    if (sph_ws_recv_exact(ws->fd, header, 2) != 0) {
+    if (sph_ws_recv_exact_timeout(ws->fd, header, 2, timeout_ms) != 0) {
         ws->is_open = 0;
         return -1;
     }
@@ -428,34 +457,42 @@ int32_t sph_ws_recv(sph_ws_client* ws, int32_t timeout_ms) {
     int is_masked = (header[1] & 0x80) != 0;
     int64_t payload_len = header[1] & 0x7F;
 
+    if (sph_ws_validate_frame_header(header[0], header[1], payload_len, ws->is_server) != 0) {
+        ws->is_open = 0;
+        return -1;
+    }
+
     if (payload_len == 126) {
         uint8_t ext[2];
-        if (sph_ws_recv_exact(ws->fd, ext, 2) != 0) { ws->is_open = 0; return -1; }
+        if (sph_ws_recv_exact_timeout(ws->fd, ext, 2, timeout_ms) != 0) { ws->is_open = 0; return -1; }
         payload_len = ((int64_t)ext[0] << 8) | ext[1];
+        if (payload_len < 126) { ws->is_open = 0; return -1; } // Non-minimal length
     } else if (payload_len == 127) {
         uint8_t ext[8];
-        if (sph_ws_recv_exact(ws->fd, ext, 8) != 0) { ws->is_open = 0; return -1; }
+        if (sph_ws_recv_exact_timeout(ws->fd, ext, 8, timeout_ms) != 0) { ws->is_open = 0; return -1; }
+        if ((ext[0] & 0x80) != 0) { ws->is_open = 0; return -1; } // MSB must be 0 per RFC 6455
         payload_len = 0;
         for (int i = 0; i < 8; ++i) {
             payload_len = (payload_len << 8) | ext[i];
         }
+        if (payload_len < 65536) { ws->is_open = 0; return -1; } // Non-minimal length
+    }
+
+    if (sph_ws_validate_frame_header(header[0], header[1], payload_len, ws->is_server) != 0) {
+        ws->is_open = 0;
+        return -1;
     }
 
     uint8_t mask_key[4] = { 0 };
     if (is_masked) {
-        if (sph_ws_recv_exact(ws->fd, mask_key, 4) != 0) { ws->is_open = 0; return -1; }
-    }
-
-    if (payload_len < 0 || payload_len > SPH_WS_MAX_FRAME_BYTES) {
-        ws->is_open = 0;
-        return -1;
+        if (sph_ws_recv_exact_timeout(ws->fd, mask_key, 4, timeout_ms) != 0) { ws->is_open = 0; return -1; }
     }
 
     uint8_t* payload = NULL;
     if (payload_len > 0) {
         payload = (uint8_t*)malloc((size_t)payload_len + 1);
         if (!payload) return -1;
-        if (sph_ws_recv_exact(ws->fd, payload, payload_len) != 0) {
+        if (sph_ws_recv_exact_timeout(ws->fd, payload, payload_len, timeout_ms) != 0) {
             free(payload);
             ws->is_open = 0;
             return -1;

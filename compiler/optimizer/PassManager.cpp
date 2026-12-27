@@ -22,6 +22,7 @@
 #include "TailCallPass.hpp"
 
 #include "compiler/ir/IRVerifier.hpp"
+#include "compiler/profiler/CompileProfiler.hpp"
 #include <iostream>
 
 namespace sph {
@@ -185,9 +186,12 @@ bool PassManager::run(IRModule& module) {
 
     // Run module passes
     for (auto& mp : m_modulePasses) {
-        if (mp->runOnModule(module)) {
-            anyChanged = true;
-            syncParents();
+        {
+            ScopedProfileStage stage(m_profiler, std::string("Opt:") + std::string(mp->getName()));
+            if (mp->runOnModule(module)) {
+                anyChanged = true;
+                syncParents();
+            }
         }
         if (!verifyModuleAfterPass(mp->getName())) {
             return anyChanged;
@@ -202,16 +206,19 @@ bool PassManager::run(IRModule& module) {
         for (auto& fn : module.getFunctions()) {
             if (!fn || fn->isDeclaration()) continue;
             for (auto& fp : m_functionPasses) {
-                if (fp->runOnFunction(*fn)) {
-                    iterChanged = true;
-                    anyChanged = true;
-                    for (auto& bb : fn->getBlocks()) {
-                        if (!bb) continue;
-                        for (auto& inst : bb->getInstructions()) {
-                            if (inst) inst->setParent(bb.get());
+                {
+                    ScopedProfileStage stage(m_profiler, std::string("Opt:") + std::string(fp->getName()));
+                    if (fp->runOnFunction(*fn)) {
+                        iterChanged = true;
+                        anyChanged = true;
+                        for (auto& bb : fn->getBlocks()) {
+                            if (!bb) continue;
+                            for (auto& inst : bb->getInstructions()) {
+                                if (inst) inst->setParent(bb.get());
+                            }
                         }
+                        fn->invalidateDefUse();
                     }
-                    fn->invalidateDefUse();
                 }
                 if (!verifyFunctionAfterPass(fp->getName(), *fn)) {
                     return anyChanged;

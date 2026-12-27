@@ -1,0 +1,81 @@
+<?php
+
+import "std/core.sph";
+import "std/io.sph";
+import "std/fs.sph";
+import "std/collections.sph";
+import "std/async.sph";
+import "std/thread.sph";
+
+async fn v032_async_double(x: i64): Promise<i64> {
+    EventLoop::yield_now();
+    return x * 2;
+}
+
+fn v032_atomic_worker(counter: *AtomicI64): void {
+    let mut i: i64 = 0;
+    while (i < 100) {
+        counter->fetch_add(1, MemoryOrder::Relaxed);
+        i = i + 1;
+    }
+}
+
+#[test]
+fn test_stdlib_v032_core_and_math(): void {
+    assert(min_i32(-10, 5) == -10, "min_i32 handles negatives");
+    assert(max_i32(-10, 5) == 5, "max_i32 handles negatives");
+    assert(clamp_i32(-5, 0, 10) == 0, "clamp_i32 lower");
+    assert(clamp_i32(42, 0, 10) == 10, "clamp_i32 upper");
+    assert(abs_i32(-99) == 99, "abs_i32 negative");
+    assert(abs_f64(-3.5) > 3.4, "abs_f64 negative");
+}
+
+#[test]
+fn test_stdlib_v032_fs_and_io(): void {
+    let path: string = "test_stdlib_v032_tmp.txt";
+    assert(write_file(path, "alpha"), "write_file ok");
+    assert(append_file(path, "-beta"), "append_file ok");
+    assert(file_exists(path), "file_exists true");
+    let br = buffered_reader_open(path, 64);
+    let content: string = buffered_reader_read_all(br);
+    assert(content == "alpha-beta", "buffered_reader_read_all matches");
+    assert(delete_file(path), "delete_file cleans up");
+    assert(!file_exists(path), "file_exists false after delete");
+
+    // Path traversal containment checks
+    assert(path_is_within_root("/srv/app", "data/file.txt"), "safe nested path allowed");
+    assert(!path_is_within_root("/srv/app", "../../etc/passwd"), "traversal blocked");
+}
+
+#[test]
+fn test_stdlib_v032_collections_async_thread(): void {
+    let mut list: Vec<i64> = Vec<i64>::new();
+    list.push(10);
+    list.push(20);
+    list.push(30);
+    assert(list.len() == 3, "Vec len == 3");
+    assert(list[2] == 30, "Vec element 2 == 30");
+
+    let mut map = str_map_new<string>();
+    map.insert("version", "0.3.2");
+    assert(map.get("version").unwrap() == "0.3.2", "StrMap lookup");
+
+    let p: Promise<i64> = v032_async_double(21);
+    EventLoop::run();
+    let res: i64 = await p;
+    assert(res == 42, "async Promise resolution");
+
+    let tok = cancel_token_create();
+    assert(!cancel_token_is_cancelled(tok), "cancel token initially false");
+    cancel_token_cancel(tok);
+    assert(cancel_token_is_cancelled(tok), "cancel token true after cancel");
+    cancel_token_destroy(tok);
+
+    let mut shared = new AtomicI64(0);
+    let t1 = Thread::spawn(v032_atomic_worker, &shared);
+    let t2 = Thread::spawn(v032_atomic_worker, &shared);
+    Thread::join(t1);
+    Thread::join(t2);
+    assert(shared->load() == 200, "AtomicI64 across two threads == 200");
+}
+

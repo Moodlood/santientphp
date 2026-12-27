@@ -10,6 +10,7 @@ struct ProfileEvent {
     std::string name;
     double startUs = 0.0;
     double durationUs = 0.0;
+    int depth = 0;
 };
 
 class CompileProfiler {

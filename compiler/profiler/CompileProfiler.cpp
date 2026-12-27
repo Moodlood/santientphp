@@ -18,10 +18,11 @@ void CompileProfiler::endStage(const std::string& name) {
     for (size_t i = m_active.size(); i > 0; --i) {
         if (m_active[i - 1].first == name) {
             auto startTp = m_active[i - 1].second;
+            int depth = static_cast<int>(i - 1);
             m_active.erase(m_active.begin() + static_cast<ptrdiff_t>(i - 1));
             double startUs = std::chrono::duration<double, std::micro>(startTp - m_origin).count();
             double durUs = std::chrono::duration<double, std::micro>(now - startTp).count();
-            m_events.push_back(ProfileEvent{name, startUs, durUs});
+            m_events.push_back(ProfileEvent{name, startUs, durUs, depth});
             return;
         }
     }
@@ -30,24 +31,27 @@ void CompileProfiler::endStage(const std::string& name) {
 double CompileProfiler::getTotalDurationMs() const noexcept {
     double totalUs = 0.0;
     for (const auto& ev : m_events) {
-        totalUs += ev.durationUs;
+        if (ev.depth == 0) totalUs += ev.durationUs;
+    }
+    if (totalUs == 0.0) {
+        for (const auto& ev : m_events) totalUs += ev.durationUs;
     }
     return totalUs / 1000.0;
 }
 
 std::string CompileProfiler::formatSummary() const {
     std::ostringstream oss;
-    double totalUs = 0.0;
-    for (const auto& ev : m_events) totalUs += ev.durationUs;
+    double totalUs = getTotalDurationMs() * 1000.0;
     oss << "=== SantientPHP Compile Profile ===\n";
     for (const auto& ev : m_events) {
         double ms = ev.durationUs / 1000.0;
         double pct = (totalUs > 0.0) ? (ev.durationUs * 100.0 / totalUs) : 0.0;
-        oss << "  " << std::left << std::setw(22) << ev.name
+        std::string label = std::string(static_cast<size_t>(ev.depth * 2), ' ') + ev.name;
+        oss << "  " << std::left << std::setw(26) << label
             << std::right << std::setw(9) << std::fixed << std::setprecision(2) << ms << " ms"
             << " (" << std::setw(5) << std::setprecision(1) << pct << "%)\n";
     }
-    oss << "  " << std::left << std::setw(22) << "Total"
+    oss << "  " << std::left << std::setw(26) << "Total"
         << std::right << std::setw(9) << std::fixed << std::setprecision(2) << (totalUs / 1000.0) << " ms\n";
     return oss.str();
 }

@@ -97,17 +97,22 @@ Upon deallocation (`sph_free`):
 
 ## 5. Memory Debugging & Tracking API
 
-The runtime provides real-time allocation accounting via atomic counters:
+The runtime provides real-time allocation accounting via atomic counters and auxiliary tracking across string, vector, buffer, and arena allocations:
 
 ```c
 int64_t sph_alloc_count(void);      // Total number of allocations performed
 int64_t sph_free_count(void);       // Total number of successful deallocations
 int64_t sph_current_bytes(void);    // Current live allocated bytes
 int64_t sph_peak_bytes(void);       // Peak live allocated bytes
+void*   sph_alloc_aligned(int64_t size, int64_t align); // Explicit power-of-2 aligned allocation
+void    sph_get_mem_stats_ex(sph_mem_stats_ex* out);   // Unified slab, large, and aux telemetry
+void    sph_runtime_shutdown_cleanup(void);             // Shutdown event loop & quarantine cleanup
 void    sph_mem_reset_stats(void);   // Reset tracking counters
 void    sph_mem_dump_leaks(void);    // Emit formatted leak summary if live bytes > 0
 int32_t sph_mem_validate_ptr(void*); // Verify if pointer is active slab or large block
 ```
+
+`Rc<T>`, `Arc<T>`, and `Weak<T>` Enforce atomic transition guards (`UINT32_MAX` saturation/overflow panic traps, weak-upgrade race protection during concurrent destruction, and underflow guards on release/downgrade).
 
 ---
 

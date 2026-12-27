@@ -39,16 +39,38 @@ bool parseBool(const std::string& s) {
 } // namespace
 
 std::optional<Manifest> Manifest::fromString(const std::string& tomlContent) {
+    if (tomlContent.size() > 1024 * 1024) {
+        return std::nullopt;
+    }
+    for (unsigned char c : tomlContent) {
+        if (c == '\0') return std::nullopt;
+    }
+
     Manifest manifest;
     std::istringstream stream(tomlContent);
     std::string line;
     std::string currentSection;
 
     while (std::getline(stream, line)) {
-        // Strip comments starting with '#'
-        auto commentPos = line.find('#');
-        if (commentPos != std::string::npos) {
-            line = line.substr(0, commentPos);
+        // Strip comments starting with '#' outside quotes
+        bool inQuotes = false;
+        char quoteCh = '\0';
+        for (size_t i = 0; i < line.size(); ++i) {
+            char ch = line[i];
+            if ((ch == '"' || ch == '\'') && (i == 0 || line[i - 1] != '\\')) {
+                if (!inQuotes) {
+                    inQuotes = true;
+                    quoteCh = ch;
+                } else if (quoteCh == ch) {
+                    inQuotes = false;
+                }
+            } else if (ch == '#' && !inQuotes) {
+                line = line.substr(0, i);
+                break;
+            }
+        }
+        if (inQuotes) {
+            return std::nullopt;
         }
 
         std::string trimmed = trim(line);
@@ -57,23 +79,40 @@ std::optional<Manifest> Manifest::fromString(const std::string& tomlContent) {
         }
 
         // Section header: [section]
-        if (trimmed.front() == '[' && trimmed.back() == ']') {
+        if (trimmed.front() == '[') {
+            if (trimmed.back() != ']' || trimmed.size() < 3) {
+                return std::nullopt;
+            }
             currentSection = trim(trimmed.substr(1, trimmed.size() - 2));
+            if (currentSection.empty() ||
+                currentSection.find('[') != std::string::npos ||
+                currentSection.find(']') != std::string::npos) {
+                return std::nullopt;
+            }
             continue;
         }
 
         // Key-value pair: key = value
         auto eqPos = trimmed.find('=');
-        if (eqPos == std::string::npos) {
-            continue;
+        if (eqPos == std::string::npos || currentSection.empty()) {
+            return std::nullopt;
         }
 
         std::string key = trim(trimmed.substr(0, eqPos));
         std::string rawVal = trim(trimmed.substr(eqPos + 1));
+        if (key.empty() || rawVal.empty()) {
+            return std::nullopt;
+        }
         std::string val = stripQuotes(rawVal);
 
         if (currentSection == "project") {
-            if (key == "name") manifest.projectName = val;
+            if (key == "name") {
+                if (val.empty() || val.find('/') != std::string::npos ||
+                    val.find('\\') != std::string::npos || val.find("..") != std::string::npos) {
+                    return std::nullopt;
+                }
+                manifest.projectName = val;
+            }
             else if (key == "version") manifest.version = val;
             else if (key == "entry") manifest.entry = val;
         } else if (currentSection == "compiler") {
@@ -110,19 +149,23 @@ std::optional<Manifest> Manifest::fromString(const std::string& tomlContent) {
         } else if (currentSection == "dependencies") {
             Dependency dep;
             dep.name = key;
-            if (rawVal.front() == '{' && rawVal.back() == '}') {
+            if (rawVal.front() == '{') {
+                if (rawVal.back() != '}') {
+                    return std::nullopt;
+                }
                 std::string inner = trim(rawVal.substr(1, rawVal.size() - 2));
                 std::istringstream innerStream(inner);
                 std::string pair;
                 while (std::getline(innerStream, pair, ',')) {
                     auto pEq = pair.find('=');
-                    if (pEq != std::string::npos) {
-                        std::string pKey = trim(pair.substr(0, pEq));
-                        std::string pVal = stripQuotes(trim(pair.substr(pEq + 1)));
-                        if (pKey == "path") dep.path = pVal;
-                        else if (pKey == "git") dep.gitUrl = pVal;
-                        else if (pKey == "version") dep.version = pVal;
+                    if (pEq == std::string::npos) {
+                        return std::nullopt;
                     }
+                    std::string pKey = trim(pair.substr(0, pEq));
+                    std::string pVal = stripQuotes(trim(pair.substr(pEq + 1)));
+                    if (pKey == "path") dep.path = pVal;
+                    else if (pKey == "git") dep.gitUrl = pVal;
+                    else if (pKey == "version") dep.version = pVal;
                 }
             } else {
                 dep.version = val;

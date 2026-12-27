@@ -79,3 +79,32 @@ TEST_CASE("Diagnostics: Underline pointer spans correct character count") {
     CHECK(formatted.find("^^^^^") != std::string::npos);
 }
 
+TEST_CASE("Diagnostics v0.3.2: Structured JSON output, DiagnosticFix metadata, and code explanation lookup") {
+    sph::SourceManager sm;
+    uint32_t fileId = sm.addSource("json_diag.sph", "let x: i32 = \"abc\";\n");
+    sph::DiagnosticEmitter emitter(sm);
+    emitter.setFormat(sph::DiagnosticFormat::Json);
+
+    sph::SourceLocation start = sm.getLocation(fileId, 13);
+    sph::SourceLocation end = sm.getLocation(fileId, 18);
+    sph::SourceSpan span(start, end);
+
+    sph::Diagnostic diag = sph::Diagnostic::makeError(span, "mismatched types", "E0308", "convert string to integer");
+    diag.addFix("replace literal with 0", span, "0");
+
+    std::string jsonOne = emitter.formatJson(diag);
+    CHECK(jsonOne.find("\"severity\":\"error\"") != std::string::npos);
+    CHECK(jsonOne.find("\"code\":\"E0308\"") != std::string::npos);
+    CHECK(jsonOne.find("\"fixes\":[") != std::string::npos);
+    CHECK(jsonOne.find("replace literal with 0") != std::string::npos);
+
+    emitter.emit(diag);
+    std::string jsonAll = emitter.formatAllJson();
+    CHECK(!jsonAll.empty() && jsonAll.front() == '[' && jsonAll.back() == ']');
+    CHECK(jsonAll.find("json_diag.sph") != std::string::npos);
+
+    CHECK(!sph::formatDiagnosticExplanation("E0308").empty());
+    CHECK(!sph::formatDiagnosticExplanation("E0400").empty());
+    CHECK(sph::formatDiagnosticExplanation("E9999").empty());
+}
+

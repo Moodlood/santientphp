@@ -99,10 +99,10 @@ Hardware-accelerated vector types utilizing x86_64 SSE/AVX instructions:
 
 ## 5. Memory Management Primitives
 
-- `Box<T>`: Unique heap allocation with deterministic deallocation on exit (`sph_alloc` / `sph_free`)
-- `Rc<T>`: Reference-counted pointer for shared immutable ownership (`sph_rc_retain`, `sph_rc_release`)
+- `Box<T>`: Unique heap allocation with deterministic deallocation on exit (`sph_alloc` / `sph_free`, explicit alignment via `sph_alloc_aligned`)
+- `Rc<T>` / `Arc<T>` / `Weak<T>`: Reference-counted smart pointers for shared immutable ownership (`sph_rc_retain`/`release`, `sph_arc_retain`/`release`/`downgrade`/`upgrade` with overflow/underflow checks)
 - `Arena`: Fast linear region allocator for bulk allocations with zero per-object free overhead (`sph_arena_alloc`, `sph_arena_reset`)
-- **Fast Slab Allocator**: Thread-local freelist pool for allocations $\le 64$ bytes, bypassing OS mutex locks
+- **Fast Slab Allocator**: Thread-local freelist pool for allocations <= 64 bytes (`sph_get_mem_stats_ex` reports slab, large, and auxiliary string/vector allocations)
 - **High-Performance Strings**: Amortized $O(1)$ geometric buffer expansion (`sph_string_append`), eliminating quadratic reallocations in loops
 
 ---
