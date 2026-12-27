@@ -52,6 +52,11 @@ bool DeadCodeEliminationPass::eliminatePostTerminatorCode(IRFunction& fn) {
             }
         }
         if (termIdx + 1 < insts.size()) {
+            for (size_t i = termIdx + 1; i < insts.size(); ++i) {
+                if (insts[i] && insts[i]->getOpcode() == IROpcode::Phi) {
+                    static_cast<PhiInst*>(insts[i].get())->clearIncoming();
+                }
+            }
             insts.erase(insts.begin() + termIdx + 1, insts.end());
             changed = true;
         }
@@ -175,6 +180,9 @@ bool DeadCodeEliminationPass::eliminateDeadInstructions(IRFunction& fn) {
                     if (!inst) return true;
                     if ((isSideEffectFree(*inst) || inst->getOpcode() == IROpcode::Phi) &&
                         !live.count(inst.get())) {
+                        if (inst->getOpcode() == IROpcode::Phi) {
+                            static_cast<PhiInst*>(inst.get())->clearIncoming();
+                        }
                         return true;
                     }
                     return false;

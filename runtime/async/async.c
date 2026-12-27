@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <setjmp.h>
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !(defined(__APPLE__) && defined(__aarch64__))
 typedef void* sph_async_jmp_buf[5];
 #define SPH_ASYNC_SETJMP(buf) __builtin_setjmp(buf)
 #define SPH_ASYNC_LONGJMP(buf) __builtin_longjmp(buf, 1)
@@ -452,7 +452,7 @@ void sph_promise_release(void* promise_ptr) {
     }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !(defined(__APPLE__) && defined(__aarch64__))
 __attribute__((unused))
 #endif
 static void sph_promise_add_waiter(sph_promise* p, void* fiber) {

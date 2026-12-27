@@ -13,6 +13,7 @@ class IRBasicBlock {
 public:
     IRBasicBlock(std::string name, IRFunction* parent)
         : m_name(std::move(name)), m_parent(parent) {}
+    ~IRBasicBlock();
 
     [[nodiscard]] const std::string& getName() const noexcept { return m_name; }
     [[nodiscard]] IRFunction* getParent() const noexcept { return m_parent; }

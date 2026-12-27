@@ -5,6 +5,12 @@ namespace sph {
 const std::vector<IRInstruction*> IRFunction::s_emptyUsers;
 
 IRFunction::~IRFunction() {
+    for (auto& wphi : m_trackedPhis) {
+        if (auto phi = wphi.lock()) {
+            phi->clearIncoming();
+        }
+    }
+    m_trackedPhis.clear();
     for (auto& bb : m_blocks) {
         if (!bb) continue;
         for (auto& inst : bb->getInstructions()) {

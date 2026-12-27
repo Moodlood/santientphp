@@ -3,11 +3,24 @@
 
 namespace sph {
 
+IRBasicBlock::~IRBasicBlock() {
+    for (auto& inst : m_instructions) {
+        if (inst && inst->getOpcode() == IROpcode::Phi) {
+            static_cast<PhiInst*>(inst.get())->clearIncoming();
+        }
+    }
+}
+
 void IRBasicBlock::addInstruction(std::shared_ptr<IRInstruction> inst) {
     if (inst) {
         inst->setParent(this);
+        if (m_parent) {
+            if (inst->getOpcode() == IROpcode::Phi) {
+                m_parent->trackPhi(std::static_pointer_cast<PhiInst>(inst));
+            }
+            m_parent->invalidateDefUse();
+        }
         m_instructions.push_back(std::move(inst));
-        if (m_parent) m_parent->invalidateDefUse();
     }
 }
 
@@ -18,12 +31,17 @@ void IRBasicBlock::appendInstruction(std::shared_ptr<IRInstruction> inst) {
 void IRBasicBlock::insertInstruction(size_t index, std::shared_ptr<IRInstruction> inst) {
     if (!inst) return;
     inst->setParent(this);
+    if (m_parent) {
+        if (inst->getOpcode() == IROpcode::Phi) {
+            m_parent->trackPhi(std::static_pointer_cast<PhiInst>(inst));
+        }
+        m_parent->invalidateDefUse();
+    }
     if (index >= m_instructions.size()) {
         m_instructions.push_back(std::move(inst));
     } else {
         m_instructions.insert(m_instructions.begin() + index, std::move(inst));
     }
-    if (m_parent) m_parent->invalidateDefUse();
 }
 
 void IRBasicBlock::replaceInstruction(size_t index, std::shared_ptr<IRInstruction> inst) {

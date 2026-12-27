@@ -51,12 +51,16 @@ public:
     [[nodiscard]] size_t getUseCount(const IRValue* val) const;
     [[nodiscard]] bool hasSingleUse(const IRValue* val) const;
     bool replaceAllUsesWith(const IRValue* oldVal, const std::shared_ptr<IRValue>& newVal);
+    void trackPhi(const std::shared_ptr<PhiInst>& phi) {
+        if (phi) m_trackedPhis.push_back(phi);
+    }
 
 private:
     std::string m_name;
     std::shared_ptr<Type> m_returnType;
     std::vector<std::shared_ptr<IRParameter>> m_parameters;
     std::vector<std::unique_ptr<IRBasicBlock>> m_blocks;
+    std::vector<std::weak_ptr<PhiInst>> m_trackedPhis;
     size_t m_blockCounter = 0;
     SourceLocation m_loc;
     bool m_isInternal = false;
