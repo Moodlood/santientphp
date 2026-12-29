@@ -5,6 +5,7 @@
 #include "compiler/lint/LintEngine.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -277,7 +278,8 @@ std::vector<RecoveredSymbol> scanSymbolsRecovery(const std::string& uri, const s
     std::vector<RecoveredSymbol> syms;
     std::unordered_set<std::string> seen;
     SourceManager sm;
-    uint32_t fid = sm.addSource(uri, text);
+    std::string sourcePath = (uri.rfind("file://", 0) == 0) ? uriToFilesystemPath(uri).string() : uri;
+    uint32_t fid = sm.addSource(sourcePath, text);
     DiagnosticEmitter emitter(sm, nullptr);
     Lexer lexer(fid, sm, &emitter);
 
@@ -328,7 +330,8 @@ std::vector<RecoveredSymbol> scanSymbolsRecovery(const std::string& uri, const s
 std::vector<std::string> scanImportPathsRecovery(const std::string& uri, const std::string& text) {
     std::vector<std::string> paths;
     SourceManager sm;
-    uint32_t fid = sm.addSource(uri, text);
+    std::string sourcePath = (uri.rfind("file://", 0) == 0) ? uriToFilesystemPath(uri).string() : uri;
+    uint32_t fid = sm.addSource(sourcePath, text);
     DiagnosticEmitter emitter(sm, nullptr);
     Lexer lexer(fid, sm, &emitter);
     Token prev = lexer.nextToken();
@@ -880,6 +883,23 @@ std::vector<std::pair<std::string, std::string>> LspServer::collectWorkspaceDocu
             if (!baseDir.empty()) candidates.push_back(baseDir / rel);
             candidates.push_back(std::filesystem::path("stdlib") / rel);
             candidates.push_back(std::filesystem::path("stdlib/std") / rel);
+            {
+                std::filesystem::path cur = baseDir;
+                for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
+                    candidates.push_back(cur / "stdlib" / rel);
+                    candidates.push_back(cur / "stdlib/std" / rel);
+                    auto parent = cur.parent_path();
+                    if (parent == cur) break;
+                    cur = parent;
+                }
+            }
+            if (const char* sphHome = std::getenv("SPH_HOME")) {
+                if (*sphHome) {
+                    std::filesystem::path homePath(sphHome);
+                    candidates.push_back(homePath / "stdlib" / rel);
+                    candidates.push_back(homePath / "stdlib/std" / rel);
+                }
+            }
 
             // Also match open in-memory document ending with the imported filename
             for (const auto& [openUri, openState] : m_documents) {
@@ -1359,7 +1379,8 @@ std::shared_ptr<ProgramAST> LspServer::getOrParseProgram(const std::string& uri,
         return cit->second.program;
     }
     SourceManager sm;
-    uint32_t fid = sm.addSource(uri, text);
+    std::string sourcePath = (uri.rfind("file://", 0) == 0) ? uriToFilesystemPath(uri).string() : uri;
+    uint32_t fid = sm.addSource(sourcePath, text);
     DiagnosticEmitter emitter(sm, nullptr);
     Parser parser(fid, sm, &emitter);
     std::shared_ptr<ProgramAST> prog = parser.parseProgram();
@@ -1581,6 +1602,66 @@ JsonValue LspServer::handleCodeAction(const JsonValue& /*id*/, const JsonValue& 
                 }
             }
             actions.push_back(JsonValue(std::move(actionObj)));
+        } else if (code == "E0300" || diag["message"].asString().find("undefined") != std::string::npos) {
+            std::string msg = diag["message"].asString();
+            std::string sym;
+            size_t q1 = msg.find('\'');
+            if (q1 != std::string::npos) {
+                size_t q2 = msg.find('\'', q1 + 1);
+                if (q2 != std::string::npos && q2 > q1 + 1) {
+                    sym = msg.substr(q1 + 1, q2 - q1 - 1);
+                }
+            }
+            std::string modPath;
+            if (sym.rfind("crypto_", 0) == 0 || sym == "sha256" || sym == "hmac_sha256") {
+                modPath = "std/crypto.sph";
+            } else if (sym.rfind("json_", 0) == 0 || sym == "JsonDoc" || sym == "JsonNode") {
+                modPath = "std/json.sph";
+            } else if (sym.rfind("list_", 0) == 0 || sym.rfind("hash_map_", 0) == 0 || sym == "List" || sym == "HashMap") {
+                modPath = "std/collections.sph";
+            } else if (sym == "read_file" || sym == "write_file" || sym == "append_file" || sym == "file_exists") {
+                modPath = "std/fs.sph";
+            } else if (sym.rfind("tcp_", 0) == 0 || sym.rfind("http_", 0) == 0 || sym.rfind("ws_", 0) == 0) {
+                modPath = "std/net.sph";
+            }
+            if (!modPath.empty()) {
+                int insertLine = 0;
+                if (!docText.empty()) {
+                    std::istringstream iss(docText);
+                    std::string ln;
+                    int idx = 0;
+                    while (std::getline(iss, ln)) {
+                        std::string trimmed = ln;
+                        size_t first = trimmed.find_first_not_of(" \t\r");
+                        if (first != std::string::npos) trimmed = trimmed.substr(first);
+                        else trimmed.clear();
+                        if (trimmed.rfind("<?", 0) == 0 || trimmed.rfind("import ", 0) == 0) {
+                            insertLine = idx + 1;
+                        } else if (!trimmed.empty()) {
+                            break;
+                        }
+                        ++idx;
+                    }
+                }
+                std::string importStmt = "import \"" + modPath + "\";\n";
+                if (docText.find(modPath) == std::string::npos) {
+                    JsonValue insRange = JsonValue::Object{
+                        {"start", JsonValue::Object{{"line", JsonValue(insertLine)}, {"character", JsonValue(0)}}},
+                        {"end", JsonValue::Object{{"line", JsonValue(insertLine)}, {"character", JsonValue(0)}}}
+                    };
+                    actions.push_back(JsonValue::Object{
+                        {"title", JsonValue("Import '" + modPath + "'")},
+                        {"kind", JsonValue("quickfix")},
+                        {"edit", JsonValue::Object{
+                            {"changes", JsonValue::Object{
+                                {uri, JsonValue::Array{
+                                    JsonValue::Object{{"range", insRange}, {"newText", JsonValue(importStmt)}}
+                                }}
+                            }}
+                        }}
+                    });
+                }
+            }
         }
     }
     return JsonValue(std::move(actions));
@@ -1598,6 +1679,15 @@ JsonValue LspServer::handleInlayHint(const JsonValue& /*id*/, const JsonValue& p
     }
 
     std::unordered_map<std::string, std::string> fnReturnTypes;
+    for (const auto& [docUri, docSrc] : collectWorkspaceDocuments(uri)) {
+        auto wProg = getOrParseProgram(docUri, docSrc);
+        if (!wProg) continue;
+        for (const auto& fn : wProg->getFunctions()) {
+            if (fn && !fn->getReturnType().empty()) {
+                fnReturnTypes[fn->getName()] = fn->getReturnType();
+            }
+        }
+    }
     for (const auto& fn : prog->getFunctions()) {
         if (fn && !fn->getReturnType().empty()) {
             fnReturnTypes[fn->getName()] = fn->getReturnType();

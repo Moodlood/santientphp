@@ -1,4 +1,5 @@
 #include "Doctor.hpp"
+#include "compiler/config/IniConfig.hpp"
 #include "compiler/Version.hpp"
 #include <array>
 #include <cstdio>
@@ -343,23 +344,23 @@ std::vector<ToolchainCheck> Doctor::runChecks() const {
         });
     }
 
-    // 7b. SantientPHP Standard Library
+    // 7b. SantientPHP Standard Library (prefer active workspace stdlib first)
     bool hasStdlib = false;
     std::filesystem::path foundStdlibPath;
-    for (const auto& root : searchRoots) {
-        if (std::filesystem::exists(root / "stdlib" / "core.sph", ec)) {
-            hasStdlib = true;
-            foundStdlibPath = root / "stdlib";
-            break;
-        }
+    if (std::filesystem::exists("stdlib/core.sph", ec)) {
+        hasStdlib = true;
+        foundStdlibPath = "stdlib";
+    } else if (std::filesystem::exists("../stdlib/core.sph", ec)) {
+        hasStdlib = true;
+        foundStdlibPath = "../stdlib";
     }
     if (!hasStdlib) {
-        if (std::filesystem::exists("stdlib/core.sph", ec)) {
-            hasStdlib = true;
-            foundStdlibPath = "stdlib";
-        } else if (std::filesystem::exists("../stdlib/core.sph", ec)) {
-            hasStdlib = true;
-            foundStdlibPath = "../stdlib";
+        for (const auto& root : searchRoots) {
+            if (std::filesystem::exists(root / "stdlib" / "core.sph", ec)) {
+                hasStdlib = true;
+                foundStdlibPath = root / "stdlib";
+                break;
+            }
         }
     }
 
@@ -370,6 +371,37 @@ std::vector<ToolchainCheck> Doctor::runChecks() const {
     } else {
         checks.push_back(ToolchainCheck{
             "Stdlib", "SantientPHP Standard Library (stdlib/)", "Missing standard library (core.sph not found)", false, false
+        });
+    }
+
+    // 7c. SantientPHP Configuration File (sph.ini)
+    if (auto iniPath = IniConfig::discoverDefaultPath(getProcessExecutableDir())) {
+        std::string iniErr;
+        if (auto iniCfg = IniConfig::loadFromFile(*iniPath, &iniErr)) {
+            std::ostringstream detail;
+            detail << iniPath->lexically_normal().string();
+            if (iniCfg->memoryLimitBytes) {
+                if (*iniCfg->memoryLimitBytes <= 0) {
+                    detail << " (memory_limit=unlimited";
+                } else {
+                    detail << " (memory_limit=" << (*iniCfg->memoryLimitBytes / (1024LL * 1024LL)) << "M";
+                }
+                if (iniCfg->defaultOptimization) {
+                    detail << ", default_opt=" << optimizationLevelToString(*iniCfg->defaultOptimization);
+                }
+                detail << ")";
+            }
+            checks.push_back(ToolchainCheck{
+                "Config", "Configuration File (sph.ini)", detail.str(), true, true
+            });
+        } else {
+            checks.push_back(ToolchainCheck{
+                "Config", "Configuration File (sph.ini)", "Parse error: " + iniErr, false, true
+            });
+        }
+    } else {
+        checks.push_back(ToolchainCheck{
+            "Config", "Configuration File (sph.ini)", "Using built-in compiler defaults (no sph.ini found)", true, true
         });
     }
 

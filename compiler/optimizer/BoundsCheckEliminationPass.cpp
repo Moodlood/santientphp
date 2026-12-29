@@ -295,8 +295,8 @@ struct CheckKeyHash {
 bool BoundsCheckEliminationPass::runOnFunction(IRFunction& fn) {
     if (fn.getBlocks().size() < 2) return false;
 
-    DominatorTree dt(fn);
-    auto loops = findNaturalLoops(fn, dt);
+    const DominatorTree& dt = getCachedDominatorTree(fn);
+    const auto& loops = getCachedNaturalLoops(fn);
 
     std::vector<BoundsCheckInfo> checks;
     for (const auto& bb : fn.getBlocks()) {

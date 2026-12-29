@@ -286,5 +286,74 @@ std::vector<NaturalLoop> findNaturalLoops(const IRFunction& fn, const DominatorT
     return loops;
 }
 
+namespace {
+
+uint64_t computeCfgFingerprint(const IRFunction& fn) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uintptr_t v) noexcept {
+        h ^= static_cast<uint64_t>(v);
+        h *= 1099511628211ULL;
+    };
+    mix(reinterpret_cast<uintptr_t>(&fn));
+    mix(fn.getBlocks().size());
+    for (const auto& bb : fn.getBlocks()) {
+        mix(reinterpret_cast<uintptr_t>(bb.get()));
+        if (!bb) continue;
+        const auto* term = bb->getTerminator();
+        mix(reinterpret_cast<uintptr_t>(term));
+        if (!term) continue;
+        mix(static_cast<uintptr_t>(term->getOpcode()));
+        if (term->getOpcode() == IROpcode::Br) {
+            mix(reinterpret_cast<uintptr_t>(static_cast<const BranchInst*>(term)->getTarget()));
+        } else if (term->getOpcode() == IROpcode::CondBr) {
+            const auto* cb = static_cast<const CondBranchInst*>(term);
+            mix(reinterpret_cast<uintptr_t>(cb->getTrueTarget()));
+            mix(reinterpret_cast<uintptr_t>(cb->getFalseTarget()));
+        }
+    }
+    return h;
+}
+
+struct CachedDomState {
+    const IRFunction* fn = nullptr;
+    uint64_t cfgHash = 0;
+    std::unique_ptr<DominatorTree> dom;
+    bool loopsValid = false;
+    std::vector<NaturalLoop> loops;
+};
+
+thread_local CachedDomState t_domCache;
+
+} // namespace
+
+const DominatorTree& getCachedDominatorTree(const IRFunction& fn) {
+    uint64_t fp = computeCfgFingerprint(fn);
+    if (t_domCache.fn != &fn || t_domCache.cfgHash != fp || !t_domCache.dom) {
+        t_domCache.fn = &fn;
+        t_domCache.cfgHash = fp;
+        t_domCache.dom = std::make_unique<DominatorTree>(fn);
+        t_domCache.loopsValid = false;
+        t_domCache.loops.clear();
+    }
+    return *t_domCache.dom;
+}
+
+const std::vector<NaturalLoop>& getCachedNaturalLoops(const IRFunction& fn) {
+    const DominatorTree& dt = getCachedDominatorTree(fn);
+    if (!t_domCache.loopsValid) {
+        t_domCache.loops = findNaturalLoops(fn, dt);
+        t_domCache.loopsValid = true;
+    }
+    return t_domCache.loops;
+}
+
+void clearCachedDominance() noexcept {
+    t_domCache.fn = nullptr;
+    t_domCache.cfgHash = 0;
+    t_domCache.dom.reset();
+    t_domCache.loopsValid = false;
+    t_domCache.loops.clear();
+}
+
 } // namespace sph
 

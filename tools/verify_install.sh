@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# SantientPHP Clean Install, v0.3.1 Upgrade, and Uninstall Verification (POSIX)
+# SantientPHP Clean Install, v0.3.3 Upgrade, and Uninstall Verification (POSIX)
 # ==============================================================================
 
 set -euo pipefail
@@ -38,14 +38,14 @@ install_into_prefix() {
 
 echo "==> 1. Clean install into ${PREFIX_DIR}"
 install_into_prefix
-"${PREFIX_DIR}/bin/sphc" --version | grep -q "0\.3\.2"
+"${PREFIX_DIR}/bin/sphc" --version | grep -q "0\.3\.4"
 "${PREFIX_DIR}/bin/sphc" build -O2 "${PREFIX_DIR}/share/santientphp/examples/hello.sph" -o "${SANDBOX}/hello_out"
 "${SANDBOX}/hello_out" >/dev/null
 
-echo "==> 2. Upgrade simulation from v0.3.1 -> v0.3.2"
-echo "0.3.1" > "${PREFIX_DIR}/share/santientphp/VERSION_MARKER"
+echo "==> 2. Upgrade simulation from v0.3.3 -> v0.3.4"
+echo "0.3.3" > "${PREFIX_DIR}/share/santientphp/VERSION_MARKER"
 install_into_prefix
-"${PREFIX_DIR}/bin/sphc" --version | grep -q "0\.3\.2"
+"${PREFIX_DIR}/bin/sphc" --version | grep -q "0\.3\.4"
 
 echo "==> 3. Clean uninstallation check"
 for bin in sphc sph santientphp sph_tests; do

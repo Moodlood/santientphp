@@ -179,6 +179,8 @@ endif() # NOT EMSCRIPTEN
 add_library(sphc_core STATIC
     compiler/common/Process.hpp
     compiler/common/Process.cpp
+    compiler/config/IniConfig.hpp
+    compiler/config/IniConfig.cpp
     compiler/source/SourceLocation.hpp
     compiler/source/SourceManager.hpp
     compiler/source/SourceManager.cpp
@@ -409,6 +411,7 @@ add_executable(sph_tests
     tests/package/test_package.cpp
     tests/lsp/test_lsp.cpp
     tests/lsp/test_lsp_v032.cpp
+    tests/lsp/test_lsp_v034.cpp
     tests/doctor/test_doctor.cpp
     tests/stdlib/test_stdlib.cpp
     tests/gui/test_gui.cpp
@@ -437,12 +440,15 @@ add_executable(sph_tests
     tests/runtime/test_allocator_v03.cpp
     tests/runtime/test_allocator_v032.cpp
     tests/runtime/test_allocator_v033.cpp
+    tests/runtime/test_config_memlimit_v034.cpp
     tests/security/test_process_and_net_security.cpp
     tests/security/test_security_adversarial_v032.cpp
     tests/security/test_security_v033.cpp
+    tests/security/test_security_v034.cpp
     tests/optimizer/test_v03_optimizations.cpp
     tests/optimizer/test_v032_optimizer_ir.cpp
     tests/optimizer/test_v033_optimizations.cpp
+    tests/optimizer/test_v034_optimizations.cpp
     tests/cache/test_incremental_cache.cpp
     tests/tooling/test_lint_profile_dap.cpp
     tests/profiler/test_profiler_v032.cpp

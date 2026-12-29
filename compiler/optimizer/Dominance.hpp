@@ -24,6 +24,11 @@ struct NaturalLoop {
 // Discover natural loops (merged by loop header) using the DominatorTree
 std::vector<NaturalLoop> findNaturalLoops(const IRFunction& fn, const DominatorTree& dt);
 
+// Self-verifying thread-local CFG dominance & natural loop cache across non-CFG-mutating passes
+const DominatorTree& getCachedDominatorTree(const IRFunction& fn);
+const std::vector<NaturalLoop>& getCachedNaturalLoops(const IRFunction& fn);
+void clearCachedDominance() noexcept;
+
 class DominatorTree {
 public:
     explicit DominatorTree(const IRFunction& fn);

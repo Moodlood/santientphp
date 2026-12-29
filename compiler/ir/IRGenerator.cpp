@@ -180,6 +180,9 @@ void IRGenerator::emitDropForValue(std::shared_ptr<IRValue> valOrSlot, const std
     }
     if (type->isClass()) {
         auto ct = std::static_pointer_cast<ClassType>(type);
+        if (auto it = m_types.find(ct->getName()); it != m_types.end() && it->second && it->second->isClass()) {
+            ct = std::static_pointer_cast<ClassType>(it->second);
+        }
         if (ct->findMethod("drop")) {
             emitInst(std::make_shared<CallInst>(ct->getName() + "_drop", std::vector<std::shared_ptr<IRValue>>{valOrSlot}, Type::getVoid(), nextTemp()));
         } else if (ct->findMethod("__destruct")) {
@@ -6265,7 +6268,14 @@ void IRGenerator::visit(MethodCallExpr& node) {
                 st = std::static_pointer_cast<StructType>(pt);
             }
         }
-        bool hasMethod = st && st->isClass() && std::static_pointer_cast<ClassType>(st)->findMethod(node.getMethodName()) != nullptr;
+        bool hasMethod = false;
+        if (st && st->isClass()) {
+            auto ct = std::static_pointer_cast<ClassType>(st);
+            if (auto it = m_types.find(ct->getName()); it != m_types.end() && it->second && it->second->isClass()) {
+                ct = std::static_pointer_cast<ClassType>(it->second);
+            }
+            hasMethod = ct->findMethod(node.getMethodName()) != nullptr;
+        }
         if (st && !hasMethod) {
             if (const auto* member = st->findMember(node.getMethodName())) {
                 int fieldIdx = st->getMemberIndex(node.getMethodName());
@@ -6312,8 +6322,15 @@ void IRGenerator::visit(MethodCallExpr& node) {
     bool isUserMethod = false;
     std::string atomicClassName = "";
     bool isPromise = false;
+    auto resolveCanonicalClass = [&](const std::shared_ptr<ClassType>& ct) -> std::shared_ptr<ClassType> {
+        if (!ct) return nullptr;
+        if (auto it = m_types.find(ct->getName()); it != m_types.end() && it->second && it->second->isClass()) {
+            return std::static_pointer_cast<ClassType>(it->second);
+        }
+        return ct;
+    };
     if (recvVal->getType()->isClass()) {
-        auto ct = std::static_pointer_cast<ClassType>(recvVal->getType());
+        auto ct = resolveCanonicalClass(std::static_pointer_cast<ClassType>(recvVal->getType()));
         if (ct->getName() == "AtomicI32" || ct->getName() == "AtomicI64" || ct->getName() == "AtomicBool") {
             atomicClassName = ct->getName();
         } else if (ct->getName() == "Promise") {
@@ -6324,7 +6341,7 @@ void IRGenerator::visit(MethodCallExpr& node) {
     } else if (recvVal->getType()->isPointer()) {
         auto pt = std::static_pointer_cast<PointerType>(recvVal->getType());
         if (pt->getPointeeType() && pt->getPointeeType()->isClass()) {
-            auto ct = std::static_pointer_cast<ClassType>(pt->getPointeeType());
+            auto ct = resolveCanonicalClass(std::static_pointer_cast<ClassType>(pt->getPointeeType()));
             if (ct->getName() == "AtomicI32" || ct->getName() == "AtomicI64" || ct->getName() == "AtomicBool") {
                 atomicClassName = ct->getName();
             } else if (ct->getName() == "Promise") {
@@ -6759,8 +6776,23 @@ void IRGenerator::visit(MethodCallExpr& node) {
     std::vector<std::shared_ptr<IRValue>> args;
     args.push_back(recvVal);
 
-    auto methodInfo = classType->findMethod(node.getMethodName());
-    auto returnType = methodInfo ? methodInfo->returnType : Type::getVoid();
+    auto canonicalClass = resolveCanonicalClass(classType);
+    const ClassMethodInfo* methodInfo = canonicalClass ? canonicalClass->findMethod(node.getMethodName()) : nullptr;
+    if (!methodInfo && classType) {
+        methodInfo = classType->findMethod(node.getMethodName());
+    }
+    std::shared_ptr<Type> returnType = methodInfo ? methodInfo->returnType : nullptr;
+    if (!returnType && m_module) {
+        if (auto* irFn = m_module->getFunction(mangledName)) {
+            returnType = irFn->getReturnType();
+        }
+    }
+    if (!returnType && node.getInferredType()) {
+        returnType = node.getInferredType();
+    }
+    if (!returnType) {
+        returnType = Type::getVoid();
+    }
 
     for (size_t i = 0; i < node.getArgs().size(); ++i) {
         node.getArgs()[i]->accept(*this);

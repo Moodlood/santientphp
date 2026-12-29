@@ -3,217 +3,217 @@
     "os": "Windows-10-10.0.19045-SP0",
     "machine": "AMD64",
     "cpu_count": 4,
-    "sphc_version": "0.3.2",
+    "sphc_version": "0.3.4",
     "gcc": "gcc (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r5) 15.2.0",
-    "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "rustc": null,
     "go": "go version go1.27.4 windows/amd64",
     "php": "PHP 8.2.12 (cli) (built: Oct 24 2023 21:15:15) (ZTS Visual C++ 2019 x64)",
     "warmup": 2,
     "iterations": 5
   },
   "compiler_throughput": {
-    "large_file_O2_cold_ms": 1817.81,
-    "multimod_O2_cold_ms": 1370.82,
-    "multimod_O2_warm_ms": 770.86
+    "large_file_O2_cold_ms": 1428.9,
+    "multimod_O2_cold_ms": 1573.6,
+    "multimod_O2_warm_ms": 835.34
   },
   "benchmarks": [
     {
       "name": "Fibonacci (N=35)",
       "category": "CPU / Deep Recursion",
       "sphc": {
-        "compile_ms": 792.08,
-        "bin_size_kb": 486.0,
+        "compile_ms": 570.21,
+        "bin_size_kb": 94.5,
         "total_allocs": 0,
-        "exec_ms": 145.65,
-        "min_ms": 111.0,
-        "mean_ms": 137.4
+        "exec_ms": 113.68,
+        "min_ms": 98.38,
+        "mean_ms": 109.99
       },
       "gcc": {
-        "compile_ms": 969.89,
+        "compile_ms": 801.79,
         "bin_size_kb": 19.0,
-        "exec_ms": 66.97,
-        "min_ms": 50.38,
-        "mean_ms": 64.79
+        "exec_ms": 61.37,
+        "min_ms": 60.87,
+        "mean_ms": 66.2
       },
       "rust": {
-        "compile_ms": 2357.7,
+        "compile_ms": 8592.42,
         "bin_size_kb": 4946.0,
-        "exec_ms": 78.61,
-        "min_ms": 66.72,
-        "mean_ms": 77.08
+        "exec_ms": 80.55,
+        "min_ms": 72.59,
+        "mean_ms": 79.49
       },
       "go": {
-        "compile_ms": 11195.68,
+        "compile_ms": 20054.0,
         "bin_size_kb": 2436.0,
-        "exec_ms": 87.44,
-        "min_ms": 85.82,
-        "mean_ms": 87.36
+        "exec_ms": 150.62,
+        "min_ms": 115.51,
+        "mean_ms": 143.87
       },
       "php": {
         "type": "interpreted",
-        "exec_ms": 4591.4,
-        "min_ms": 4290.77,
-        "mean_ms": 5036.72
+        "exec_ms": 6700.54,
+        "min_ms": 4673.12,
+        "mean_ms": 6222.23
       },
       "php_jit": {
         "type": "JIT (opcache.jit=1255)",
-        "exec_ms": 4579.78,
-        "min_ms": 4368.16,
-        "mean_ms": 4970.03
+        "exec_ms": 3865.02,
+        "min_ms": 3620.64,
+        "mean_ms": 3884.49
       }
     },
     {
       "name": "Matrix Multi (200x200)",
       "category": "Arithmetic & Loops",
       "sphc": {
-        "compile_ms": 655.44,
-        "bin_size_kb": 486.5,
+        "compile_ms": 724.12,
+        "bin_size_kb": 95.0,
         "total_allocs": 0,
-        "exec_ms": 42.17,
-        "min_ms": 39.8,
-        "mean_ms": 42.29
+        "exec_ms": 53.11,
+        "min_ms": 51.76,
+        "mean_ms": 53.56
       },
       "gcc": {
-        "compile_ms": 682.96,
+        "compile_ms": 1050.51,
         "bin_size_kb": 18.5,
-        "exec_ms": 14.28,
-        "min_ms": 13.35,
-        "mean_ms": 14.37
+        "exec_ms": 16.29,
+        "min_ms": 15.86,
+        "mean_ms": 17.83
       },
       "rust": {
-        "compile_ms": 1217.37,
+        "compile_ms": 1670.05,
         "bin_size_kb": 4946.0,
-        "exec_ms": 17.96,
-        "min_ms": 17.65,
-        "mean_ms": 17.97
+        "exec_ms": 20.13,
+        "min_ms": 18.8,
+        "mean_ms": 20.21
       },
       "go": {
-        "compile_ms": 1855.05,
+        "compile_ms": 2276.17,
         "bin_size_kb": 2435.5,
-        "exec_ms": 26.78,
-        "min_ms": 25.56,
-        "mean_ms": 27.46
+        "exec_ms": 27.57,
+        "min_ms": 24.55,
+        "mean_ms": 27.58
       },
       "php": {
         "type": "interpreted",
-        "exec_ms": 1022.72,
-        "min_ms": 816.58,
-        "mean_ms": 996.99
+        "exec_ms": 689.15,
+        "min_ms": 640.95,
+        "mean_ms": 672.32
       },
       "php_jit": {
         "type": "JIT (opcache.jit=1255)",
-        "exec_ms": 1067.4,
-        "min_ms": 941.64,
-        "mean_ms": 1087.62
+        "exec_ms": 957.39,
+        "min_ms": 945.11,
+        "mean_ms": 978.82
       }
     },
     {
       "name": "String Concat (50k)",
       "category": "String Manipulation",
       "sphc": {
-        "compile_ms": 944.67,
-        "bin_size_kb": 486.0,
+        "compile_ms": 666.42,
+        "bin_size_kb": 94.5,
         "total_allocs": 11,
-        "exec_ms": 48.46,
-        "min_ms": 47.1,
-        "mean_ms": 49.87
+        "exec_ms": 52.85,
+        "min_ms": 46.55,
+        "mean_ms": 54.36
       },
       "gcc": {
-        "compile_ms": 762.99,
+        "compile_ms": 901.72,
         "bin_size_kb": 18.5,
-        "exec_ms": 15.41,
-        "min_ms": 13.97,
-        "mean_ms": 15.23
+        "exec_ms": 18.05,
+        "min_ms": 15.9,
+        "mean_ms": 18.15
       },
       "rust": {
-        "compile_ms": 1287.06,
+        "compile_ms": 1647.17,
         "bin_size_kb": 4946.8,
-        "exec_ms": 17.88,
-        "min_ms": 16.83,
-        "mean_ms": 18.09
+        "exec_ms": 20.25,
+        "min_ms": 17.95,
+        "mean_ms": 19.91
       },
       "go": {
-        "compile_ms": 1841.64,
+        "compile_ms": 2169.78,
         "bin_size_kb": 2437.5,
-        "exec_ms": 18.55,
-        "min_ms": 17.55,
-        "mean_ms": 19.01
+        "exec_ms": 26.61,
+        "min_ms": 24.01,
+        "mean_ms": 26.83
       },
       "php": {
         "type": "interpreted",
-        "exec_ms": 133.18,
-        "min_ms": 130.18,
-        "mean_ms": 135.62
+        "exec_ms": 177.22,
+        "min_ms": 173.62,
+        "mean_ms": 179.36
       },
       "php_jit": {
         "type": "JIT (opcache.jit=1255)",
-        "exec_ms": 136.33,
-        "min_ms": 130.72,
-        "mean_ms": 135.72
+        "exec_ms": 173.86,
+        "min_ms": 172.43,
+        "mean_ms": 177.36
       }
     },
     {
       "name": "Heap Alloc (EA 1M)",
       "category": "Allocator & EA Stack",
       "sphc": {
-        "compile_ms": 581.18,
-        "bin_size_kb": 486.0,
+        "compile_ms": 720.61,
+        "bin_size_kb": 94.5,
         "total_allocs": 0,
-        "exec_ms": 39.2,
-        "min_ms": 35.83,
-        "mean_ms": 38.18
+        "exec_ms": 45.2,
+        "min_ms": 44.19,
+        "mean_ms": 46.25
       },
       "gcc": {
-        "compile_ms": 839.59,
+        "compile_ms": 842.15,
         "bin_size_kb": 18.5,
-        "exec_ms": 14.36,
-        "min_ms": 14.2,
-        "mean_ms": 14.39
+        "exec_ms": 28.66,
+        "min_ms": 19.18,
+        "mean_ms": 28.7
       },
       "rust": {
-        "compile_ms": 1230.32,
+        "compile_ms": 1586.23,
         "bin_size_kb": 4946.0,
-        "exec_ms": 19.97,
-        "min_ms": 18.86,
-        "mean_ms": 19.81
+        "exec_ms": 22.15,
+        "min_ms": 21.24,
+        "mean_ms": 22.75
       },
       "go": {
-        "compile_ms": 1612.44,
+        "compile_ms": 1876.86,
         "bin_size_kb": 2436.0,
-        "exec_ms": 18.16,
-        "min_ms": 16.99,
-        "mean_ms": 18.11
+        "exec_ms": 20.14,
+        "min_ms": 18.58,
+        "mean_ms": 20.31
       },
       "php": {
         "type": "interpreted",
-        "exec_ms": 500.65,
-        "min_ms": 426.61,
-        "mean_ms": 516.94
+        "exec_ms": 427.11,
+        "min_ms": 390.88,
+        "mean_ms": 453.1
       },
       "php_jit": {
         "type": "JIT (opcache.jit=1255)",
-        "exec_ms": 526.3,
-        "min_ms": 475.74,
-        "mean_ms": 527.96
+        "exec_ms": 584.25,
+        "min_ms": 446.55,
+        "mean_ms": 562.78
       }
     },
     {
       "name": "Heap Alloc (Live 1M)",
       "category": "Slab Allocator Path",
       "sphc": {
-        "compile_ms": 716.74,
-        "bin_size_kb": 486.0,
+        "compile_ms": 614.95,
+        "bin_size_kb": 94.5,
         "total_allocs": 1000000,
-        "exec_ms": 489.89,
-        "min_ms": 480.92,
-        "mean_ms": 525.68
+        "exec_ms": 186.82,
+        "min_ms": 185.0,
+        "mean_ms": 192.32
       },
       "gcc": {
-        "compile_ms": 654.01,
+        "compile_ms": 782.66,
         "bin_size_kb": 18.0,
-        "exec_ms": 144.55,
-        "min_ms": 121.45,
-        "mean_ms": 140.26
+        "exec_ms": 115.84,
+        "min_ms": 111.78,
+        "mean_ms": 117.8
       },
       "rust": {},
       "go": {},
@@ -223,19 +223,19 @@
       "name": "Deep Calls (24x500k)",
       "category": "Call Overhead",
       "sphc": {
-        "compile_ms": 921.45,
-        "bin_size_kb": 486.0,
+        "compile_ms": 602.31,
+        "bin_size_kb": 94.5,
         "total_allocs": 0,
-        "exec_ms": 86.62,
-        "min_ms": 84.92,
-        "mean_ms": 87.48
+        "exec_ms": 86.93,
+        "min_ms": 76.04,
+        "mean_ms": 85.49
       },
       "gcc": {
-        "compile_ms": 774.94,
+        "compile_ms": 758.42,
         "bin_size_kb": 18.0,
-        "exec_ms": 26.56,
-        "min_ms": 23.46,
-        "mean_ms": 26.45
+        "exec_ms": 24.25,
+        "min_ms": 23.87,
+        "mean_ms": 24.37
       },
       "rust": {},
       "go": {},
@@ -245,19 +245,19 @@
       "name": "Collections (List 100k)",
       "category": "Dynamic Collections",
       "sphc": {
-        "compile_ms": 7878.32,
-        "bin_size_kb": 495.0,
+        "compile_ms": 706.32,
+        "bin_size_kb": 95.0,
         "total_allocs": 17,
-        "exec_ms": 41.33,
-        "min_ms": 39.68,
-        "mean_ms": 41.99
+        "exec_ms": 48.16,
+        "min_ms": 42.09,
+        "mean_ms": 47.34
       },
       "gcc": {
-        "compile_ms": 704.65,
+        "compile_ms": 785.5,
         "bin_size_kb": 18.5,
-        "exec_ms": 15.64,
-        "min_ms": 15.0,
-        "mean_ms": 16.03
+        "exec_ms": 17.82,
+        "min_ms": 17.06,
+        "mean_ms": 18.51
       },
       "rust": {},
       "go": {},
@@ -267,19 +267,19 @@
       "name": "HashMap (20k ops)",
       "category": "Hash Table Lookups",
       "sphc": {
-        "compile_ms": 6566.07,
-        "bin_size_kb": 498.0,
+        "compile_ms": 810.09,
+        "bin_size_kb": 98.5,
         "total_allocs": 36,
-        "exec_ms": 43.85,
-        "min_ms": 41.08,
-        "mean_ms": 44.05
+        "exec_ms": 50.92,
+        "min_ms": 49.92,
+        "mean_ms": 51.95
       },
       "gcc": {
-        "compile_ms": 782.35,
+        "compile_ms": 804.11,
         "bin_size_kb": 19.0,
-        "exec_ms": 16.79,
-        "min_ms": 15.2,
-        "mean_ms": 16.46
+        "exec_ms": 19.97,
+        "min_ms": 18.85,
+        "mean_ms": 19.89
       },
       "rust": {},
       "go": {},
@@ -289,19 +289,19 @@
       "name": "File I/O (200 ops)",
       "category": "Filesystem I/O",
       "sphc": {
-        "compile_ms": 830.28,
-        "bin_size_kb": 487.5,
+        "compile_ms": 757.01,
+        "bin_size_kb": 95.5,
         "total_allocs": 0,
-        "exec_ms": 655.41,
-        "min_ms": 638.76,
-        "mean_ms": 699.99
+        "exec_ms": 832.11,
+        "min_ms": 819.37,
+        "mean_ms": 840.04
       },
       "gcc": {
-        "compile_ms": 887.87,
+        "compile_ms": 1162.95,
         "bin_size_kb": 18.5,
-        "exec_ms": 704.47,
-        "min_ms": 632.71,
-        "mean_ms": 705.38
+        "exec_ms": 966.02,
+        "min_ms": 785.82,
+        "mean_ms": 914.46
       },
       "rust": {},
       "go": {},
@@ -311,12 +311,12 @@
       "name": "JSON Serde (5k ops)",
       "category": "JSON Parse & Stringify",
       "sphc": {
-        "compile_ms": 26283.02,
-        "bin_size_kb": 559.5,
-        "total_allocs": 140000,
-        "exec_ms": 186.23,
-        "min_ms": 146.46,
-        "mean_ms": 177.63
+        "compile_ms": 5021.43,
+        "bin_size_kb": 118.0,
+        "total_allocs": 30000,
+        "exec_ms": 151.78,
+        "min_ms": 133.06,
+        "mean_ms": 176.77
       },
       "gcc": {},
       "rust": {},
@@ -327,12 +327,12 @@
       "name": "Async Sched (500 fibers)",
       "category": "Coroutine Scheduler",
       "sphc": {
-        "compile_ms": 862.99,
-        "bin_size_kb": 495.5,
+        "compile_ms": 1089.0,
+        "bin_size_kb": 101.5,
         "total_allocs": 0,
-        "exec_ms": 50.36,
-        "min_ms": 47.15,
-        "mean_ms": 49.76
+        "exec_ms": 172.27,
+        "min_ms": 128.8,
+        "mean_ms": 172.73
       },
       "gcc": {},
       "rust": {},
@@ -343,12 +343,12 @@
       "name": "Threads (4x50k atomic)",
       "category": "Threads & Atomics",
       "sphc": {
-        "compile_ms": 611.47,
-        "bin_size_kb": 496.0,
+        "compile_ms": 1809.18,
+        "bin_size_kb": 102.0,
         "total_allocs": 0,
-        "exec_ms": 44.0,
-        "min_ms": 40.33,
-        "mean_ms": 43.74
+        "exec_ms": 97.88,
+        "min_ms": 95.02,
+        "mean_ms": 104.51
       },
       "gcc": {},
       "rust": {},
@@ -359,19 +359,19 @@
       "name": "SIMD f32x4 (2M)",
       "category": "Vectorized SIMD",
       "sphc": {
-        "compile_ms": 634.07,
-        "bin_size_kb": 486.5,
+        "compile_ms": 888.52,
+        "bin_size_kb": 95.0,
         "total_allocs": 0,
-        "exec_ms": 68.5,
-        "min_ms": 61.65,
-        "mean_ms": 69.38
+        "exec_ms": 68.42,
+        "min_ms": 65.08,
+        "mean_ms": 83.88
       },
       "gcc": {
-        "compile_ms": 715.7,
+        "compile_ms": 1055.27,
         "bin_size_kb": 18.0,
-        "exec_ms": 18.44,
-        "min_ms": 17.87,
-        "mean_ms": 19.09
+        "exec_ms": 23.87,
+        "min_ms": 20.32,
+        "mean_ms": 24.87
       },
       "rust": {},
       "go": {},

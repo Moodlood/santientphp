@@ -26,14 +26,13 @@ bool isValueDefinedOutsideLoop(const IRValue* val, const std::unordered_set<IRBa
 } // namespace
 
 bool LoopInvariantCodeMotionPass::runOnFunction(IRFunction& fn) {
-    DominatorTree dt(fn);
-    auto loops = findNaturalLoops(fn, dt);
+    const auto& loops = getCachedNaturalLoops(fn);
     if (loops.empty()) return false;
 
     bool anyChanged = false;
 
     for (size_t lIdx = 0; lIdx < loops.size(); ++lIdx) {
-        auto& loop = loops[lIdx];
+        const auto& loop = loops[lIdx];
         if (!loop.preheader || !loop.header) continue;
 
         std::vector<std::shared_ptr<IRInstruction>> invariantInsts;

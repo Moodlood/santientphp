@@ -2,6 +2,7 @@
 #include "compiler/cache/IncrementalCache.hpp"
 #include "compiler/codegen/Linker.hpp"
 #include "compiler/common/Process.hpp"
+#include "compiler/config/IniConfig.hpp"
 #include "compiler/dap/DapServer.hpp"
 #include "compiler/lint/LintEngine.hpp"
 #include "compiler/profiler/CompileProfiler.hpp"
@@ -48,6 +49,50 @@
 #endif
 
 namespace {
+
+struct ActiveRuntimeDefaults {
+    bool colorDiagnostics = false;
+    bool showSourceContext = true;
+    int64_t memoryLimitBytes = 0;
+    int64_t arenaInitialBytes = 0;
+};
+
+static ActiveRuntimeDefaults g_runtimeDefaults;
+
+static void applyEmitterDefaults(sph::DiagnosticEmitter& emitter) {
+    emitter.setColorEnabled(g_runtimeDefaults.colorDiagnostics);
+    emitter.setShowSourceContext(g_runtimeDefaults.showSourceContext);
+}
+
+static void injectRuntimeLimits(sph::IRModule& module) {
+    if (g_runtimeDefaults.memoryLimitBytes <= 0 && g_runtimeDefaults.arenaInitialBytes <= 0) {
+        return;
+    }
+    sph::IRFunction* mainFn = module.getFunction("main");
+    if (!mainFn || mainFn->isDeclaration() || mainFn->getBlocks().empty()) {
+        return;
+    }
+    auto& entryBb = mainFn->getBlocks().front();
+    if (!entryBb) return;
+    auto& entryInsts = entryBb->getInstructions();
+    size_t insertPos = 0;
+    while (insertPos < entryInsts.size() &&
+           entryInsts[insertPos] &&
+           entryInsts[insertPos]->getOpcode() == sph::IROpcode::Alloca) {
+        ++insertPos;
+    }
+    auto cfgCall = std::make_shared<sph::CallInst>(
+        "sph_runtime_configure_limits",
+        std::vector<std::shared_ptr<sph::IRValue>>{
+            sph::ConstantInt::get(g_runtimeDefaults.memoryLimitBytes, sph::Type::getI64()),
+            sph::ConstantInt::get(g_runtimeDefaults.arenaInitialBytes, sph::Type::getI64())
+        },
+        sph::Type::getVoid(),
+        "");
+    cfgCall->setParent(entryBb.get());
+    entryBb->insertInstruction(insertPos, cfgCall);
+    mainFn->invalidateDefUse();
+}
 
 static std::filesystem::path getExecutableDir() {
 #if defined(_WIN32)
@@ -147,6 +192,9 @@ void printHelp() {
               << "  --no-pie                Disable Position Independent Executable (PIE) linking on ELF targets\n"
               << "  --no-cache              Bypass the .sph_cache incremental .sphir/.o artifact cache\n"
               << "  --cache-stats           Print .sph_cache hit/miss/eviction statistics after build\n"
+              << "  --config=<path>         Load compiler and runtime defaults from an explicit sph.ini file\n"
+              << "  --memory-limit=<size>   Bake soft runtime heap memory ceiling (e.g. 512M, 1G, -1 unlimited)\n"
+              << "  --no-color              Disable ANSI color output in compiler diagnostics\n"
               << "  --diagnostics-format=<f> Output compiler diagnostics as 'text' (default) or 'json'\n"
               << "  --verify-each-pass      Verify SPHIR invariants after every optimization pass and report culprit\n"
               << "  --sanitize=<modes>      Forward sanitizer instrumentation flags (e.g. address,undefined)\n"
@@ -438,6 +486,7 @@ int cmdCheck(const std::string& path, bool forceDynamic = false, sph::Optimizati
              sph::DiagnosticFormat diagFormat = sph::DiagnosticFormat::Text) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
+    applyEmitterDefaults(emitter);
     emitter.setFormat(diagFormat);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel);
     if (!irModule) {
@@ -576,11 +625,13 @@ int cmdEmitAsm(const std::string& path, const std::string& outPath, bool forceDy
                sph::DiagnosticFormat diagFormat = sph::DiagnosticFormat::Text) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
+    applyEmitterDefaults(emitter);
     emitter.setFormat(diagFormat);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds, verifyEachPass);
     if (!irModule) {
         return 1;
     }
+    injectRuntimeLimits(*irModule);
 
     if (outDeps) {
         *outDeps = analyzeModuleRuntimeDeps(*irModule);
@@ -621,11 +672,13 @@ int cmdEmitLlvm(const std::string& path, const std::string& outPath, bool forceD
                 sph::DiagnosticFormat diagFormat = sph::DiagnosticFormat::Text) {
     sph::SourceManager sourceManager;
     sph::DiagnosticEmitter emitter(sourceManager, &std::cerr);
+    applyEmitterDefaults(emitter);
     emitter.setFormat(diagFormat);
     auto irModule = compileToIR(path, sourceManager, emitter, forceDynamic, optLevel, checkBounds, verifyEachPass);
     if (!irModule) {
         return 1;
     }
+    injectRuntimeLimits(*irModule);
 
     if (outDeps) {
         *outDeps = analyzeModuleRuntimeDeps(*irModule);
@@ -758,6 +811,8 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
         keyIn.isGui = isGui;
         keyIn.sanitizeFlags = sanitizeFlags;
         keyIn.compilerAbiTag = computeCompilerAbiTag();
+        keyIn.memoryLimitBytes = g_runtimeDefaults.memoryLimitBytes;
+        keyIn.arenaInitialBytes = g_runtimeDefaults.arenaInitialBytes;
         cacheKey = cache.computeKey(keyIn);
         if (auto hit = cache.lookup(cacheKey)) {
             runtimeDeps.needsNet = hit->linkNet;
@@ -1568,6 +1623,7 @@ int cmdProfile(const std::string& path, bool forceDynamic, sph::OptimizationLeve
     if (profileFuncs || !runtimeTraceOutPath.empty()) {
         instrumentFunctionProfiling(*irModule);
     }
+    injectRuntimeLimits(*irModule);
 
     std::filesystem::path srcPath(path);
     std::filesystem::path tempAsm = std::filesystem::temp_directory_path() / (srcPath.stem().string() + "_prof.s");
@@ -1746,6 +1802,10 @@ int main(int argc, char* argv[]) {
     std::string traceOutPath;
     std::string runtimeTraceOutPath;
     std::string iconPath;
+    std::string configPath;
+    bool configExplicit = false;
+    std::optional<int64_t> cliMemoryLimit;
+    bool noColorExplicit = false;
     std::vector<std::string> extraLibs;
     std::vector<std::filesystem::path> libSearchPaths;
 
@@ -1753,6 +1813,21 @@ int main(int argc, char* argv[]) {
         std::string_view a = argv[i];
         if (a == "-o" && i + 1 < argc) {
             outPath = argv[++i];
+        } else if (a.rfind("--config=", 0) == 0) {
+            configPath = std::string(a.substr(9));
+            configExplicit = true;
+        } else if (a == "--config" && i + 1 < argc) {
+            configPath = argv[++i];
+            configExplicit = true;
+        } else if (a.rfind("--memory-limit=", 0) == 0) {
+            auto lim = sph::IniConfig::parseByteSize(a.substr(15));
+            if (!lim) {
+                std::cerr << "error: invalid --memory-limit value '" << a.substr(15) << "'\n";
+                return 1;
+            }
+            cliMemoryLimit = *lim;
+        } else if (a == "--no-color") {
+            noColorExplicit = true;
         } else if (a == "-l" && i + 1 < argc) {
             extraLibs.push_back(argv[++i]);
         } else if (a.rfind("-l", 0) == 0 && a.size() > 2) {
@@ -1892,15 +1967,51 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    std::optional<sph::IniConfig> iniCfg;
+    if (configExplicit) {
+        std::string iniErr;
+        iniCfg = sph::IniConfig::loadFromFile(configPath, &iniErr);
+        if (!iniCfg) {
+            std::cerr << "error: " << iniErr << "\n";
+            return 1;
+        }
+    } else if (auto discoveredIni = sph::IniConfig::discoverDefaultPath(getExecutableDir())) {
+        iniCfg = sph::IniConfig::loadFromFile(*discoveredIni);
+    }
+
+    if (iniCfg) {
+        if (iniCfg->colorDiagnostics) {
+            g_runtimeDefaults.colorDiagnostics = *iniCfg->colorDiagnostics;
+        }
+        if (iniCfg->showSourceContext) {
+            g_runtimeDefaults.showSourceContext = *iniCfg->showSourceContext;
+        }
+        if (iniCfg->memoryLimitBytes) {
+            g_runtimeDefaults.memoryLimitBytes = *iniCfg->memoryLimitBytes;
+        }
+        if (iniCfg->arenaInitialBytes) {
+            g_runtimeDefaults.arenaInitialBytes = *iniCfg->arenaInitialBytes;
+        }
+    }
+    if (noColorExplicit) {
+        g_runtimeDefaults.colorDiagnostics = false;
+    }
+    if (cliMemoryLimit) {
+        g_runtimeDefaults.memoryLimitBytes = *cliMemoryLimit;
+    }
+
     if (targetStr.empty()) {
         auto manifest = sph::Manifest::findInPath(".");
-        if (manifest && !manifest->targetTriple.empty()) {
+        if (!configExplicit && manifest && !manifest->targetTriple.empty() && manifest->targetTriple != "host") {
             targetStr = manifest->targetTriple;
+        } else if (iniCfg && iniCfg->defaultTarget && !iniCfg->defaultTarget->empty() &&
+                   *iniCfg->defaultTarget != "host") {
+            targetStr = *iniCfg->defaultTarget;
         }
     }
 
     sph::Target target = sph::Target::getHostTarget();
-    if (!targetStr.empty()) {
+    if (!targetStr.empty() && targetStr != "host") {
         auto parsed = sph::Target::parse(targetStr);
         if (!parsed) {
             std::cerr << "error: unknown or unsupported target triple '" << targetStr << "'\n";
@@ -1910,22 +2021,23 @@ int main(int argc, char* argv[]) {
         target = *parsed;
     }
 
-    if (!optSpecified) {
+    if (!optSpecified && !(debugSpecified && debugInfo)) {
         auto manifest = sph::Manifest::findInPath(".");
-        if (manifest && !manifest->optimization.empty()) {
-            if (manifest->optimization == "0" || manifest->optimization == "O0") optLevel = sph::OptimizationLevel::O0;
-            else if (manifest->optimization == "1" || manifest->optimization == "O1") optLevel = sph::OptimizationLevel::O1;
-            else if (manifest->optimization == "2" || manifest->optimization == "O2") optLevel = sph::OptimizationLevel::O2;
-            else if (manifest->optimization == "3" || manifest->optimization == "O3") optLevel = sph::OptimizationLevel::O3;
-            else if (manifest->optimization == "s" || manifest->optimization == "Os") optLevel = sph::OptimizationLevel::Os;
-            else if (manifest->optimization == "z" || manifest->optimization == "Oz") optLevel = sph::OptimizationLevel::Oz;
+        if (!configExplicit && manifest && !manifest->optimization.empty()) {
+            if (auto mOpt = sph::IniConfig::parseOptLevel(manifest->optimization)) {
+                optLevel = *mOpt;
+            }
+        } else if (iniCfg && iniCfg->defaultOptimization) {
+            optLevel = *iniCfg->defaultOptimization;
         }
     }
 
     if (!debugSpecified && !optSpecified) {
         auto manifest = sph::Manifest::findInPath(".");
-        if (manifest && (manifest->buildMode == "debug" || manifest->optimization == "debug")) {
+        if (!configExplicit && manifest && (manifest->buildMode == "debug" || manifest->optimization == "debug")) {
             debugInfo = true;
+        } else if (iniCfg && iniCfg->debugSymbols) {
+            debugInfo = *iniCfg->debugSymbols;
         }
     }
 

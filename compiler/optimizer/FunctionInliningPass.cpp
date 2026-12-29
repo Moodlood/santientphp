@@ -236,8 +236,23 @@ bool FunctionInliningPass::inlineFunctionCall(IRFunction& caller, size_t blockId
         }
     }
 
+    // Ensure we never delete a call whose result is still referenced without a replacement value
+    if (!returnValue) {
+        for (const auto& b : caller.getBlocks()) {
+            if (!b) continue;
+            for (const auto& inst : b->getInstructions()) {
+                if (!inst || inst.get() == callInst.get()) continue;
+                for (const auto* op : getInstructionOperands(*inst)) {
+                    if (op == callInst.get()) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     // Replace uses of callInst in caller with returnValue
-    if (returnValue && !callInst->getType()->isVoid()) {
+    if (returnValue) {
         const IRValue* target = callInst.get();
         for (auto& b : caller.getBlocks()) {
             for (auto& inst : b->getInstructions()) {

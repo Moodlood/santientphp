@@ -500,7 +500,13 @@ bool IRVerifier::verifySSA(const IRFunction& fn, const DominatorTree& domTree, s
                     if (op->isInstruction()) {
                         const auto* defInst = static_cast<const IRInstruction*>(op);
                         if (!defInst->getParent() || defInst->getParent()->getParent() != &fn) {
-                            errors.push_back("cross-function operand reference in function '@" + fn.getName() + "'");
+                            std::string owner = (defInst->getParent() && defInst->getParent()->getParent())
+                                ? defInst->getParent()->getParent()->getName()
+                                : (defInst->getParent() ? "<unowned-block>" : "<null-parent>");
+                            errors.push_back("cross-function operand reference in function '@" + fn.getName() +
+                                             "' bb='" + bb->getName() + "' opKind=" + opcodeToString(inst->getOpcode()) +
+                                             " (inst='" + inst->getName() + "' defKind=" + opcodeToString(defInst->getOpcode()) +
+                                             " op='" + defInst->getName() + "' owner='" + owner + "')");
                             ok = false;
                         } else if (domTree.isReachable(bb.get())) {
                             if (defInst->getParent() == bb.get()) {

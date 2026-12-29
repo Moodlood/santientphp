@@ -16,6 +16,17 @@ typedef struct sph_sha256_ctx {
     size_t datalen;
 } sph_sha256_ctx;
 
+static inline void sph_sha256_secure_zero(void* ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t* p = (volatile uint8_t*)ptr;
+    for (size_t i = 0; i < len; ++i) {
+        p[i] = 0;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#endif
+}
+
 static inline uint32_t sph_sha256_rotr(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32U - n));
 }
@@ -80,6 +91,8 @@ static inline void sph_sha256_transform(sph_sha256_ctx* ctx, const uint8_t block
     ctx->state[5] += f;
     ctx->state[6] += g;
     ctx->state[7] += h;
+
+    sph_sha256_secure_zero(m, sizeof(m));
 }
 
 static inline void sph_sha256_init(sph_sha256_ctx* ctx) {
@@ -96,34 +109,54 @@ static inline void sph_sha256_init(sph_sha256_ctx* ctx) {
 }
 
 static inline void sph_sha256_update(sph_sha256_ctx* ctx, const uint8_t* data, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        ctx->data[ctx->datalen] = data[i];
-        ctx->datalen++;
-        if (ctx->datalen == 64) {
-            sph_sha256_transform(ctx, ctx->data);
-            ctx->bitlen += 512;
-            ctx->datalen = 0;
+    if (!ctx || !data || len == 0) return;
+
+    if (ctx->datalen > 0) {
+        size_t need = 64U - ctx->datalen;
+        if (len < need) {
+            memcpy(ctx->data + ctx->datalen, data, len);
+            ctx->datalen += len;
+            return;
         }
+        memcpy(ctx->data + ctx->datalen, data, need);
+        sph_sha256_transform(ctx, ctx->data);
+        ctx->bitlen += 512ULL;
+        ctx->datalen = 0;
+        data += need;
+        len -= need;
+    }
+
+    while (len >= 64U) {
+        sph_sha256_transform(ctx, data);
+        ctx->bitlen += 512ULL;
+        data += 64U;
+        len -= 64U;
+    }
+
+    if (len > 0) {
+        memcpy(ctx->data, data, len);
+        ctx->datalen = len;
     }
 }
 
 static inline void sph_sha256_final(sph_sha256_ctx* ctx, uint8_t hash[32]) {
-    size_t i = ctx->datalen;
-    if (ctx->datalen < 56) {
+    size_t orig_datalen = ctx->datalen;
+    size_t i = orig_datalen;
+    if (orig_datalen < 56U) {
         ctx->data[i++] = 0x80;
-        while (i < 56) {
+        while (i < 56U) {
             ctx->data[i++] = 0x00;
         }
     } else {
         ctx->data[i++] = 0x80;
-        while (i < 64) {
+        while (i < 64U) {
             ctx->data[i++] = 0x00;
         }
         sph_sha256_transform(ctx, ctx->data);
-        memset(ctx->data, 0, 56);
+        memset(ctx->data, 0, 56U);
     }
 
-    ctx->bitlen += (uint64_t)ctx->datalen * 8ULL;
+    ctx->bitlen += (uint64_t)orig_datalen * 8ULL;
     ctx->data[63] = (uint8_t)(ctx->bitlen);
     ctx->data[62] = (uint8_t)(ctx->bitlen >> 8);
     ctx->data[61] = (uint8_t)(ctx->bitlen >> 16);
@@ -140,6 +173,8 @@ static inline void sph_sha256_final(sph_sha256_ctx* ctx, uint8_t hash[32]) {
         hash[j * 4 + 2] = (uint8_t)((ctx->state[j] >> 8) & 0xffU);
         hash[j * 4 + 3] = (uint8_t)(ctx->state[j] & 0xffU);
     }
+
+    sph_sha256_secure_zero(ctx, sizeof(*ctx));
 }
 
 static inline void sph_sha256_hex(const uint8_t* data, size_t len, char out_hex[65]) {
@@ -156,6 +191,62 @@ static inline void sph_sha256_hex(const uint8_t* data, size_t len, char out_hex[
         out_hex[i * 2 + 1] = hex_digits[digest[i] & 0x0f];
     }
     out_hex[64] = '\0';
+    sph_sha256_secure_zero(digest, sizeof(digest));
+}
+
+static inline void sph_hmac_sha256_raw(const uint8_t* key, size_t key_len,
+                                       const uint8_t* msg, size_t msg_len,
+                                       uint8_t out_mac[32]) {
+    uint8_t k_block[64];
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    uint8_t inner_hash[32];
+    sph_sha256_ctx ctx;
+
+    memset(k_block, 0, sizeof(k_block));
+    if (key && key_len > 64U) {
+        sph_sha256_init(&ctx);
+        sph_sha256_update(&ctx, key, key_len);
+        sph_sha256_final(&ctx, k_block);
+    } else if (key && key_len > 0U) {
+        memcpy(k_block, key, key_len);
+    }
+
+    for (size_t i = 0; i < 64U; ++i) {
+        ipad[i] = (uint8_t)(k_block[i] ^ 0x36U);
+        opad[i] = (uint8_t)(k_block[i] ^ 0x5cU);
+    }
+
+    sph_sha256_init(&ctx);
+    sph_sha256_update(&ctx, ipad, sizeof(ipad));
+    if (msg && msg_len > 0U) {
+        sph_sha256_update(&ctx, msg, msg_len);
+    }
+    sph_sha256_final(&ctx, inner_hash);
+
+    sph_sha256_init(&ctx);
+    sph_sha256_update(&ctx, opad, sizeof(opad));
+    sph_sha256_update(&ctx, inner_hash, sizeof(inner_hash));
+    sph_sha256_final(&ctx, out_mac);
+
+    sph_sha256_secure_zero(k_block, sizeof(k_block));
+    sph_sha256_secure_zero(ipad, sizeof(ipad));
+    sph_sha256_secure_zero(opad, sizeof(opad));
+    sph_sha256_secure_zero(inner_hash, sizeof(inner_hash));
+}
+
+static inline void sph_hmac_sha256_hex(const uint8_t* key, size_t key_len,
+                                       const uint8_t* msg, size_t msg_len,
+                                       char out_hex[65]) {
+    static const char hex_digits[] = "0123456789abcdef";
+    uint8_t mac[32];
+    sph_hmac_sha256_raw(key, key_len, msg, msg_len, mac);
+    for (size_t i = 0; i < 32U; ++i) {
+        out_hex[i * 2] = hex_digits[(mac[i] >> 4) & 0x0f];
+        out_hex[i * 2 + 1] = hex_digits[mac[i] & 0x0f];
+    }
+    out_hex[64] = '\0';
+    sph_sha256_secure_zero(mac, sizeof(mac));
 }
 
 #ifdef __cplusplus

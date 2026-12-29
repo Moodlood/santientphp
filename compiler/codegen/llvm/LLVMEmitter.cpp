@@ -218,26 +218,81 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "declare void @sph_println_i32x4(ptr)\n";
     m_out << "declare void @sph_println_f64x2(ptr)\n";
     m_out << "declare void @sph_println_i64x2(ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_construct(ptr, float, float, float, float)\n";
+    m_out << "declare void @sph_simd_f32x4_splat(ptr, float)\n";
     m_out << "declare void @sph_simd_f32x4_zero(ptr)\n";
     m_out << "declare void @sph_simd_f32x4_load(ptr, ptr)\n";
     m_out << "declare void @sph_simd_f32x4_store(ptr, ptr)\n";
+    m_out << "declare float @sph_simd_f32x4_get(ptr, i32)\n";
+    m_out << "declare void @sph_simd_f32x4_set(ptr, i32, float)\n";
     m_out << "declare void @sph_simd_f32x4_add(ptr, ptr, ptr)\n";
     m_out << "declare void @sph_simd_f32x4_sub(ptr, ptr, ptr)\n";
     m_out << "declare void @sph_simd_f32x4_mul(ptr, ptr, ptr)\n";
     m_out << "declare void @sph_simd_f32x4_div(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_sqrt(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_abs(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_min(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f32x4_max(ptr, ptr, ptr)\n";
     m_out << "declare float @sph_simd_f32x4_dot(ptr, ptr)\n";
     m_out << "declare float @sph_simd_f32x4_sum(ptr)\n";
+    m_out << "declare ptr @sph_simd_f32x4_to_string(ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_construct(ptr, i32, i32, i32, i32)\n";
+    m_out << "declare void @sph_simd_i32x4_splat(ptr, i32)\n";
     m_out << "declare void @sph_simd_i32x4_zero(ptr)\n";
     m_out << "declare void @sph_simd_i32x4_load(ptr, ptr)\n";
     m_out << "declare void @sph_simd_i32x4_store(ptr, ptr)\n";
+    m_out << "declare i32 @sph_simd_i32x4_get(ptr, i32)\n";
+    m_out << "declare void @sph_simd_i32x4_set(ptr, i32, i32)\n";
     m_out << "declare void @sph_simd_i32x4_add(ptr, ptr, ptr)\n";
     m_out << "declare void @sph_simd_i32x4_sub(ptr, ptr, ptr)\n";
     m_out << "declare void @sph_simd_i32x4_mul(ptr, ptr, ptr)\n";
     m_out << "declare void @sph_simd_i32x4_div(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_abs(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_min(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i32x4_max(ptr, ptr, ptr)\n";
     m_out << "declare i32 @sph_simd_i32x4_dot(ptr, ptr)\n";
     m_out << "declare i32 @sph_simd_i32x4_sum(ptr)\n";
+    m_out << "declare ptr @sph_simd_i32x4_to_string(ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_construct(ptr, double, double)\n";
+    m_out << "declare void @sph_simd_f64x2_splat(ptr, double)\n";
+    m_out << "declare void @sph_simd_f64x2_zero(ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_load(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_store(ptr, ptr)\n";
+    m_out << "declare double @sph_simd_f64x2_get(ptr, i32)\n";
+    m_out << "declare void @sph_simd_f64x2_set(ptr, i32, double)\n";
+    m_out << "declare void @sph_simd_f64x2_add(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_sub(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_mul(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_div(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_sqrt(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_abs(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_min(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_f64x2_max(ptr, ptr, ptr)\n";
+    m_out << "declare double @sph_simd_f64x2_dot(ptr, ptr)\n";
+    m_out << "declare double @sph_simd_f64x2_sum(ptr)\n";
+    m_out << "declare ptr @sph_simd_f64x2_to_string(ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_construct(ptr, i64, i64)\n";
+    m_out << "declare void @sph_simd_i64x2_splat(ptr, i64)\n";
+    m_out << "declare void @sph_simd_i64x2_zero(ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_load(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_store(ptr, ptr)\n";
+    m_out << "declare i64 @sph_simd_i64x2_get(ptr, i32)\n";
+    m_out << "declare void @sph_simd_i64x2_set(ptr, i32, i64)\n";
+    m_out << "declare void @sph_simd_i64x2_add(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_sub(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_mul(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_div(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_abs(ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_min(ptr, ptr, ptr)\n";
+    m_out << "declare void @sph_simd_i64x2_max(ptr, ptr, ptr)\n";
+    m_out << "declare i64 @sph_simd_i64x2_dot(ptr, ptr)\n";
+    m_out << "declare i64 @sph_simd_i64x2_sum(ptr)\n";
+    m_out << "declare ptr @sph_simd_i64x2_to_string(ptr)\n";
     m_out << "declare ptr @sph_alloc(i64)\n";
     m_out << "declare void @sph_free(ptr)\n";
+    m_out << "declare void @sph_runtime_configure_limits(i64, i64)\n";
+    m_out << "declare void @sph_set_memory_limit(i64)\n";
+    m_out << "declare i64 @sph_get_memory_limit()\n";
     m_out << "declare void @sph_mem_dump_leaks()\n";
     m_out << "declare i32 @sph_mem_validate_ptr(ptr)\n";
     m_out << "declare ptr @sph_rc_alloc(i64)\n";
@@ -372,9 +427,61 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "declare void @sph_event_loop_init()\n";
     m_out << "declare ptr @sph_event_loop_spawn(ptr, ptr)\n";
     m_out << "declare void @sph_event_loop_yield()\n";
-    m_out << "declare void @sph_event_loop_run()\n\n";
+    m_out << "declare void @sph_event_loop_run()\n";
+    m_out << "declare void @sph_crypto_zero(ptr, i64)\n";
+    m_out << "declare ptr @sph_crypto_sha256(ptr)\n";
+    m_out << "declare i32 @sph_crypto_timingsafe_eq(ptr, ptr)\n";
+    m_out << "declare ptr @sph_crypto_hmac_sha256(ptr, ptr)\n";
+    m_out << "declare i32 @sph_crypto_hmac_sha256_verify(ptr, ptr, ptr)\n\n";
+
+    static const std::unordered_set<std::string> kPredeclaredRuntimeSymbols = {
+        "sph_println_i32", "sph_println_i64", "sph_println_f32", "sph_println_f64",
+        "sph_println_bool", "sph_println_string", "sph_println_str_slice", "sph_echo_str_slice",
+        "sph_string_slice_eq", "sph_string_slice_concat", "sph_string_append_len", "sph_string_concat_n",
+        "sph_value_create_string_len", "sph_string_buf_init", "sph_string_buf_init_with_cap",
+        "sph_string_buf_from_str", "sph_string_buf_push_str", "sph_string_buf_push_byte",
+        "sph_string_buf_push_char", "sph_string_buf_push_i32", "sph_string_buf_push_i64",
+        "sph_string_buf_push_f64", "sph_string_buf_push_bool", "sph_string_buf_clear",
+        "sph_string_buf_clone", "sph_string_buf_drop", "sph_string_buf_cstr",
+        "sph_fmt_append_bytes", "sph_fmt_append_cstr", "sph_fmt_append_byte",
+        "sph_fmt_append_i32", "sph_fmt_append_i64", "sph_fmt_append_f64", "sph_fmt_append_bool",
+        "sph_println_f32x4", "sph_println_i32x4", "sph_println_f64x2", "sph_println_i64x2",
+        "sph_simd_f32x4_construct", "sph_simd_f32x4_splat", "sph_simd_f32x4_zero", "sph_simd_f32x4_load",
+        "sph_simd_f32x4_store", "sph_simd_f32x4_get", "sph_simd_f32x4_set", "sph_simd_f32x4_add",
+        "sph_simd_f32x4_sub", "sph_simd_f32x4_mul", "sph_simd_f32x4_div", "sph_simd_f32x4_sqrt",
+        "sph_simd_f32x4_abs", "sph_simd_f32x4_min", "sph_simd_f32x4_max", "sph_simd_f32x4_dot",
+        "sph_simd_f32x4_sum", "sph_simd_f32x4_to_string",
+        "sph_simd_i32x4_construct", "sph_simd_i32x4_splat", "sph_simd_i32x4_zero", "sph_simd_i32x4_load",
+        "sph_simd_i32x4_store", "sph_simd_i32x4_get", "sph_simd_i32x4_set", "sph_simd_i32x4_add",
+        "sph_simd_i32x4_sub", "sph_simd_i32x4_mul", "sph_simd_i32x4_div", "sph_simd_i32x4_abs",
+        "sph_simd_i32x4_min", "sph_simd_i32x4_max", "sph_simd_i32x4_dot", "sph_simd_i32x4_sum",
+        "sph_simd_i32x4_to_string",
+        "sph_simd_f64x2_construct", "sph_simd_f64x2_splat", "sph_simd_f64x2_zero", "sph_simd_f64x2_load",
+        "sph_simd_f64x2_store", "sph_simd_f64x2_get", "sph_simd_f64x2_set", "sph_simd_f64x2_add",
+        "sph_simd_f64x2_sub", "sph_simd_f64x2_mul", "sph_simd_f64x2_div", "sph_simd_f64x2_sqrt",
+        "sph_simd_f64x2_abs", "sph_simd_f64x2_min", "sph_simd_f64x2_max", "sph_simd_f64x2_dot",
+        "sph_simd_f64x2_sum", "sph_simd_f64x2_to_string",
+        "sph_simd_i64x2_construct", "sph_simd_i64x2_splat", "sph_simd_i64x2_zero", "sph_simd_i64x2_load",
+        "sph_simd_i64x2_store", "sph_simd_i64x2_get", "sph_simd_i64x2_set", "sph_simd_i64x2_add",
+        "sph_simd_i64x2_sub", "sph_simd_i64x2_mul", "sph_simd_i64x2_div", "sph_simd_i64x2_abs",
+        "sph_simd_i64x2_min", "sph_simd_i64x2_max", "sph_simd_i64x2_dot", "sph_simd_i64x2_sum",
+        "sph_simd_i64x2_to_string",
+        "sph_alloc", "sph_free", "sph_runtime_configure_limits", "sph_set_memory_limit",
+        "sph_get_memory_limit", "sph_mem_dump_leaks", "sph_mem_validate_ptr",
+        "sph_rc_alloc", "sph_rc_retain", "sph_rc_release", "sph_rc_count",
+        "sph_arc_alloc", "sph_arc_retain", "sph_arc_release", "sph_arc_count",
+        "sph_file_read", "sph_file_write", "sph_file_append", "sph_file_exists", "sph_file_delete",
+        "sph_process_exit", "sph_env_get", "sph_env_set", "sph_string_len", "sph_string_concat",
+        "sph_string_append", "sph_string_eq", "sph_string_slice",
+        "sph_vec_create", "sph_vec_push", "sph_http_get",
+        "sph_crypto_zero", "sph_crypto_sha256", "sph_crypto_timingsafe_eq",
+        "sph_crypto_hmac_sha256", "sph_crypto_hmac_sha256_verify"
+    };
 
     for (const auto& fn : module.getFunctions()) {
+        if (fn->isDeclaration() && kPredeclaredRuntimeSymbols.count(fn->getName()) > 0) {
+            continue;
+        }
         emitFunction(*fn);
         m_out << "\n";
     }

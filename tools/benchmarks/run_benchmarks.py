@@ -188,9 +188,9 @@ def write_docs_from_results(results, version, env_info=None, compile_metrics=Non
 
 ## 2. Release Optimization Highlights (v{version})
 
-- **Loop-Scoped Escape Analysis (M1):** Iteration-local `Box::new(...)` allocations in loops reuse an entry-block stack slot safely verified by `EscapeAnalysisPass` + `IRVerifier`.
-- **x86_64 Codegen & Loop Passes (M2):** Immediate arithmetic (`add/sub/cmp reg, imm32`), 3-operand/scaled `lea`, frame-pointer omission (`-O1+`), minimal callee-saves, LSRA copy coalescing, Loop Strength Reduction (LSR), 4x unrolling (`-O3`), distributive factoring, and `sph_string_append` MRU TLS fast-path.
-- **Modular Runtime & Section Stripping (M4):** Standalone console programs link strictly against modular `libsph_core.a` with `-ffunction-sections -fdata-sections` and `-s -Wl,--gc-sections`, shrinking standalone binaries under **60 KB** (`< 120 KB`) and single-file `-O3` builds under **1.0 s**.
+- **Zero-Waste `std/json.sph` & Owner-Local Slab Fast-Path:** Packed `JsonEdgeBuf` (replacing 3 separate edge lists per node), reusable scratch stack, pre-sized `stringify()`, and TLS owner-page slot cache (`SPH_OWNED_PAGE_SLOTS`) cut `json_serde` allocations from 140,000 to 30,000 and sped up `Heap Alloc (Live 1M)` to ~187 ms.
+- **Cached Dominance, `GlobalDCEPass` & Inlining Hardening:** CFG-fingerprinted thread-local dominance/loop queries plus pre-inlining `GlobalDCEPass` cut `Collections` `-O3` cold compile from 7.88 s to 0.71 s and `HashMap` from 6.57 s to 0.81 s while eliminating `FunctionInliningPass` cross-function operand regressions.
+- **Loop Factoring, `i64x2` SIMD & Config Engine:** Distributive factoring, affine closed-form folding, SSE2 `i64x2` reductions with `LLVMEmitter` parity, block-strided/zeroized SHA-256 + HMAC-SHA256, active `sph.ini` / `memory_limit` enforcement, and minified `esbuild` VS Code bundling.
 """
     bench_doc_path.write_text(doc_content, encoding="utf-8")
 
@@ -246,7 +246,11 @@ def generate_compile_stress_sources(tmp_path):
     return large_path, entry_path
 
 
-def run_benchmarks(warmup=2, iterations=5, update_docs=False, baseline_path=None, max_regression_pct=25.0):
+def run_benchmarks(warmup=2, iterations=5, update_docs=False, baseline_path=None, max_regression_pct=25.0, build_dir=None):
+    global BUILD_DIR, SPHC_BIN
+    if build_dir:
+        BUILD_DIR = (ROOT_DIR / build_dir) if not os.path.isabs(build_dir) else Path(build_dir)
+        SPHC_BIN = BUILD_DIR / "bin" / f"sphc{EXE_SUFFIX}"
     version = read_project_version()
     print("=" * 72)
     print(f" SantientPHP v{version} Automated Benchmark Suite")
@@ -466,6 +470,8 @@ if __name__ == "__main__":
     parser.add_argument("--update-docs", action="store_true", help="Regenerate release BENCHMARKS.md and README.md table")
     parser.add_argument("--baseline", type=str, default=None, help="Optional baseline JSON to check for regressions")
     parser.add_argument("--max-regression-pct", type=float, default=25.0, help="Allowed percentage slowdown vs baseline")
+    parser.add_argument("--build-dir", type=str, default="build", help="CMake build directory containing bin/sphc")
     args = parser.parse_args()
     run_benchmarks(warmup=args.warmup, iterations=args.iterations, update_docs=args.update_docs,
-                   baseline_path=args.baseline, max_regression_pct=args.max_regression_pct)
+                   baseline_path=args.baseline, max_regression_pct=args.max_regression_pct,
+                   build_dir=args.build_dir)

@@ -1025,6 +1025,27 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
                         if (m_mi && m_mi->active && !vVal.empty() && (vVal[0] == '{' || vVal[0] == '[')) {
                             childRef = createCompoundVarRef(frameId, vName);
                         }
+                        if (!vVal.empty() && vVal[0] == '{') {
+                            auto extractMetric = [&](const std::string& key) -> std::string {
+                                size_t pos = vVal.find(key + " = ");
+                                if (pos == std::string::npos) return "";
+                                size_t start = pos + key.size() + 3;
+                                size_t end = vVal.find_first_of(",}", start);
+                                if (end == std::string::npos) end = vVal.size();
+                                while (end > start && vVal[end - 1] == ' ') --end;
+                                return vVal.substr(start, end - start);
+                            };
+                            std::string lenStr = extractMetric("len");
+                            std::string capStr = extractMetric("cap");
+                            if (!lenStr.empty() && !capStr.empty()) {
+                                vVal = "[len=" + lenStr + ", cap=" + capStr + "] " + vVal;
+                            } else if (!lenStr.empty()) {
+                                vVal = "[len=" + lenStr + "] " + vVal;
+                            }
+                            if (vVal.size() > 160) {
+                                vVal = vVal.substr(0, 157) + "...";
+                            }
+                        }
                         lsp::JsonValue::Object obj{
                             {"name", lsp::JsonValue(vName)},
                             {"value", lsp::JsonValue(vVal)},

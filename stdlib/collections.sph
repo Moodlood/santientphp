@@ -232,10 +232,25 @@ class List<T> {
     fn get(idx: i64): T {
         return this.inner[idx];
     }
+
+    fn truncate(target_len: i64): void {
+        while (this.inner.len() > target_len) {
+            let _dropped: T = this.inner.pop();
+        }
+    }
 }
 
 fn list_new<T>(): List<T> {
     let mut v: Vec<T> = Vec::new();
+    return List<T> { inner: v };
+}
+
+fn list_with_cap<T>(cap: i64): List<T> {
+    let mut safe_cap: i64 = cap;
+    if (safe_cap < 4) {
+        safe_cap = 4;
+    }
+    let mut v: Vec<T> = Vec::with_capacity(safe_cap);
     return List<T> { inner: v };
 }
 

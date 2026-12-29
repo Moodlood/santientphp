@@ -3,11 +3,22 @@
 // SantientPHP Standard Library: Cryptography & Hashing
 
 extern "C" fn sph_crypto_sha256(input: string): string;
+extern "C" fn sph_crypto_hmac_sha256(key: string, message: string): string;
+extern "C" fn sph_crypto_hmac_sha256_verify(key: string, message: string, expected_hex: string): i32;
 extern "C" fn sph_crypto_timingsafe_eq(a: string, b: string): i32;
+extern "C" fn sph_crypto_zero(ptr: *u8, len: i64): void;
 extern "C" fn sph_random_u32(): i32;
 
 fn crypto_sha256(input: string): string {
     return sph_crypto_sha256(input);
+}
+
+fn crypto_hmac_sha256(key: string, message: string): string {
+    return sph_crypto_hmac_sha256(key, message);
+}
+
+fn crypto_hmac_verify(key: string, message: string, expected_hex: string): bool {
+    return sph_crypto_hmac_sha256_verify(key, message, expected_hex) != 0;
 }
 
 fn crypto_timingsafe_eq(a: string, b: string): bool {
@@ -33,4 +44,3 @@ fn crypto_random_range(low: i32, high: i32): i32 {
     }
     return low + (r % span);
 }
-

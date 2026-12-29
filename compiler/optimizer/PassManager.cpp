@@ -1,4 +1,5 @@
 #include "PassManager.hpp"
+#include "Dominance.hpp"
 #include "AlgebraicSimplificationPass.hpp"
 #include "ArcRcElisionPass.hpp"
 #include "BoundsCheckEliminationPass.hpp"
@@ -48,6 +49,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
     }
 
     if (level == OptimizationLevel::O1) {
+        pm.addModulePass(std::make_unique<GlobalDCEPass>());
         pm.addFunctionPass(std::make_unique<CriticalEdgeSplittingPass>());
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
@@ -65,6 +67,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
     }
 
     if (level == OptimizationLevel::O2 || level == OptimizationLevel::Os) {
+        pm.addModulePass(std::make_unique<GlobalDCEPass>());
         pm.addFunctionPass(std::make_unique<CriticalEdgeSplittingPass>());
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
@@ -89,6 +92,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
 
     if (level == OptimizationLevel::Oz) {
         // Size-constrained: no inlining, maximum dead store and dead code removal
+        pm.addModulePass(std::make_unique<GlobalDCEPass>());
         pm.addFunctionPass(std::make_unique<CriticalEdgeSplittingPass>());
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
@@ -109,7 +113,9 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
     }
 
     if (level == OptimizationLevel::O3) {
+        pm.addModulePass(std::make_unique<GlobalDCEPass>());
         pm.addModulePass(std::make_unique<FunctionInliningPass>(16));
+        pm.addModulePass(std::make_unique<GlobalDCEPass>());
         pm.addFunctionPass(std::make_unique<CriticalEdgeSplittingPass>());
         pm.addFunctionPass(std::make_unique<Mem2RegPass>());
         pm.addFunctionPass(std::make_unique<StoreToLoadForwardingPass>());
@@ -123,6 +129,8 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<LoopInvariantCodeMotionPass>());
         pm.addFunctionPass(std::make_unique<StringConcatOptPass>());
         pm.addFunctionPass(std::make_unique<ArcRcElisionPass>());
+        pm.addFunctionPass(std::make_unique<DeadStoreEliminationPass>());
+        pm.addFunctionPass(std::make_unique<DeadCodeEliminationPass>());
         pm.addFunctionPass(std::make_unique<StrengthReductionPass>());
         pm.addFunctionPass(std::make_unique<LoopVectorizePass>());
         pm.addFunctionPass(std::make_unique<LoopUnrollPass>(4));
@@ -262,10 +270,12 @@ bool PassManager::run(IRModule& module) {
             }
         }
         if (!verifyModuleAfterPass(mp->getName())) {
+            clearCachedDominance();
             return anyChanged;
         }
     }
 
+    clearCachedDominance();
     return anyChanged;
 }
 

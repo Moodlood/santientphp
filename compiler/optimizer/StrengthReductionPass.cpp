@@ -179,8 +179,8 @@ bool isLoopInvariantValue(const IRValue* val, const NaturalLoop& loop, const Dom
 bool StrengthReductionPass::reduceLoopInductionVars(IRFunction& fn) {
     if (fn.getBlocks().size() < 2) return false;
 
-    DominatorTree dt(fn);
-    auto loops = findNaturalLoops(fn, dt);
+    const DominatorTree& dt = getCachedDominatorTree(fn);
+    auto loops = getCachedNaturalLoops(fn);
     if (loops.empty()) return false;
 
     // Process innermost loops first (smallest block count)

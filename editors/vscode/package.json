@@ -2,7 +2,7 @@
   "name": "santientphp",
   "displayName": "SantientPHP",
   "description": "Rich language support for SantientPHP (SPH) with Language Server Protocol, syntax highlighting, diagnostics, and build tools.",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "publisher": "santientphp",
   "license": "MIT",
   "engines": {
@@ -39,8 +39,13 @@
     "languages": [
       {
         "id": "santientphp",
-        "aliases": ["SantientPHP", "sph"],
-        "extensions": [".sph"],
+        "aliases": [
+          "SantientPHP",
+          "sph"
+        ],
+        "extensions": [
+          ".sph"
+        ],
         "configuration": "./language-configuration.json",
         "icon": {
           "light": "./icons/sph-file-icon-light.svg",
@@ -96,10 +101,14 @@
       {
         "type": "santientphp",
         "label": "SantientPHP Native Debug",
-        "languages": ["santientphp"],
+        "languages": [
+          "santientphp"
+        ],
         "configurationAttributes": {
           "launch": {
-            "required": ["program"],
+            "required": [
+              "program"
+            ],
             "properties": {
               "program": {
                 "type": "string",
@@ -115,7 +124,9 @@
               },
               "args": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {
+                  "type": "string"
+                },
                 "default": [],
                 "description": "Command-line arguments passed to the debugged program"
               },
@@ -139,7 +150,11 @@
         },
         "santientphp.trace.server": {
           "type": "string",
-          "enum": ["off", "messages", "verbose"],
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
           "default": "off",
           "description": "Traces the communication between VS Code and the SantientPHP language server."
         },
@@ -158,8 +173,8 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "compile": "tsc --noEmit && esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --minify",
+    "watch": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
@@ -167,7 +182,7 @@
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.75.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.3.3"
   }
 }
-

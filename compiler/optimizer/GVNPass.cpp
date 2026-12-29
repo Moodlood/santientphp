@@ -231,7 +231,7 @@ private:
 
 bool GVNPass::runOnFunction(IRFunction& fn) {
     if (fn.getBlocks().empty()) return false;
-    DominatorTree dt(fn);
+    const DominatorTree& dt = getCachedDominatorTree(fn);
     GVNContext ctx(fn, dt);
     bool changed = ctx.run();
     if (changed) {

@@ -990,7 +990,13 @@ private:
             retOut = allocMem(static_cast<size_t>(arg(args, 1)));
             return true;
         }
-        if (name == "sph_arena_reset" || name == "sph_arena_destroy") {
+        if (name == "sph_arena_reset" || name == "sph_arena_destroy" ||
+            name == "sph_runtime_configure_limits" || name == "sph_set_memory_limit" ||
+            name == "sph_set_arena_default_capacity") {
+            return true;
+        }
+        if (name == "sph_get_memory_limit") {
+            retOut = static_cast<uint64_t>(m_opts.maxMemoryBytes);
             return true;
         }
         if (name == "sph_panic") {

@@ -6,7 +6,16 @@ This roadmap tracks major compiler, runtime, standard library, and ecosystem mil
 
 ---
 
-## v0.3.3 (Current Release) -- Footprint, Performance, Security & Developer Tooling
+## v0.3.4 (Current Release) -- Configuration, Memory Telemetry, Optimizer Speed & Tooling
+
+- Active `sph.ini` compiler/runtime configuration engine (`compiler/config/IniConfig`), CLI flags (`--config=`, `--memory-limit=`, `--no-color`), `sphc doctor` config validation, and runtime soft `memory_limit` enforcement via `sph_runtime_configure_limits` / `SPH_MEMORY_LIMIT`
+- Fixed `IRGenerator` canonical `ClassType` method resolution and `FunctionInliningPass` return-value substitution; added CFG-fingerprinted thread-local dominance/loop cache (`Dominance.hpp`), pre-inlining `GlobalDCEPass`, wrap-safe affine loop closed-form folding, and 2-wide `i64x2` SIMD auto-vectorization + x86-64/LLVM parity
+- Owner TLS slab page cache bypassing `sph_chunk_dir_pin_slab_ptr`, power-of-2 bitmask offset decoding, retired-thread memory statistics accounting, and zero-waste `std/json.sph` (`JsonEdgeBuf`, reusable parser scratch stack, pre-sized `stringify()`, RFC 8259 `json_escape`)
+- Block-strided SHA-256 + `sph_sha256_secure_zero`, HMAC-SHA256 + constant-time hex verification (`std/crypto.sph`), 64 KB streaming lockfile hashing with symlink containment, LSP parent-walk `stdlib/` discovery + cross-file inlay hints + `E0300` auto-import quick-fixes, DAP container summaries, and single-file minified VS Code extension bundling (`esbuild`)
+
+---
+
+## v0.3.3 -- Footprint, Performance, Security & Developer Tooling
 
 - Eliminated 405 KB of static `.data` profiler bloat via lazy heap initialization (`g_func_prof_stats`, `g_func_trace_events`) and dynamic `dbghelp.dll` loading, cutting minimal Windows PE console executable size from ~486 KB to < 80 KB
 - Added lock-free 64 KB Slab Chunk Provenance Directory with hazard-pinned lookup (`sph_chunk_dir_pin_slab_ptr`), zero-lock fast-path for `sph_alloc`/`sph_free`/`sph_mem_validate_ptr`, and multi-byte TLS MRU string append fast-path

@@ -94,8 +94,8 @@ bool isClonableInstruction(const IRInstruction& inst) {
 bool LoopUnrollPass::runOnFunction(IRFunction& fn) {
     if (m_unrollFactor < 2 || fn.getBlocks().size() < 2) return false;
 
-    DominatorTree dt(fn);
-    auto loops = findNaturalLoops(fn, dt);
+    const DominatorTree& dt = getCachedDominatorTree(fn);
+    const auto& loops = getCachedNaturalLoops(fn);
     if (loops.empty()) return false;
 
     bool changed = false;

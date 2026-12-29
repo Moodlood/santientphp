@@ -59,6 +59,11 @@ int64_t sph_peak_bytes(void);
 void sph_mem_reset_stats(void);
 void sph_mem_dump_leaks(void);
 int32_t sph_mem_validate_ptr(void* ptr);
+void sph_set_memory_limit(int64_t max_bytes);
+int64_t sph_get_memory_limit(void);
+void sph_set_arena_default_capacity(int64_t initial_bytes);
+int64_t sph_get_arena_default_capacity(void);
+void sph_runtime_configure_limits(int64_t memory_limit_bytes, int64_t arena_initial_bytes);
 
 // ============================================================================
 // Thread/Fiber-Local Exception Execution Context
@@ -219,7 +224,10 @@ int64_t sph_time_micros(void);
 int32_t sph_process_pid(void);
 uint32_t sph_random_u32(void);
 int32_t sph_crypto_random_bytes(void* out, int64_t len);
+void sph_crypto_zero(void* ptr, int64_t len);
 char* sph_crypto_sha256(const char* input);
+char* sph_crypto_hmac_sha256(const char* key, const char* message);
+int32_t sph_crypto_hmac_sha256_verify(const char* key, const char* message, const char* expected_hex);
 int32_t sph_crypto_timingsafe_eq(const char* a, const char* b);
 int32_t sph_crypto_timingsafe_memeq(const void* a, int64_t a_len, const void* b, int64_t b_len);
 int32_t sph_net_listen(int32_t port);

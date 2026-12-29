@@ -9,6 +9,91 @@
 
 namespace sph {
 
+namespace {
+
+std::string peepholeOptimizeFunctionAsm(const std::string& rawAsm) {
+    std::vector<std::string> lines;
+    {
+        std::istringstream iss(rawAsm);
+        std::string ln;
+        while (std::getline(iss, ln)) {
+            lines.push_back(std::move(ln));
+        }
+    }
+
+    auto trimLine = [](std::string_view sv) -> std::string_view {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) sv.remove_suffix(1);
+        return sv;
+    };
+
+    auto parseMovPair = [&](std::string_view trimmed, std::string_view& outMnemonic,
+                            std::string_view& outDst, std::string_view& outSrc) -> bool {
+        size_t sp = trimmed.find(' ');
+        if (sp == std::string_view::npos) return false;
+        outMnemonic = trimmed.substr(0, sp);
+        if (outMnemonic != "mov" && outMnemonic != "movaps" && outMnemonic != "movups" &&
+            outMnemonic != "movapd" && outMnemonic != "movupd" &&
+            outMnemonic != "movss" && outMnemonic != "movsd") {
+            return false;
+        }
+        std::string_view rest = trimLine(trimmed.substr(sp + 1));
+        size_t comma = rest.find(',');
+        if (comma == std::string_view::npos) return false;
+        outDst = trimLine(rest.substr(0, comma));
+        outSrc = trimLine(rest.substr(comma + 1));
+        return !outDst.empty() && !outSrc.empty();
+    };
+
+    std::ostringstream out;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string_view cur = trimLine(lines[i]);
+
+        // 1. Eliminate self-moves: mov reg, reg (note: keep 32-bit `mov eax, eax` zero-extension if ever emitted? Wait: `mov eax, eax` has dst==src and zero-extends upper 32 bits; only drop 64-bit GPR or XMM self-moves!)
+        std::string_view mn, dst, src;
+        if (parseMovPair(cur, mn, dst, src)) {
+            if (dst == src && dst.front() != '[') {
+                bool isReg64OrXmm = (dst.rfind("xmm", 0) == 0) ||
+                                    (dst.size() >= 2 && dst.front() == 'r' && dst.back() != 'd' && dst.back() != 'w' && dst.back() != 'b');
+                if (isReg64OrXmm) {
+                    continue;
+                }
+            }
+        }
+
+        // 2. Eliminate fallthrough `jmp .LBL` immediately preceding `.LBL:`
+        if (cur.rfind("jmp ", 0) == 0 && i + 1 < lines.size()) {
+            std::string_view target = trimLine(cur.substr(4));
+            std::string_view nextTrim = trimLine(lines[i + 1]);
+            if (!target.empty() && nextTrim.size() == target.size() + 1 &&
+                nextTrim.back() == ':' && nextTrim.substr(0, target.size()) == target) {
+                continue;
+            }
+        }
+
+        // 3. Eliminate redundant immediate reload of just-stored stack slot:
+        //    mov [rbp - K], rX  (or qword ptr [rbp - K], rX)
+        //    mov rX, [rbp - K]  (same 64-bit GPR or XMM register and exact memory operand)
+        out << lines[i] << "\n";
+        if (parseMovPair(cur, mn, dst, src) && i + 1 < lines.size()) {
+            bool dstIsMem = (dst.find('[') != std::string_view::npos);
+            bool srcIsReg64OrXmm = (src.rfind("xmm", 0) == 0) ||
+                                   (src.size() >= 2 && src.front() == 'r' && src.back() != 'd' && src.back() != 'w' && src.back() != 'b');
+            if (dstIsMem && srcIsReg64OrXmm) {
+                std::string_view mn2, dst2, src2;
+                if (parseMovPair(trimLine(lines[i + 1]), mn2, dst2, src2)) {
+                    if (mn2 == mn && dst2 == src && src2 == dst) {
+                        ++i; // Skip redundant reload
+                    }
+                }
+            }
+        }
+    }
+    return out.str();
+}
+
+} // namespace
+
 bool X86_64CodeGen::isAggregateType(const std::shared_ptr<Type>& type) noexcept {
     return type && (type->isStruct() || type->isClass() || type->isUnion() ||
                     type->isArray() || type->isSlice() || type->isInterface() ||
@@ -547,7 +632,16 @@ void X86_64CodeGen::generate(const IRModule& module) {
 
     for (const auto& fn : module.getFunctions()) {
         if (!fn->isDeclaration()) {
-            generateFunction(*fn);
+            if (m_optLevel >= OptimizationLevel::O1 && !m_debugInfo) {
+                std::ostringstream fnStream;
+                std::ostream* prevOut = m_pOut;
+                m_pOut = &fnStream;
+                generateFunction(*fn);
+                m_pOut = prevOut;
+                m_out << peepholeOptimizeFunctionAsm(fnStream.str());
+            } else {
+                generateFunction(*fn);
+            }
             m_out << "\n";
         }
     }
@@ -1590,7 +1684,7 @@ bool X86_64CodeGen::tryEmitSimdIntrinsic(const CallInst& callInst) {
     const auto& args = callInst.getArgs();
 
     if ((simdName == "sph_simd_i32x4_zero" || simdName == "sph_simd_f32x4_zero" ||
-         simdName == "sph_simd_f64x2_zero") && args.size() == 1) {
+         simdName == "sph_simd_f64x2_zero" || simdName == "sph_simd_i64x2_zero") && args.size() == 1) {
         loadValueToReg(*args[0], "rax");
         m_out << "  pxor xmm0, xmm0\n";
         m_out << "  movdqu [rax], xmm0\n";
@@ -1598,8 +1692,9 @@ bool X86_64CodeGen::tryEmitSimdIntrinsic(const CallInst& callInst) {
     }
 
     if ((simdName == "sph_simd_i32x4_load" || simdName == "sph_simd_f32x4_load" ||
-         simdName == "sph_simd_f64x2_load" || simdName == "sph_simd_i32x4_store" ||
-         simdName == "sph_simd_f32x4_store" || simdName == "sph_simd_f64x2_store") && args.size() == 2) {
+         simdName == "sph_simd_f64x2_load" || simdName == "sph_simd_i64x2_load" ||
+         simdName == "sph_simd_i32x4_store" || simdName == "sph_simd_f32x4_store" ||
+         simdName == "sph_simd_f64x2_store" || simdName == "sph_simd_i64x2_store") && args.size() == 2) {
         loadValueToReg(*args[0], "rax");
         loadValueToReg(*args[1], "rcx");
         m_out << "  movdqu xmm0, [rcx]\n";
@@ -1630,12 +1725,22 @@ bool X86_64CodeGen::tryEmitSimdIntrinsic(const CallInst& callInst) {
         return true;
     }
 
+    if (simdName == "sph_simd_i64x2_splat" && args.size() == 2) {
+        loadValueToReg(*args[0], "rax");
+        loadValueToReg(*args[1], "rcx");
+        m_out << "  movq xmm0, rcx\n";
+        m_out << "  punpcklqdq xmm0, xmm0\n";
+        m_out << "  movdqu [rax], xmm0\n";
+        return true;
+    }
+
     struct BinSseSpec {
         const char* name;
         const char* opcode;
     };
     static const BinSseSpec binSpecs[] = {
         {"sph_simd_i32x4_add", "paddd"}, {"sph_simd_i32x4_sub", "psubd"},
+        {"sph_simd_i64x2_add", "paddq"}, {"sph_simd_i64x2_sub", "psubq"},
         {"sph_simd_f32x4_add", "addps"}, {"sph_simd_f32x4_sub", "subps"},
         {"sph_simd_f32x4_mul", "mulps"}, {"sph_simd_f32x4_div", "divps"},
         {"sph_simd_f32x4_min", "minps"}, {"sph_simd_f32x4_max", "maxps"},
@@ -1675,6 +1780,16 @@ bool X86_64CodeGen::tryEmitSimdIntrinsic(const CallInst& callInst) {
         m_out << (simdName == "sph_simd_f32x4_abs" ? "  psrld xmm1, 1\n  andps xmm0, xmm1\n"
                                                     : "  psrlq xmm1, 1\n  andpd xmm0, xmm1\n");
         m_out << "  movups [rax], xmm0\n";
+        return true;
+    }
+
+    if (simdName == "sph_simd_i64x2_sum" && args.size() == 1) {
+        loadValueToReg(*args[0], "rcx");
+        m_out << "  movdqu xmm0, [rcx]\n";
+        m_out << "  pshufd xmm1, xmm0, 78\n";
+        m_out << "  paddq xmm0, xmm1\n";
+        m_out << "  movq rax, xmm0\n";
+        storeRegToValue("rax", callInst);
         return true;
     }
 

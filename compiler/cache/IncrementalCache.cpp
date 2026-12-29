@@ -278,6 +278,8 @@ std::string IncrementalCache::computeKey(const IncrementalCacheKeyInput& input) 
         (input.useLlvmBackend ? "L1" : "L0") +
         (input.noPie ? "P0" : "P1") +
         (input.isGui ? "W1" : "W0") +
+        ":M=" + std::to_string(input.memoryLimitBytes) +
+        ":A=" + std::to_string(input.arenaInitialBytes) +
         ":" + input.sanitizeFlags;
     feedLengthPrefixed(&ctx, flags);
 

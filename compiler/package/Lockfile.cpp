@@ -36,20 +36,56 @@ std::string Lockfile::computeSha256(const std::string& data) {
 }
 
 std::string Lockfile::computeFileSha256(const std::filesystem::path& filePath) {
-    if (!std::filesystem::exists(filePath)) return "";
+    std::error_code ec;
+    if (!std::filesystem::exists(filePath, ec)) return "";
     std::ifstream in(filePath, std::ios::binary);
     if (!in.is_open()) return "";
-    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return computeSha256(content);
+
+    sph_sha256_ctx ctx;
+    sph_sha256_init(&ctx);
+    uint8_t chunk[65536];
+    while (in) {
+        in.read(reinterpret_cast<char*>(chunk), sizeof(chunk));
+        std::streamsize got = in.gcount();
+        if (got > 0) {
+            sph_sha256_update(&ctx, chunk, static_cast<size_t>(got));
+        }
+    }
+    uint8_t digest[32];
+    sph_sha256_final(&ctx, digest);
+    static const char hexDigits[] = "0123456789abcdef";
+    char out[65];
+    for (size_t i = 0; i < 32U; ++i) {
+        out[i * 2] = hexDigits[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hexDigits[digest[i] & 0x0f];
+    }
+    out[64] = '\0';
+    sph_sha256_secure_zero(digest, sizeof(digest));
+    return std::string(out);
 }
 
 std::string Lockfile::computeDirSha256(const std::filesystem::path& dirPath) {
     std::error_code ec;
     if (!std::filesystem::exists(dirPath, ec)) return "";
+    std::filesystem::path canonBase = std::filesystem::weakly_canonical(dirPath, ec);
+    if (ec || canonBase.empty()) return "";
+    std::string basePrefix = canonBase.generic_string();
+    if (!basePrefix.empty() && basePrefix.back() != '/') {
+        basePrefix.push_back('/');
+    }
+
     std::vector<std::pair<std::string, std::filesystem::path>> files;
     for (auto it = std::filesystem::recursive_directory_iterator(dirPath, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
         if (it->is_symlink(ec)) {
+            std::filesystem::path resolved = std::filesystem::weakly_canonical(it->path(), ec);
+            std::string resStr = ec ? "" : resolved.generic_string();
+            bool inside = !resStr.empty() &&
+                          (resStr == canonBase.generic_string() || resStr.rfind(basePrefix, 0) == 0);
+            if (!inside) {
+                // Reject package directories containing symlinks escaping the package root
+                return "";
+            }
             continue;
         }
         if (it->is_directory(ec) && it->path().filename() == ".git") {

@@ -1,6 +1,6 @@
 [project]
 name = "santientphp"
-version = "0.3.2"
+version = "0.3.4"
 entry = "examples/hello.sph"
 
 [compiler]

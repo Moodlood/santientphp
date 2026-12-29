@@ -4,6 +4,8 @@ import "std/core.sph";
 import "std/io.sph";
 import "std/fs.sph";
 import "std/collections.sph";
+import "std/crypto.sph";
+import "std/json.sph";
 import "std/async.sph";
 import "std/thread.sph";
 
@@ -83,5 +85,26 @@ fn test_stdlib_v032_collections_async_thread(): void {
     Thread::join(t1);
     Thread::join(t2);
     assert(shared->load() == 200, "AtomicI64 across two threads == 200");
+}
+
+#[test]
+fn test_stdlib_v034_hmac_and_json_escape(): void {
+    let mac: string = crypto_hmac_sha256("Jefe", "what do ya want for nothing?");
+    assert(mac == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "RFC 4231 HMAC-SHA256 matches");
+    assert(crypto_hmac_verify("Jefe", "what do ya want for nothing?", mac), "crypto_hmac_verify accepts valid MAC");
+    assert(!crypto_hmac_verify("Jefe", "tampered", mac), "crypto_hmac_verify rejects tampered payload");
+    unsafe {
+        free(str_as_ptr(mac));
+    }
+
+    let plain: string = "safe_ascii_123";
+    assert(json_escape(plain) == "safe_ascii_123", "json_escape fast-path preserves safe ASCII");
+    let raw: string = "a\"b\\c\nd\te";
+    let esc: string = json_escape(raw);
+    assert(esc == "a\\\"b\\\\c\\nd\\te", "json_escape escapes quotes, backslashes, and control chars");
+    let wrapped: string = "{\"k\":\"" . esc . "\"}";
+    let parsed: JsonDoc = json_parse(wrapped).unwrap();
+    let v_idx: i64 = parsed.get(parsed.root(), "k").unwrap();
+    assert(parsed.as_str(v_idx).unwrap() == raw, "json_escape round-trips through json_parse");
 }
 

@@ -21,6 +21,8 @@ struct IncrementalCacheKeyInput {
     bool isGui = false;
     std::string sanitizeFlags;
     std::string compilerAbiTag;
+    int64_t memoryLimitBytes = 0;
+    int64_t arenaInitialBytes = 0;
 };
 
 struct CachedBuildArtifact {
