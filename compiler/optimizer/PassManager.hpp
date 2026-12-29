@@ -15,6 +15,7 @@ public:
 
     void addFunctionPass(std::unique_ptr<FunctionPass> pass);
     void addModulePass(std::unique_ptr<ModulePass> pass);
+    void addPostModulePass(std::unique_ptr<ModulePass> pass);
 
     [[nodiscard]] OptimizationLevel getLevel() const noexcept { return m_level; }
     void setLevel(OptimizationLevel level) noexcept { m_level = level; }
@@ -39,6 +40,7 @@ private:
     CompileProfiler* m_profiler{nullptr};
     std::vector<std::unique_ptr<FunctionPass>> m_functionPasses;
     std::vector<std::unique_ptr<ModulePass>> m_modulePasses;
+    std::vector<std::unique_ptr<ModulePass>> m_postModulePasses;
 };
 
 } // namespace sph

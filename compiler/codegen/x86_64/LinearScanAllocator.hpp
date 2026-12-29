@@ -28,9 +28,14 @@ public:
 
     [[nodiscard]] const std::string& getRegister(const IRValue* val) const;
     [[nodiscard]] bool hasRegister(const IRValue* val) const;
+    [[nodiscard]] const std::string& getFloatRegister(const IRValue* val) const;
+    [[nodiscard]] bool hasFloatRegister(const IRValue* val) const;
     [[nodiscard]] bool isSpilled(const IRValue* val) const;
     [[nodiscard]] const std::vector<std::string>& getUsedCalleeSavedRegs() const noexcept {
         return m_usedCalleeSaved;
+    }
+    [[nodiscard]] const std::vector<std::string>& getUsedCalleeSavedXmmRegs() const noexcept {
+        return m_usedCalleeSavedXmm;
     }
 
 private:
@@ -46,8 +51,10 @@ private:
     std::unordered_map<const IRValue*, std::unordered_set<const IRValue*>> m_interference;
     std::unordered_set<const IRValue*> m_liveAcrossCall;
     std::unordered_map<const IRValue*, std::string> m_physRegs;
+    std::unordered_map<const IRValue*, std::string> m_floatPhysRegs;
     std::unordered_set<const IRValue*> m_spilled;
     std::vector<std::string> m_usedCalleeSaved;
+    std::vector<std::string> m_usedCalleeSavedXmm;
     std::string m_emptyStr;
 };
 

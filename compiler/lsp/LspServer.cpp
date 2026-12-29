@@ -435,6 +435,9 @@ void LspServer::publishDiagnostics(const std::string& uri, const std::string& te
             {"source", JsonValue("sphc")},
             {"message", JsonValue(diag.message)}
         };
+        if (!diag.code.empty()) {
+            d["code"] = JsonValue(diag.code);
+        }
         diagArray.push_back(std::move(d));
     }
 
@@ -605,56 +608,71 @@ JsonValue LspServer::handleHover(const JsonValue& /*id*/, const JsonValue& param
     } else if (word == "GuiEvent") {
         markdown = "```santientphp\n#[repr(C)] struct GuiEvent\n```\nLow-level C-compatible GUI event structure for Win32 message procedure hooks.";
     } else {
-        // 2. Check AST for declared symbols (via AST cache)
-        auto program = getOrParseProgram(uri, it->second.text);
-
-        if (program) {
-            for (const auto& fn : program->getFunctions()) {
+        // 2. Check AST for declared symbols across the current file and imported/workspace files
+        auto lookupInProgram = [&](const std::shared_ptr<ProgramAST>& prog) -> std::string {
+            if (!prog) return "";
+            for (const auto& fn : prog->getFunctions()) {
                 if (fn->getName() == word) {
                     std::ostringstream sig;
                     sig << "```santientphp\n";
                     if (fn->isAsync()) sig << "async ";
                     sig << "fn " << fn->getName() << "(";
-                    const auto& params = fn->getParams();
-                    for (size_t p = 0; p < params.size(); ++p) {
+                    const auto& fnParams = fn->getParams();
+                    for (size_t p = 0; p < fnParams.size(); ++p) {
                         if (p > 0) sig << ", ";
-                        if (params[p].isByRef) sig << "&";
-                        sig << params[p].name << ": " << params[p].type;
+                        if (fnParams[p].isByRef) sig << "&";
+                        sig << fnParams[p].name << ": " << fnParams[p].type;
                     }
                     sig << "): " << fn->getReturnType() << "\n```";
-                    markdown = sig.str();
-                    break;
+                    return sig.str();
                 }
             }
-            if (markdown.empty()) {
-                for (const auto& st : program->getStructs()) {
-                    if (st->getName() == word) {
+            for (const auto& st : prog->getStructs()) {
+                if (st->getName() == word) {
+                    std::ostringstream sig;
+                    sig << "```santientphp\nstruct " << st->getName() << " {\n";
+                    for (const auto& f : st->getFields()) {
+                        sig << "    " << f.name << ": " << f.type << ",\n";
+                    }
+                    sig << "}\n```";
+                    return sig.str();
+                }
+            }
+            for (const auto& cl : prog->getClasses()) {
+                if (cl->getName() == word) {
+                    return "```santientphp\nclass " + cl->getName() + "\n```";
+                }
+                for (const auto& m : cl->getMethods()) {
+                    if (m && m->getName() == word) {
                         std::ostringstream sig;
-                        sig << "```santientphp\nstruct " << st->getName() << " {\n";
-                        for (const auto& f : st->getFields()) {
-                            sig << "    " << f.name << ": " << f.type << ",\n";
+                        sig << "```santientphp\n// " << cl->getName() << "::" << m->getName() << "\nfn "
+                            << m->getName() << "(";
+                        const auto& mParams = m->getParams();
+                        for (size_t p = 0; p < mParams.size(); ++p) {
+                            if (p > 0) sig << ", ";
+                            sig << mParams[p].name << ": " << mParams[p].type;
                         }
-                        sig << "}\n```";
-                        markdown = sig.str();
-                        break;
+                        sig << "): " << m->getReturnType() << "\n```";
+                        return sig.str();
                     }
                 }
             }
-            if (markdown.empty()) {
-                for (const auto& cl : program->getClasses()) {
-                    if (cl->getName() == word) {
-                        markdown = "```santientphp\nclass " + cl->getName() + "\n```";
-                        break;
-                    }
+            for (const auto& en : prog->getEnums()) {
+                if (en->getName() == word) {
+                    return "```santientphp\nenum " + en->getName() + "\n```";
                 }
             }
-            if (markdown.empty()) {
-                for (const auto& en : program->getEnums()) {
-                    if (en->getName() == word) {
-                        markdown = "```santientphp\nenum " + en->getName() + "\n```";
-                        break;
-                    }
-                }
+            return "";
+        };
+
+        auto program = getOrParseProgram(uri, it->second.text);
+        markdown = lookupInProgram(program);
+        if (markdown.empty()) {
+            auto docs = collectWorkspaceDocuments(uri);
+            for (const auto& [docUri, docText] : docs) {
+                if (docUri == uri) continue;
+                markdown = lookupInProgram(getOrParseProgram(docUri, docText));
+                if (!markdown.empty()) break;
             }
         }
     }

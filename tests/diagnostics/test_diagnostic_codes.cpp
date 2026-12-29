@@ -1,6 +1,9 @@
 #include "common/test_framework.hpp"
 #include "compiler/diagnostics/Diagnostic.hpp"
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
+#include "compiler/lexer/Lexer.hpp"
+#include "compiler/parser/Parser.hpp"
+#include "compiler/semantic/SemanticAnalyzer.hpp"
 #include "compiler/source/SourceManager.hpp"
 #include <sstream>
 
@@ -105,6 +108,55 @@ TEST_CASE("Diagnostics v0.3.2: Structured JSON output, DiagnosticFix metadata, a
 
     CHECK(!sph::formatDiagnosticExplanation("E0308").empty());
     CHECK(!sph::formatDiagnosticExplanation("E0400").empty());
+    CHECK(!sph::formatDiagnosticExplanation("E0382").empty());
+    CHECK(!sph::formatDiagnosticExplanation("E0502").empty());
+    CHECK(!sph::formatDiagnosticExplanation("E0597").empty());
     CHECK(sph::formatDiagnosticExplanation("E9999").empty());
+}
+
+TEST_CASE("Diagnostics v0.3.3: Lexer, Parser, Semantic, and BorrowChecker emit non-empty E0xxx codes") {
+    {
+        sph::SourceManager sm;
+        uint32_t fid = sm.addSource("lex_err.sph", "<?php\nlet s: string = \"unterminated;\n");
+        std::ostringstream sink;
+        sph::DiagnosticEmitter emitter(sm, &sink);
+        sph::Lexer lex(fid, sm, &emitter);
+        (void)lex.tokenizeAll();
+        CHECK(emitter.hasErrors());
+        CHECK(!emitter.getDiagnostics().empty());
+        CHECK_EQ(emitter.getDiagnostics()[0].code, "E0100");
+    }
+    {
+        sph::SourceManager sm;
+        uint32_t fid = sm.addSource("parse_err.sph", "<?php\nfn main(): i32 { return 1 }\n");
+        std::ostringstream sink;
+        sph::DiagnosticEmitter emitter(sm, &sink);
+        sph::Parser parser(fid, sm, &emitter);
+        (void)parser.parseProgram();
+        CHECK(emitter.hasErrors());
+        CHECK(!emitter.getDiagnostics().empty());
+        CHECK_EQ(emitter.getDiagnostics()[0].code, "E0200");
+    }
+    {
+        sph::SourceManager sm;
+        uint32_t fid = sm.addSource("sem_err.sph",
+            "<?php\n"
+            "fn main(): i32 {\n"
+            "    let x: i32 = \"wrong\";\n"
+            "    return unknown_sym;\n"
+            "}\n");
+        std::ostringstream sink;
+        sph::DiagnosticEmitter emitter(sm, &sink);
+        sph::Parser parser(fid, sm, &emitter);
+        auto prog = parser.parseProgram();
+        CHECK(prog != nullptr);
+        sph::SemanticAnalyzer analyzer(emitter);
+        CHECK(!analyzer.analyze(*prog));
+        CHECK(emitter.getDiagnostics().size() >= 2u);
+        for (const auto& d : emitter.getDiagnostics()) {
+            CHECK(!d.code.empty());
+            CHECK(d.code.rfind("E0", 0) == 0);
+        }
+    }
 }
 

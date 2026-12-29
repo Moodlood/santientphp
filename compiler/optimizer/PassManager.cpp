@@ -11,6 +11,7 @@
 #include "EscapeAnalysisPass.hpp"
 #include "FunctionInliningPass.hpp"
 #include "GVNPass.hpp"
+#include "GlobalDCEPass.hpp"
 #include "LoopInvariantCodeMotionPass.hpp"
 #include "LoopUnrollPass.hpp"
 #include "LoopVectorizePass.hpp"
@@ -33,6 +34,10 @@ void PassManager::addFunctionPass(std::unique_ptr<FunctionPass> pass) {
 
 void PassManager::addModulePass(std::unique_ptr<ModulePass> pass) {
     if (pass) m_modulePasses.push_back(std::move(pass));
+}
+
+void PassManager::addPostModulePass(std::unique_ptr<ModulePass> pass) {
+    if (pass) m_postModulePasses.push_back(std::move(pass));
 }
 
 PassManager PassManager::createForLevel(OptimizationLevel level) {
@@ -78,6 +83,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<TailCallPass>());
         pm.addFunctionPass(std::make_unique<DeadStoreEliminationPass>());
         pm.addFunctionPass(std::make_unique<DeadCodeEliminationPass>());
+        pm.addPostModulePass(std::make_unique<GlobalDCEPass>());
         return pm;
     }
 
@@ -98,6 +104,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<TailCallPass>());
         pm.addFunctionPass(std::make_unique<DeadStoreEliminationPass>());
         pm.addFunctionPass(std::make_unique<DeadCodeEliminationPass>());
+        pm.addPostModulePass(std::make_unique<GlobalDCEPass>());
         return pm;
     }
 
@@ -123,6 +130,7 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
         pm.addFunctionPass(std::make_unique<TailCallPass>());
         pm.addFunctionPass(std::make_unique<DeadStoreEliminationPass>());
         pm.addFunctionPass(std::make_unique<DeadCodeEliminationPass>());
+        pm.addPostModulePass(std::make_unique<GlobalDCEPass>());
         return pm;
     }
 
@@ -131,7 +139,8 @@ PassManager PassManager::createForLevel(OptimizationLevel level) {
 
 bool PassManager::run(IRModule& module) {
     m_verificationFailed = false;
-    if (m_level == OptimizationLevel::O0 && m_functionPasses.empty() && m_modulePasses.empty()) {
+    if (m_level == OptimizationLevel::O0 && m_functionPasses.empty() &&
+        m_modulePasses.empty() && m_postModulePasses.empty()) {
         return false;
     }
 
@@ -198,18 +207,27 @@ bool PassManager::run(IRModule& module) {
         }
     }
 
-    // Run function passes iteratively until fixed point or max iterations
+    // Run function passes iteratively with per-function fixed-point convergence tracking
     size_t maxIterations = (m_level >= OptimizationLevel::O2) ? 8 : 1;
+    std::vector<bool> fnActive(module.getFunctions().size(), true);
 
     for (size_t iter = 0; iter < maxIterations; ++iter) {
         bool iterChanged = false;
-        for (auto& fn : module.getFunctions()) {
-            if (!fn || fn->isDeclaration()) continue;
+        auto& funcs = module.getFunctions();
+        if (fnActive.size() != funcs.size()) {
+            fnActive.assign(funcs.size(), true);
+        }
+        std::vector<bool> fnNextActive(funcs.size(), false);
+        for (size_t fi = 0; fi < funcs.size(); ++fi) {
+            auto& fn = funcs[fi];
+            if (!fn || fn->isDeclaration() || !fnActive[fi]) continue;
+            bool fnModified = false;
             for (auto& fp : m_functionPasses) {
                 {
                     ScopedProfileStage stage(m_profiler, std::string("Opt:") + std::string(fp->getName()));
                     if (fp->runOnFunction(*fn)) {
                         iterChanged = true;
+                        fnModified = true;
                         anyChanged = true;
                         for (auto& bb : fn->getBlocks()) {
                             if (!bb) continue;
@@ -224,11 +242,29 @@ bool PassManager::run(IRModule& module) {
                     return anyChanged;
                 }
             }
+            if (fnModified) {
+                fnNextActive[fi] = true;
+            }
         }
+        fnActive = std::move(fnNextActive);
         if (!iterChanged) break;
     }
 
     syncParents();
+
+    // Run post-optimization module passes (e.g., GlobalDCE after inlining and DCE)
+    for (auto& mp : m_postModulePasses) {
+        {
+            ScopedProfileStage stage(m_profiler, std::string("Opt:") + std::string(mp->getName()));
+            if (mp->runOnModule(module)) {
+                anyChanged = true;
+                syncParents();
+            }
+        }
+        if (!verifyModuleAfterPass(mp->getName())) {
+            return anyChanged;
+        }
+    }
 
     return anyChanged;
 }

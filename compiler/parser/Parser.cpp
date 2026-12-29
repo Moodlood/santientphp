@@ -92,7 +92,7 @@ const Token* Parser::expect(TokenKind kind, const std::string& errMsg) {
 
 void Parser::error(SourceSpan span, std::string message) {
     if (m_diagnostics) {
-        m_diagnostics->emit(Diagnostic::makeError(span, std::move(message)));
+        m_diagnostics->emit(Diagnostic::makeError(span, std::move(message), "E0200"));
     }
 }
 

@@ -1,8 +1,6 @@
 #include "IncrementalCache.hpp"
 #include "compiler/Version.hpp"
-#include "compiler/lexer/Lexer.hpp"
 #include "compiler/optimizer/Pass.hpp"
-#include "compiler/source/SourceManager.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -160,6 +158,78 @@ std::optional<std::filesystem::path> resolveImportCandidate(const std::filesyste
     return std::nullopt;
 }
 
+std::vector<std::string> scanImportPathsFast(const std::string& src) {
+    std::vector<std::string> out;
+    auto isIdent = [](unsigned char c) -> bool {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    auto isWs = [](unsigned char c) -> bool {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+    };
+    const size_t n = src.size();
+    size_t i = 0;
+    while (i < n) {
+        char c = src[i];
+        if (isWs(static_cast<unsigned char>(c))) {
+            ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '/') {
+            i += 2;
+            while (i < n && src[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '#') {
+            ++i;
+            while (i < n && src[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+            i = (i + 1 < n) ? i + 2 : n;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            char q = c;
+            ++i;
+            while (i < n && src[i] != q) {
+                if (src[i] == '\\' && i + 1 < n) ++i;
+                ++i;
+            }
+            if (i < n) ++i;
+            continue;
+        }
+        if (isIdent(static_cast<unsigned char>(c))) {
+            size_t start = i;
+            while (i < n && isIdent(static_cast<unsigned char>(src[i]))) ++i;
+            size_t len = i - start;
+            bool isImportKw = (len == 6 && src.compare(start, 6, "import") == 0) ||
+                              (len == 7 && (src.compare(start, 7, "include") == 0 ||
+                                            src.compare(start, 7, "require") == 0));
+            if (isImportKw) {
+                size_t j = i;
+                while (j < n && isWs(static_cast<unsigned char>(src[j]))) ++j;
+                if (j < n && (src[j] == '"' || src[j] == '\'')) {
+                    char q = src[j++];
+                    size_t strStart = j;
+                    while (j < n && src[j] != q && src[j] != '\n') {
+                        if (src[j] == '\\' && j + 1 < n) ++j;
+                        ++j;
+                    }
+                    if (j < n && src[j] == q) {
+                        out.emplace_back(src.substr(strStart, j - strStart));
+                        i = j + 1;
+                    }
+                }
+            }
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
 void collectTransitiveImports(const std::filesystem::path& filePath,
                               std::unordered_set<std::string>& visited,
                               std::vector<std::filesystem::path>& outFiles) {
@@ -172,26 +242,11 @@ void collectTransitiveImports(const std::filesystem::path& filePath,
     auto content = readWholeFile(filePath);
     if (!content) return;
 
-    // Lex source so comments and string literals never trigger false import edges
-    SourceManager sm;
-    uint32_t fid = sm.addSource(filePath.string(), *content);
-    Lexer lexer(fid, sm);
-    const auto tokens = lexer.tokenizeAll();
-    for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-        TokenKind k = tokens[i].kind;
-        bool isImportKw = (k == TokenKind::KwImport) ||
-                          (k == TokenKind::Identifier &&
-                           (tokens[i].text == "include" || tokens[i].text == "require"));
-        if (isImportKw && tokens[i + 1].kind == TokenKind::StringLiteral) {
-            std::string rel = tokens[i + 1].text;
-            if (rel.size() >= 2 && (rel.front() == '"' || rel.front() == '\'')) {
-                rel = rel.substr(1, rel.size() - 2);
-            }
-            if (auto resolved = resolveImportCandidate(filePath, rel)) {
-                collectTransitiveImports(*resolved, visited, outFiles);
-            } else {
-                outFiles.push_back(std::filesystem::path("__MISSING__") / rel);
-            }
+    for (const auto& rel : scanImportPathsFast(*content)) {
+        if (auto resolved = resolveImportCandidate(filePath, rel)) {
+            collectTransitiveImports(*resolved, visited, outFiles);
+        } else {
+            outFiles.push_back(std::filesystem::path("__MISSING__") / rel);
         }
     }
 }

@@ -61,6 +61,10 @@ private:
     void loadValueToReg(const IRValue& val, const std::string& reg);
     void storeRegToSlot(const std::string& reg, int32_t offset);
     void storeRegToValue(const std::string& reg, const IRValue& val);
+    void loadFloatToXmm(const IRValue& val, const std::string& xmmReg);
+    void storeXmmToFloat(const std::string& xmmReg, const IRValue& val);
+    bool tryDirectRegisterFloatBinaryOp(const BinaryInst& binInst);
+    bool tryEmitSimdIntrinsic(const CallInst& callInst);
     void emitMemoryCopy(const std::string& dstReg, const std::string& srcReg, int32_t byteSize);
     void emitCallArgs(const CallInst& callInst, bool isSret, int32_t dstOffset, bool calleeIsFastCC);
     bool tryEmitShrinkWrappedEntry(const IRFunction& fn,
@@ -108,6 +112,8 @@ private:
     std::unordered_set<const IRValue*> m_foldedPtrs;
     std::vector<std::string> m_usedCalleeSaved;
     std::unordered_map<std::string, int32_t> m_calleeSavedSlots;
+    std::vector<std::string> m_usedCalleeSavedXmm;
+    std::unordered_map<std::string, int32_t> m_calleeSavedXmmSlots;
     int32_t m_currentOffset = 0;
     int32_t m_frameSize = 0;
     bool m_currentFnReturnsSret = false;

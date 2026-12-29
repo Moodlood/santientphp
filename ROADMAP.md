@@ -6,7 +6,16 @@ This roadmap tracks major compiler, runtime, standard library, and ecosystem mil
 
 ---
 
-## v0.3.0 (Current Release) -- Optimization, Memory Management, Security & Tooling
+## v0.3.3 (Current Release) -- Footprint, Performance, Security & Developer Tooling
+
+- Eliminated 405 KB of static `.data` profiler bloat via lazy heap initialization (`g_func_prof_stats`, `g_func_trace_events`) and dynamic `dbghelp.dll` loading, cutting minimal Windows PE console executable size from ~486 KB to < 80 KB
+- Added lock-free 64 KB Slab Chunk Provenance Directory with hazard-pinned lookup (`sph_chunk_dir_pin_slab_ptr`), zero-lock fast-path for `sph_alloc`/`sph_free`/`sph_mem_validate_ptr`, and multi-byte TLS MRU string append fast-path
+- Added post-optimization `GlobalDCEPass` for executable targets, per-function fixed-point convergence tracking in `PassManager`, and a zero-lexer raw-byte transitive import scanner in `IncrementalCache`
+- Upgraded `LinearScanAllocator` and `X86_64CodeGen` with scalar `f32`/`f64` XMM register allocation, inline SSE2 `f32x4`/`f64x2` intrinsics (`splat`, `div`, `sqrt`, `min`, `max`, `abs`, `dot`), general multi-block self-TCO loopification, and non-negative `i64` induction strength reduction
+- Hardened constant-time `crypto_timingsafe_eq` / `crypto_constant_time_eq`, longest-prefix symlink containment (`sph_path_resolve_within_root` and `PackageManager`), fail-closed CSPRNG (`sph_crypto_random_bytes`), and extended protocol/manifest/lockfile fuzzing in `sph_fuzz_lp`
+- Assigned structured `E0xxx` diagnostic codes across lexer, parser, semantic, and borrow-checker passes, added GDB MI2 compound variable expansion (`-var-create` / `-var-list-children`) in `sphc dap`, and enabled cross-file LSP hover and diagnostic code publishing
+
+## v0.3.0 -- v0.3.2 -- Hardening, Sanitizer Gates & Multi-Platform CI
 
 - Zero-atomic TLS slab allocator fast-path, slab-backed `Rc<T>`/`Arc<T>`/`Weak<T>`, empty chunk OS reclamation, 64-bit overflow-checked headers, CSPRNG heap cookies, and lock-free MSB-tagged dynamic `SphValue`
 - Shell-free `Process::run` (`CreateProcessW`/`execvp`) subprocess spawning, PE ASLR/DEP/NX + ELF PIE/RELRO/NX hardening, CSPRNG-seeded SipHash-2-4 runtime maps, HTTP/WebSocket CRLF + Slowloris hardening, and offline Ed25519 + SemVer `sph.lock` verification

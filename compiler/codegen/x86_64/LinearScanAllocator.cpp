@@ -111,13 +111,14 @@ void LinearScanAllocator::computeLiveIntervals() {
             // Record two-address arithmetic coalescing preferences
             auto op = inst->getOpcode();
             if (op == IROpcode::Add || op == IROpcode::Sub || op == IROpcode::Mul ||
-                op == IROpcode::BitwiseAnd || op == IROpcode::BitwiseOr || op == IROpcode::BitwiseXor) {
+                op == IROpcode::BitwiseAnd || op == IROpcode::BitwiseOr || op == IROpcode::BitwiseXor ||
+                (op == IROpcode::Div && inst->getType() && inst->getType()->isFloatingPoint())) {
                 const auto& bin = static_cast<const BinaryInst&>(*inst);
                 if (bin.getLhs() && !bin.getLhs()->isConstant()) {
                     m_coalescePrefs[bin.getLhs().get()].push_back(inst.get());
                     m_coalescePrefs[inst.get()].push_back(bin.getLhs().get());
                 }
-                if ((op != IROpcode::Sub) && bin.getRhs() && !bin.getRhs()->isConstant()) {
+                if ((op != IROpcode::Sub && op != IROpcode::Div) && bin.getRhs() && !bin.getRhs()->isConstant()) {
                     m_coalescePrefs[bin.getRhs().get()].push_back(inst.get());
                     m_coalescePrefs[inst.get()].push_back(bin.getRhs().get());
                 }
@@ -295,79 +296,12 @@ void LinearScanAllocator::computeLiveIntervals() {
 
 void LinearScanAllocator::runLinearScan() {
     m_physRegs.clear();
+    m_floatPhysRegs.clear();
     m_spilled.clear();
     m_usedCalleeSaved.clear();
+    m_usedCalleeSavedXmm.clear();
 
     if (m_intervals.empty()) return;
-
-    // Filter out allocas, big structs, arrays, slices, and floats (handled via XMM/stack)
-    std::vector<LiveInterval*> candidates;
-    for (auto& li : m_intervals) {
-        if (!li.value) continue;
-        auto type = li.value->getType();
-        if (li.value->isInstruction()) {
-            auto op = static_cast<const IRInstruction*>(li.value)->getOpcode();
-            if (op == IROpcode::Alloca) continue;
-        }
-        if (type->isStruct() || type->isArray() || type->isSlice() || type->isFloatingPoint()) {
-            continue;
-        }
-        candidates.push_back(&li);
-    }
-
-    std::sort(candidates.begin(), candidates.end(), [](const LiveInterval* a, const LiveInterval* b) {
-        if (a->start != b->start) return a->start < b->start;
-        return a->end < b->end;
-    });
-
-    std::vector<std::string> calleeSavedRegs = {"rbx", "r12", "r13", "r14", "r15"};
-    if (!m_isSysV) {
-        calleeSavedRegs.push_back("rsi");
-        calleeSavedRegs.push_back("rdi");
-    }
-    const std::vector<std::string> callerSavedRegs = {"r8", "r9"};
-
-    auto isCalleeSavedReg = [&](const std::string& reg) {
-        return std::find(calleeSavedRegs.begin(), calleeSavedRegs.end(), reg) != calleeSavedRegs.end();
-    };
-
-    std::vector<LiveInterval*> active;
-    std::unordered_set<std::string> freeCalleeRegs(calleeSavedRegs.begin(), calleeSavedRegs.end());
-    std::unordered_set<std::string> freeCallerRegs(callerSavedRegs.begin(), callerSavedRegs.end());
-
-    auto popDeterministicFree = [&](const std::vector<std::string>& order,
-                                    std::unordered_set<std::string>& freeSet) -> std::string {
-        for (const auto& r : order) {
-            if (freeSet.erase(r) > 0) return r;
-        }
-        return "";
-    };
-
-    auto regInUseByActive = [&](const std::string& reg, const LiveInterval* skip) -> bool {
-        for (const auto* act : active) {
-            if (act != skip && act->assignedReg == reg) return true;
-        }
-        return false;
-    };
-
-    auto expireOldIntervals = [&](int currentStart) {
-        for (auto it = active.begin(); it != active.end(); ) {
-            if ((*it)->end < currentStart) {
-                const std::string reg = (*it)->assignedReg;
-                LiveInterval* dying = *it;
-                it = active.erase(it);
-                if (!regInUseByActive(reg, dying)) {
-                    if (isCalleeSavedReg(reg)) {
-                        freeCalleeRegs.insert(reg);
-                    } else {
-                        freeCallerRegs.insert(reg);
-                    }
-                }
-            } else {
-                ++it;
-            }
-        }
-    };
 
     // Call points inside instruction index space (values strictly spanning across a call need callee-saved)
     std::vector<int> callPoints;
@@ -397,114 +331,200 @@ void LinearScanAllocator::runLinearScan() {
         return false;
     };
 
-    auto canShareRegWithActive = [&](const LiveInterval* current, const std::string& reg) -> bool {
-        for (const auto* act : active) {
-            if (act->assignedReg == reg && valuesInterfere(act->value, current->value)) {
-                return false;
+    auto allocatePool = [&](std::vector<LiveInterval*>& candidates,
+                            const std::vector<std::string>& calleeSavedRegs,
+                            const std::vector<std::string>& callerSavedRegs,
+                            std::unordered_map<const IRValue*, std::string>& regMap,
+                            std::vector<std::string>& usedCalleeSavedOut) {
+        if (candidates.empty()) return;
+
+        std::sort(candidates.begin(), candidates.end(), [](const LiveInterval* a, const LiveInterval* b) {
+            if (a->start != b->start) return a->start < b->start;
+            return a->end < b->end;
+        });
+
+        auto isCalleeSavedReg = [&](const std::string& reg) {
+            return std::find(calleeSavedRegs.begin(), calleeSavedRegs.end(), reg) != calleeSavedRegs.end();
+        };
+
+        std::vector<LiveInterval*> active;
+        std::unordered_set<std::string> freeCalleeRegs(calleeSavedRegs.begin(), calleeSavedRegs.end());
+        std::unordered_set<std::string> freeCallerRegs(callerSavedRegs.begin(), callerSavedRegs.end());
+
+        auto popDeterministicFree = [&](const std::vector<std::string>& order,
+                                        std::unordered_set<std::string>& freeSet) -> std::string {
+            for (const auto& r : order) {
+                if (freeSet.erase(r) > 0) return r;
             }
-        }
-        return true;
-    };
+            return "";
+        };
 
-    for (auto* current : candidates) {
-        expireOldIntervals(current->start);
-
-        bool crossesCall = spansCall(*current);
-        std::string chosenReg;
-
-        // Try copy-coalescing hint first (Phi <-> incoming or two-address Arithmetic)
-        auto prefIt = m_coalescePrefs.find(current->value);
-        if (prefIt != m_coalescePrefs.end()) {
-            for (const IRValue* prefVal : prefIt->second) {
-                auto regIt = m_physRegs.find(prefVal);
-                if (regIt == m_physRegs.end()) continue;
-                const std::string& hintReg = regIt->second;
-                if (crossesCall && !isCalleeSavedReg(hintReg)) continue;
-
-                // Ensure hintReg is either completely free or all active holders do not interfere with current
-                if (freeCallerRegs.count(hintReg) || freeCalleeRegs.count(hintReg) ||
-                    canShareRegWithActive(current, hintReg)) {
-                    chosenReg = hintReg;
-                    freeCallerRegs.erase(hintReg);
-                    freeCalleeRegs.erase(hintReg);
-                    break;
-                }
-            }
-        }
-
-        // Also allow coalescing against an active register holding an interval whose end == current->start
-        if (chosenReg.empty()) {
+        auto regInUseByActive = [&](const std::string& reg, const LiveInterval* skip) -> bool {
             for (const auto* act : active) {
-                if (act->end == current->start && !valuesInterfere(act->value, current->value)) {
-                    if (crossesCall && !isCalleeSavedReg(act->assignedReg)) continue;
-                    // Prefer only when explicitly hinted OR when no free register exists below
-                    break;
+                if (act != skip && act->assignedReg == reg) return true;
+            }
+            return false;
+        };
+
+        auto expireOldIntervals = [&](int currentStart) {
+            for (auto it = active.begin(); it != active.end(); ) {
+                if ((*it)->end < currentStart) {
+                    const std::string reg = (*it)->assignedReg;
+                    LiveInterval* dying = *it;
+                    it = active.erase(it);
+                    if (!regInUseByActive(reg, dying)) {
+                        if (isCalleeSavedReg(reg)) {
+                            freeCalleeRegs.insert(reg);
+                        } else {
+                            freeCallerRegs.insert(reg);
+                        }
+                    }
+                } else {
+                    ++it;
                 }
             }
-        }
+        };
 
-        if (chosenReg.empty()) {
-            if (crossesCall) {
-                chosenReg = popDeterministicFree(calleeSavedRegs, freeCalleeRegs);
-            } else {
-                chosenReg = popDeterministicFree(callerSavedRegs, freeCallerRegs);
-                if (chosenReg.empty()) {
+        auto canShareRegWithActive = [&](const LiveInterval* current, const std::string& reg) -> bool {
+            for (const auto* act : active) {
+                if (act->assignedReg == reg && valuesInterfere(act->value, current->value)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        for (auto* current : candidates) {
+            expireOldIntervals(current->start);
+
+            bool crossesCall = spansCall(*current);
+            std::string chosenReg;
+
+            // Try copy-coalescing hint first (Phi <-> incoming or two-address Arithmetic)
+            auto prefIt = m_coalescePrefs.find(current->value);
+            if (prefIt != m_coalescePrefs.end()) {
+                for (const IRValue* prefVal : prefIt->second) {
+                    auto regIt = regMap.find(prefVal);
+                    if (regIt == regMap.end()) continue;
+                    const std::string& hintReg = regIt->second;
+                    if (crossesCall && !isCalleeSavedReg(hintReg)) continue;
+
+                    if (freeCallerRegs.count(hintReg) || freeCalleeRegs.count(hintReg) ||
+                        canShareRegWithActive(current, hintReg)) {
+                        chosenReg = hintReg;
+                        freeCallerRegs.erase(hintReg);
+                        freeCalleeRegs.erase(hintReg);
+                        break;
+                    }
+                }
+            }
+
+            if (chosenReg.empty()) {
+                if (crossesCall) {
                     chosenReg = popDeterministicFree(calleeSavedRegs, freeCalleeRegs);
-                }
-            }
-        }
-
-        if (!chosenReg.empty()) {
-            current->assignedReg = chosenReg;
-            m_physRegs[current->value] = chosenReg;
-            active.push_back(current);
-
-            if (isCalleeSavedReg(chosenReg)) {
-                if (std::find(m_usedCalleeSaved.begin(), m_usedCalleeSaved.end(), chosenReg) == m_usedCalleeSaved.end()) {
-                    m_usedCalleeSaved.push_back(chosenReg);
-                }
-            }
-        } else {
-            // Weighted spill heuristic: protect hot inner-loop variables over outer/cold ones
-            LiveInterval* toSpill = nullptr;
-            auto bestVictimScore = [&](const LiveInterval* cand) {
-                // Evict only non-shared registers usable by current
-                return std::make_pair(cand->spillCost, -static_cast<int64_t>(cand->end));
-            };
-
-            for (auto* act : active) {
-                if (crossesCall && !isCalleeSavedReg(act->assignedReg)) continue;
-                if (regInUseByActive(act->assignedReg, act)) continue; // Shared web
-                if (!toSpill || bestVictimScore(act) < bestVictimScore(toSpill)) {
-                    toSpill = act;
+                } else {
+                    chosenReg = popDeterministicFree(callerSavedRegs, freeCallerRegs);
+                    if (chosenReg.empty()) {
+                        chosenReg = popDeterministicFree(calleeSavedRegs, freeCalleeRegs);
+                    }
                 }
             }
 
-            if (toSpill &&
-                (toSpill->spillCost < current->spillCost ||
-                 (toSpill->spillCost == current->spillCost && toSpill->end > current->end))) {
-                std::string stolenReg = toSpill->assignedReg;
-                toSpill->assignedReg.clear();
-                toSpill->isSpilled = true;
-                m_physRegs.erase(toSpill->value);
-                m_spilled.insert(toSpill->value);
-                active.erase(std::find(active.begin(), active.end(), toSpill));
-
-                current->assignedReg = stolenReg;
-                m_physRegs[current->value] = stolenReg;
+            if (!chosenReg.empty()) {
+                current->assignedReg = chosenReg;
+                regMap[current->value] = chosenReg;
                 active.push_back(current);
 
-                if (isCalleeSavedReg(stolenReg)) {
-                    if (std::find(m_usedCalleeSaved.begin(), m_usedCalleeSaved.end(), stolenReg) == m_usedCalleeSaved.end()) {
-                        m_usedCalleeSaved.push_back(stolenReg);
+                if (isCalleeSavedReg(chosenReg)) {
+                    if (std::find(usedCalleeSavedOut.begin(), usedCalleeSavedOut.end(), chosenReg) == usedCalleeSavedOut.end()) {
+                        usedCalleeSavedOut.push_back(chosenReg);
                     }
                 }
             } else {
-                current->isSpilled = true;
-                m_spilled.insert(current->value);
+                // Weighted spill heuristic: protect hot inner-loop variables over outer/cold ones
+                LiveInterval* toSpill = nullptr;
+                auto bestVictimScore = [&](const LiveInterval* cand) {
+                    return std::make_pair(cand->spillCost, -static_cast<int64_t>(cand->end));
+                };
+
+                for (auto* act : active) {
+                    if (crossesCall && !isCalleeSavedReg(act->assignedReg)) continue;
+                    if (regInUseByActive(act->assignedReg, act)) continue;
+                    if (!toSpill || bestVictimScore(act) < bestVictimScore(toSpill)) {
+                        toSpill = act;
+                    }
+                }
+
+                if (toSpill &&
+                    (toSpill->spillCost < current->spillCost ||
+                     (toSpill->spillCost == current->spillCost && toSpill->end > current->end))) {
+                    std::string stolenReg = toSpill->assignedReg;
+                    toSpill->assignedReg.clear();
+                    toSpill->isSpilled = true;
+                    regMap.erase(toSpill->value);
+                    m_spilled.insert(toSpill->value);
+                    active.erase(std::find(active.begin(), active.end(), toSpill));
+
+                    current->assignedReg = stolenReg;
+                    regMap[current->value] = stolenReg;
+                    active.push_back(current);
+
+                    if (isCalleeSavedReg(stolenReg)) {
+                        if (std::find(usedCalleeSavedOut.begin(), usedCalleeSavedOut.end(), stolenReg) == usedCalleeSavedOut.end()) {
+                            usedCalleeSavedOut.push_back(stolenReg);
+                        }
+                    }
+                } else {
+                    current->isSpilled = true;
+                    m_spilled.insert(current->value);
+                }
             }
         }
+    };
+
+    // Partition scalar GPR vs scalar FP intervals (excluding allocas and aggregates).
+    // Address-producing instructions (GetFieldPtr/GetElementPtr/AddressOf) hold 64-bit pointers
+    // even when their IR type records the pointee scalar/aggregate type.
+    std::vector<LiveInterval*> gprCandidates;
+    std::vector<LiveInterval*> fpCandidates;
+    for (auto& li : m_intervals) {
+        if (!li.value) continue;
+        auto type = li.value->getType();
+        bool isAddressProducer = false;
+        if (li.value->isInstruction()) {
+            auto op = static_cast<const IRInstruction*>(li.value)->getOpcode();
+            if (op == IROpcode::Alloca) continue;
+            if (op == IROpcode::GetFieldPtr || op == IROpcode::GetElementPtr || op == IROpcode::AddressOf) {
+                isAddressProducer = true;
+            }
+        }
+        if (!isAddressProducer && (type->isStruct() || type->isArray() || type->isSlice() || type->isVector())) {
+            continue;
+        }
+        if (!isAddressProducer && type->isFloatingPoint()) {
+            fpCandidates.push_back(&li);
+        } else {
+            gprCandidates.push_back(&li);
+        }
     }
+
+    std::vector<std::string> gprCalleeSaved = {"rbx", "r12", "r13", "r14", "r15"};
+    if (!m_isSysV) {
+        gprCalleeSaved.push_back("rsi");
+        gprCalleeSaved.push_back("rdi");
+    }
+    const std::vector<std::string> gprCallerSaved = {"r8", "r9"};
+    allocatePool(gprCandidates, gprCalleeSaved, gprCallerSaved, m_physRegs, m_usedCalleeSaved);
+
+    std::vector<std::string> xmmCalleeSaved;
+    std::vector<std::string> xmmCallerSaved;
+    if (m_isSysV) {
+        xmmCallerSaved = {"xmm4", "xmm5", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"};
+    } else {
+        xmmCalleeSaved = {"xmm6", "xmm7", "xmm8", "xmm9"};
+        xmmCallerSaved = {"xmm4", "xmm5"};
+    }
+    allocatePool(fpCandidates, xmmCalleeSaved, xmmCallerSaved, m_floatPhysRegs, m_usedCalleeSavedXmm);
 }
 
 const std::string& LinearScanAllocator::getRegister(const IRValue* val) const {
@@ -517,6 +537,18 @@ const std::string& LinearScanAllocator::getRegister(const IRValue* val) const {
 
 bool LinearScanAllocator::hasRegister(const IRValue* val) const {
     return m_physRegs.count(val) > 0;
+}
+
+const std::string& LinearScanAllocator::getFloatRegister(const IRValue* val) const {
+    auto it = m_floatPhysRegs.find(val);
+    if (it != m_floatPhysRegs.end()) {
+        return it->second;
+    }
+    return m_emptyStr;
+}
+
+bool LinearScanAllocator::hasFloatRegister(const IRValue* val) const {
+    return m_floatPhysRegs.count(val) > 0;
 }
 
 bool LinearScanAllocator::isSpilled(const IRValue* val) const {

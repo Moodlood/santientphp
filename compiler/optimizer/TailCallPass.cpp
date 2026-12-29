@@ -177,16 +177,127 @@ bool TailCallPass::runOnFunction(IRFunction& function) {
     }
 
     bool hasSetJmp = false;
+    bool hasUnsafeFrameOps = false;
     for (const auto& bb : function.getBlocks()) {
+        if (!bb) continue;
         for (const auto& inst : bb->getInstructions()) {
-            if (inst && inst->getOpcode() == IROpcode::SetJmp) {
+            if (!inst) continue;
+            IROpcode op = inst->getOpcode();
+            if (op == IROpcode::SetJmp) {
                 hasSetJmp = true;
-                break;
+            }
+            if (op == IROpcode::Alloca || op == IROpcode::SetJmp || op == IROpcode::AddressOf) {
+                hasUnsafeFrameOps = true;
             }
         }
-        if (hasSetJmp) break;
     }
     if (hasSetJmp) return changed;
+
+    // Convert direct self-tail calls across all basic blocks into a single SSA loop
+    // (safe when no stack Alloca/SetJmp/AddressOf exists in the function).
+    auto tryRewriteSelfTailCallsToLoop = [&](IRFunction& targetFn) -> bool {
+        if (hasUnsafeFrameOps || targetFn.getBlocks().empty()) return false;
+        const auto& fnParams = targetFn.getParameters();
+
+        struct TailSite {
+            IRBasicBlock* bb;
+            std::shared_ptr<CallInst> call;
+        };
+        std::vector<TailSite> sites;
+        DominatorTree dt(targetFn);
+
+        for (const auto& bb : targetFn.getBlocks()) {
+            if (!bb || !dt.isReachable(bb.get())) continue;
+            const auto& insts = bb->getInstructions();
+            if (insts.size() < 2) continue;
+            if (insts.back()->getOpcode() != IROpcode::Ret) continue;
+            if (insts[insts.size() - 2]->getOpcode() != IROpcode::Call) continue;
+            auto call = std::static_pointer_cast<CallInst>(insts[insts.size() - 2]);
+            if (call->isIndirect() || call->getCallee() != targetFn.getName()) continue;
+            if (call->getArgs().size() != fnParams.size()) continue;
+
+            const auto& ret = static_cast<const RetInst&>(*insts.back());
+            bool validRet = targetFn.getReturnType()->isVoid() ||
+                            (ret.hasValue() && ret.getValue().get() == call.get());
+            if (!validRet) continue;
+            sites.push_back({bb.get(), call});
+        }
+        if (sites.empty()) return false;
+
+        IRBasicBlock* oldEntry = targetFn.getEntryBlock();
+        if (!oldEntry) return false;
+        IRBasicBlock* loopHdr = targetFn.createBlock("self_tco.hdr");
+        auto& entryInsts = oldEntry->getInstructions();
+        auto& hdrInsts = loopHdr->getInstructions();
+        hdrInsts = std::move(entryInsts);
+        for (auto& hi : hdrInsts) {
+            if (hi) hi->setParent(loopHdr);
+        }
+        entryInsts.clear();
+        auto jumpHdr = std::make_shared<BranchInst>(loopHdr);
+        jumpHdr->setParent(oldEntry);
+        entryInsts.push_back(jumpHdr);
+
+        for (auto& site : sites) {
+            if (site.bb == oldEntry) site.bb = loopHdr;
+        }
+
+        for (const auto& bb : targetFn.getBlocks()) {
+            if (!bb || bb.get() == loopHdr) continue;
+            for (const auto& inst : bb->getInstructions()) {
+                if (!inst || inst->getOpcode() != IROpcode::Phi) break;
+                auto phi = std::static_pointer_cast<PhiInst>(inst);
+                for (auto& [inBb, inVal] : phi->getIncomingMutable()) {
+                    if (inBb == oldEntry) inBb = loopHdr;
+                }
+            }
+        }
+
+        std::vector<std::shared_ptr<PhiInst>> paramPhis;
+        paramPhis.reserve(fnParams.size());
+        for (size_t i = 0; i < fnParams.size(); ++i) {
+            auto pPhi = std::make_shared<PhiInst>(fnParams[i]->getType(), fnParams[i]->getName() + ".tco");
+            pPhi->setParent(loopHdr);
+            pPhi->addIncoming(oldEntry, fnParams[i]);
+            paramPhis.push_back(pPhi);
+        }
+
+        for (size_t i = 0; i < fnParams.size(); ++i) {
+            const IRValue* oldP = fnParams[i].get();
+            for (const auto& bb : targetFn.getBlocks()) {
+                if (!bb || bb.get() == oldEntry) continue;
+                for (const auto& inst : bb->getInstructions()) {
+                    if (!inst || inst.get() == paramPhis[i].get()) continue;
+                    replaceOperandInInstruction(*inst, oldP, paramPhis[i]);
+                }
+            }
+        }
+
+        for (auto& site : sites) {
+            for (size_t i = 0; i < fnParams.size(); ++i) {
+                paramPhis[i]->addIncoming(site.bb, site.call->getArgs()[i]);
+            }
+            auto& insts = site.bb->getInstructions();
+            insts.pop_back(); // Ret
+            insts.pop_back(); // Call
+            auto backBr = std::make_shared<BranchInst>(loopHdr);
+            backBr->setParent(site.bb);
+            insts.push_back(backBr);
+        }
+
+        std::vector<std::shared_ptr<IRInstruction>> combined;
+        combined.reserve(paramPhis.size() + hdrInsts.size());
+        for (auto& pp : paramPhis) combined.push_back(pp);
+        for (auto& hi : hdrInsts) combined.push_back(std::move(hi));
+        hdrInsts = std::move(combined);
+
+        targetFn.invalidateDefUse();
+        return true;
+    };
+
+    if (tryRewriteSelfTailCallsToLoop(function)) {
+        changed = true;
+    }
 
     for (const auto& bb : function.getBlocks()) {
         const auto& insts = bb->getInstructions();

@@ -54,13 +54,27 @@ bool decodeHexBytes(std::string_view hex, uint8_t* out, size_t expectedBytes) {
 bool isSafeRelativeSubpath(const std::filesystem::path& baseDir, const std::filesystem::path& candidate) {
     std::error_code ec;
     auto absBase = std::filesystem::weakly_canonical(baseDir, ec);
-    if (ec) return false;
+    if (ec || absBase.empty()) return false;
     auto absCand = std::filesystem::weakly_canonical(candidate, ec);
-    if (ec) return false;
+    if (ec || absCand.empty()) return false;
     auto rel = std::filesystem::relative(absCand, absBase, ec);
     if (ec || rel.empty()) return false;
     auto s = rel.generic_string();
-    return s != ".." && s.rfind("../", 0) != 0;
+    if (s == ".." || s.rfind("../", 0) == 0) return false;
+    // Also reject symlinks inside baseDir whose resolved canonical target escapes absBase
+    for (std::filesystem::path p = candidate; !p.empty(); p = p.parent_path()) {
+        std::error_code symEc;
+        if (std::filesystem::is_symlink(p, symEc)) {
+            auto symResolved = std::filesystem::canonical(p, symEc);
+            if (symEc) return false;
+            auto symRel = std::filesystem::relative(symResolved, absBase, symEc);
+            if (symEc || symRel.empty()) return false;
+            auto ss = symRel.generic_string();
+            if (ss == ".." || ss.rfind("../", 0) == 0) return false;
+        }
+        if (p == baseDir || p == absBase || p == p.root_path()) break;
+    }
+    return true;
 }
 
 bool isSafeShellArg(std::string_view s) {

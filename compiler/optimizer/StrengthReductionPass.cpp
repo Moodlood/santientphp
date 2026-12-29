@@ -26,6 +26,63 @@ int countTrailingZeros(int64_t val) {
     return count;
 }
 
+bool isKnownNonNegative(const IRValue* val, int depth = 0) {
+    if (!val || depth > 4) return false;
+    if (const auto* ci = dynamic_cast<const ConstantInt*>(val)) {
+        return ci->getValue() >= 0;
+    }
+    const auto& ty = val->getType();
+    if (ty && (ty->isU8() || ty->isU16() || ty->isU32() || ty->isU64() || ty->isBoolean())) {
+        return true;
+    }
+    if (!val->isInstruction()) return false;
+    const auto* inst = static_cast<const IRInstruction*>(val);
+    if (inst->getOpcode() == IROpcode::BitwiseAnd) {
+        const auto& bin = static_cast<const BinaryInst&>(*inst);
+        if (const auto* cl = dynamic_cast<const ConstantInt*>(bin.getLhs().get())) {
+            if (cl->getValue() >= 0) return true;
+        }
+        if (const auto* cr = dynamic_cast<const ConstantInt*>(bin.getRhs().get())) {
+            if (cr->getValue() >= 0) return true;
+        }
+    } else if (inst->getOpcode() == IROpcode::ShiftRight) {
+        const auto& bin = static_cast<const BinaryInst&>(*inst);
+        if (isKnownNonNegative(bin.getLhs().get(), depth + 1)) return true;
+    } else if (inst->getOpcode() == IROpcode::Add) {
+        const auto& bin = static_cast<const BinaryInst&>(*inst);
+        if (isKnownNonNegative(bin.getLhs().get(), depth + 1) &&
+            isKnownNonNegative(bin.getRhs().get(), depth + 1)) {
+            return true;
+        }
+    } else if (inst->getOpcode() == IROpcode::Cast) {
+        const auto& cast = static_cast<const CastInst&>(*inst);
+        if (isKnownNonNegative(cast.getOperand().get(), depth + 1)) return true;
+    } else if (inst->getOpcode() == IROpcode::Phi) {
+        const auto& phi = static_cast<const PhiInst&>(*inst);
+        if (phi.getIncoming().size() == 2) {
+            bool sawNonNegInit = false;
+            bool sawNonNegStep = false;
+            for (const auto& [pred, inVal] : phi.getIncoming()) {
+                (void)pred;
+                if (const auto* ci = dynamic_cast<const ConstantInt*>(inVal.get())) {
+                    if (ci->getValue() >= 0) sawNonNegInit = true;
+                } else if (inVal && inVal->isInstruction()) {
+                    const auto* step = static_cast<const IRInstruction*>(inVal.get());
+                    if (step->getOpcode() == IROpcode::Add) {
+                        const auto& sbin = static_cast<const BinaryInst&>(*step);
+                        if ((sbin.getLhs().get() == &phi && isKnownNonNegative(sbin.getRhs().get(), depth + 1)) ||
+                            (sbin.getRhs().get() == &phi && isKnownNonNegative(sbin.getLhs().get(), depth + 1))) {
+                            sawNonNegStep = true;
+                        }
+                    }
+                }
+            }
+            if (sawNonNegInit && sawNonNegStep) return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::shared_ptr<IRValue> StrengthReductionPass::reduceBinary(BinaryInst& bin, bool& inPlaceChanged) {
@@ -59,29 +116,26 @@ std::shared_ptr<IRValue> StrengthReductionPass::reduceBinary(BinaryInst& bin, bo
         }
 
         case IROpcode::Div: {
-            // For power-of-two division, if dividend >= 0
-            if (cRhsInt && isPowerOfTwo(cRhsInt->getValue()) && cRhsInt->getValue() > 1) {
-                if (cLhsInt && cLhsInt->getValue() >= 0) {
-                    int shift = countTrailingZeros(cRhsInt->getValue());
-                    bin.setOpcode(IROpcode::ShiftRight);
-                    bin.setRhs(ConstantInt::get(shift, bin.getType()));
-                    inPlaceChanged = true;
-                    return nullptr;
-                }
+            // Power-of-two division when dividend is provably non-negative (shift right)
+            if (cRhsInt && isPowerOfTwo(cRhsInt->getValue()) && cRhsInt->getValue() > 1 &&
+                isKnownNonNegative(lhs.get())) {
+                int shift = countTrailingZeros(cRhsInt->getValue());
+                bin.setOpcode(IROpcode::ShiftRight);
+                bin.setRhs(ConstantInt::get(shift, bin.getType()));
+                inPlaceChanged = true;
+                return nullptr;
             }
             break;
         }
 
         case IROpcode::Mod: {
-            // x % 2^k -> x & (2^k - 1) when x >= 0
-            if (cRhsInt && isPowerOfTwo(cRhsInt->getValue())) {
-                if (cLhsInt && cLhsInt->getValue() >= 0) {
-                    int64_t mask = cRhsInt->getValue() - 1;
-                    bin.setOpcode(IROpcode::BitwiseAnd);
-                    bin.setRhs(ConstantInt::get(mask, bin.getType()));
-                    inPlaceChanged = true;
-                    return nullptr;
-                }
+            // x % 2^k -> x & (2^k - 1) when x is provably non-negative
+            if (cRhsInt && isPowerOfTwo(cRhsInt->getValue()) && isKnownNonNegative(lhs.get())) {
+                int64_t mask = cRhsInt->getValue() - 1;
+                bin.setOpcode(IROpcode::BitwiseAnd);
+                bin.setRhs(ConstantInt::get(mask, bin.getType()));
+                inPlaceChanged = true;
+                return nullptr;
             }
             break;
         }

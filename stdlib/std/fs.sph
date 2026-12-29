@@ -8,6 +8,7 @@ extern "C" fn sph_file_append(path: string, content: string): i32;
 extern "C" fn sph_file_exists(path: string): i32;
 extern "C" fn sph_file_delete(path: string): i32;
 extern "C" fn sph_path_is_within_root(root: string, target: string): i32;
+extern "C" fn sph_path_resolve_within_root(root: string, target: string): i32;
 
 fn read_file(path: string): string {
     return sph_file_read(path);
@@ -52,5 +53,9 @@ fn file_write_all(handle: FileHandle, content: string): bool {
 
 fn path_is_within_root(root: string, target: string): bool {
     return sph_path_is_within_root(root, target) != 0;
+}
+
+fn path_resolve_within_root(root: string, target: string): bool {
+    return sph_path_resolve_within_root(root, target) != 0;
 }
 

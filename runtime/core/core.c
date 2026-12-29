@@ -166,6 +166,8 @@ typedef struct sph_slab_thread_cache {
     uint64_t local_large_hits;
     struct sph_slab_thread_cache* active_prev;
     struct sph_slab_thread_cache* active_next;
+    void* hazard_chunk;
+    void* hazard_table;
 } sph_slab_thread_cache;
 
 static volatile int g_tc_registry_lock = 0;
@@ -286,6 +288,8 @@ static void sph_tc_register(sph_slab_thread_cache* tc) {
 }
 
 static void sph_tc_retire(sph_slab_thread_cache* tc) {
+    __atomic_store_n(&tc->hazard_chunk, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&tc->hazard_table, NULL, __ATOMIC_RELEASE);
     sph_tc_lock();
     g_retired_alloc_count += __atomic_load_n(&tc->local_alloc_count, __ATOMIC_RELAXED);
     g_retired_free_count += __atomic_load_n(&tc->local_free_count, __ATOMIC_RELAXED);
@@ -315,6 +319,8 @@ static void sph_tc_retire(sph_slab_thread_cache* tc) {
     sph_tc_unlock();
 }
 
+static void sph_chunk_dir_retire_and_free(sph_slab_chunk* chunk);
+
 static void sph_slab_retire_chunks(sph_slab_thread_cache* tc) {
     for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
         sph_slab_chunk* c = tc->tiers[t].chunk_head;
@@ -326,7 +332,7 @@ static void sph_slab_retire_chunks(sph_slab_thread_cache* tc) {
             __atomic_store_n(&c->owner, NULL, __ATOMIC_RELEASE);
             sph_chunk_unlock(c);
             if (live <= 0) {
-                free(c);
+                sph_chunk_dir_retire_and_free(c);
             }
             c = next;
         }
@@ -578,8 +584,8 @@ typedef struct {
 } sph_prof_trace_ev;
 
 static volatile int g_func_prof_lock = 0;
-static sph_prof_func_stat g_func_prof_stats[SPH_PROF_FUNC_BUCKETS];
-static sph_prof_trace_ev g_func_trace_events[SPH_PROF_MAX_TRACE_EVENTS];
+static sph_prof_func_stat* g_func_prof_stats = NULL;
+static sph_prof_trace_ev* g_func_trace_events = NULL;
 static size_t g_func_trace_count = 0;
 static int64_t g_func_trace_origin_ns = 0;
 
@@ -640,10 +646,13 @@ static void sph_prof_record_trace_ev(const char* name, char ph, int64_t ts_ns, u
     while (__atomic_exchange_n(&g_func_prof_lock, 1, __ATOMIC_ACQUIRE) != 0) {
         sph_cpu_relax();
     }
+    if (!g_func_trace_events) {
+        g_func_trace_events = (sph_prof_trace_ev*)calloc(SPH_PROF_MAX_TRACE_EVENTS, sizeof(sph_prof_trace_ev));
+    }
     if (g_func_trace_origin_ns == 0) {
         g_func_trace_origin_ns = ts_ns;
     }
-    if (g_func_trace_count < SPH_PROF_MAX_TRACE_EVENTS) {
+    if (g_func_trace_events && g_func_trace_count < SPH_PROF_MAX_TRACE_EVENTS) {
         g_func_trace_events[g_func_trace_count].name = name ? name : "<anon>";
         g_func_trace_events[g_func_trace_count].ph = ph;
         g_func_trace_events[g_func_trace_count].ts_ns = ts_ns - g_func_trace_origin_ns;
@@ -696,18 +705,23 @@ void sph_prof_func_exit(const char* name) {
         while (__atomic_exchange_n(&g_func_prof_lock, 1, __ATOMIC_ACQUIRE) != 0) {
             sph_cpu_relax();
         }
-        for (size_t i = 0; i < SPH_PROF_FUNC_BUCKETS; ++i) {
-            if (!g_func_prof_stats[i].name || g_func_prof_stats[i].name == fn ||
-                strcmp(g_func_prof_stats[i].name, fn) == 0) {
-                g_func_prof_stats[i].name = fn;
-                g_func_prof_stats[i].calls++;
-                if (!is_recursive) {
-                    g_func_prof_stats[i].inclusive_ns += total_ns;
+        if (!g_func_prof_stats) {
+            g_func_prof_stats = (sph_prof_func_stat*)calloc(SPH_PROF_FUNC_BUCKETS, sizeof(sph_prof_func_stat));
+        }
+        if (g_func_prof_stats) {
+            for (size_t i = 0; i < SPH_PROF_FUNC_BUCKETS; ++i) {
+                if (!g_func_prof_stats[i].name || g_func_prof_stats[i].name == fn ||
+                    strcmp(g_func_prof_stats[i].name, fn) == 0) {
+                    g_func_prof_stats[i].name = fn;
+                    g_func_prof_stats[i].calls++;
+                    if (!is_recursive) {
+                        g_func_prof_stats[i].inclusive_ns += total_ns;
+                    }
+                    g_func_prof_stats[i].exclusive_ns += self_ns;
+                    g_func_prof_stats[i].allocs += fr.direct_allocs;
+                    g_func_prof_stats[i].alloc_bytes += fr.direct_bytes;
+                    break;
                 }
-                g_func_prof_stats[i].exclusive_ns += self_ns;
-                g_func_prof_stats[i].allocs += fr.direct_allocs;
-                g_func_prof_stats[i].alloc_bytes += fr.direct_bytes;
-                break;
             }
         }
         __atomic_store_n(&g_func_prof_lock, 0, __ATOMIC_RELEASE);
@@ -724,21 +738,23 @@ static void sph_prof_dump_func_report(void) {
         sph_cpu_relax();
     }
     int hasAny = 0;
-    for (size_t i = 0; i < SPH_PROF_FUNC_BUCKETS; ++i) {
-        if (g_func_prof_stats[i].name) {
-            if (!hasAny) {
-                fprintf(stderr, "\n=== SantientPHP Function Runtime Profile ===\n");
-                fprintf(stderr, "  %-28s %10s %10s %10s %10s %12s\n",
-                        "Function", "Calls", "Self (ms)", "Incl (ms)", "Allocs", "AllocBytes");
-                hasAny = 1;
+    if (g_func_prof_stats) {
+        for (size_t i = 0; i < SPH_PROF_FUNC_BUCKETS; ++i) {
+            if (g_func_prof_stats[i].name) {
+                if (!hasAny) {
+                    fprintf(stderr, "\n=== SantientPHP Function Runtime Profile ===\n");
+                    fprintf(stderr, "  %-28s %10s %10s %10s %10s %12s\n",
+                            "Function", "Calls", "Self (ms)", "Incl (ms)", "Allocs", "AllocBytes");
+                    hasAny = 1;
+                }
+                fprintf(stderr, "  %-28s %10lld %10.3f %10.3f %10lld %12lld\n",
+                        g_func_prof_stats[i].name,
+                        (long long)g_func_prof_stats[i].calls,
+                        (double)g_func_prof_stats[i].exclusive_ns / 1000000.0,
+                        (double)g_func_prof_stats[i].inclusive_ns / 1000000.0,
+                        (long long)g_func_prof_stats[i].allocs,
+                        (long long)g_func_prof_stats[i].alloc_bytes);
             }
-            fprintf(stderr, "  %-28s %10lld %10.3f %10.3f %10lld %12lld\n",
-                    g_func_prof_stats[i].name,
-                    (long long)g_func_prof_stats[i].calls,
-                    (double)g_func_prof_stats[i].exclusive_ns / 1000000.0,
-                    (double)g_func_prof_stats[i].inclusive_ns / 1000000.0,
-                    (long long)g_func_prof_stats[i].allocs,
-                    (long long)g_func_prof_stats[i].alloc_bytes);
         }
     }
     if (hasAny) {
@@ -750,10 +766,12 @@ static void sph_prof_dump_func_report(void) {
         if (tf) {
             fprintf(tf, "{\"traceEvents\":[");
             fprintf(tf, "{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":1,\"tid\":1,\"args\":{\"name\":\"sph_runtime\"}}");
-            for (size_t i = 0; i < g_func_trace_count; ++i) {
-                const sph_prof_trace_ev* ev = &g_func_trace_events[i];
-                fprintf(tf, ",{\"name\":\"%s\",\"cat\":\"runtime\",\"ph\":\"%c\",\"ts\":%.3f,\"pid\":1,\"tid\":%u}",
-                        ev->name, ev->ph, (double)ev->ts_ns / 1000.0, (unsigned)ev->tid);
+            if (g_func_trace_events) {
+                for (size_t i = 0; i < g_func_trace_count; ++i) {
+                    const sph_prof_trace_ev* ev = &g_func_trace_events[i];
+                    fprintf(tf, ",{\"name\":\"%s\",\"cat\":\"runtime\",\"ph\":\"%c\",\"ts\":%.3f,\"pid\":1,\"tid\":%u}",
+                            ev->name, ev->ph, (double)ev->ts_ns / 1000.0, (unsigned)ev->tid);
+                }
             }
             fprintf(tf, "],\"displayTimeUnit\":\"ms\"}");
             fclose(tf);
@@ -943,7 +961,9 @@ void sph_mem_reset_stats(void) {
     while (__atomic_exchange_n(&g_func_prof_lock, 1, __ATOMIC_ACQUIRE) != 0) {
         sph_cpu_relax();
     }
-    memset(g_func_prof_stats, 0, sizeof(g_func_prof_stats));
+    if (g_func_prof_stats) {
+        memset(g_func_prof_stats, 0, SPH_PROF_FUNC_BUCKETS * sizeof(sph_prof_func_stat));
+    }
     g_func_trace_count = 0;
     g_func_trace_origin_ns = 0;
     __atomic_store_n(&g_prof_overhead_ns, 0, __ATOMIC_RELAXED);
@@ -1175,9 +1195,264 @@ static int sph_alloc_registry_contains(const void* ptr) {
     return found;
 }
 
+typedef struct {
+    uintptr_t page_tag;
+    uintptr_t mem_start;
+    uintptr_t mem_end;
+    sph_slab_chunk* chunk;
+    uint32_t stride;
+    uint32_t state; // 0 = empty, 1 = active, 2 = tombstone
+} sph_chunk_dir_slot;
+
+typedef struct {
+    size_t cap;
+    size_t mask;
+    size_t count;
+    size_t used;
+    sph_chunk_dir_slot* slots;
+} sph_chunk_dir_table;
+
+static volatile int g_chunk_dir_write_lock = 0;
+static sph_chunk_dir_table* g_chunk_dir_table = NULL;
+
+static inline void sph_chunk_dir_lock(void) {
+    while (__atomic_exchange_n(&g_chunk_dir_write_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        sph_cpu_relax();
+    }
+}
+
+static inline void sph_chunk_dir_unlock(void) {
+    __atomic_store_n(&g_chunk_dir_write_lock, 0, __ATOMIC_RELEASE);
+}
+
+static void sph_chunk_dir_wait_hazard(const void* ptr, int is_table) {
+    if (!ptr) return;
+    for (;;) {
+        int busy = 0;
+        sph_tc_lock();
+        for (sph_slab_thread_cache* tc = g_active_tc_head; tc != NULL; tc = tc->active_next) {
+            void* h = __atomic_load_n(is_table ? &tc->hazard_table : &tc->hazard_chunk, __ATOMIC_SEQ_CST);
+            if (h == ptr) {
+                busy = 1;
+                break;
+            }
+        }
+        sph_tc_unlock();
+        if (!busy) break;
+        sph_cpu_relax();
+    }
+}
+
+static sph_chunk_dir_table* sph_chunk_dir_alloc_table(size_t cap) {
+    sph_chunk_dir_table* tbl = (sph_chunk_dir_table*)calloc(1, sizeof(sph_chunk_dir_table));
+    if (!tbl) sph_panic("sph_alloc: out of memory allocating chunk directory");
+    tbl->slots = (sph_chunk_dir_slot*)calloc(cap, sizeof(sph_chunk_dir_slot));
+    if (!tbl->slots) sph_panic("sph_alloc: out of memory allocating chunk directory slots");
+    tbl->cap = cap;
+    tbl->mask = cap - 1;
+    return tbl;
+}
+
+static void sph_chunk_dir_insert_locked(sph_chunk_dir_table* tbl, uintptr_t pg,
+                                        uintptr_t mem_start, uintptr_t mem_end,
+                                        sph_slab_chunk* chunk, uint32_t stride) {
+    size_t idx = sph_alloc_ptr_hash(pg, tbl->mask);
+    for (size_t step = 0; step < tbl->cap; ++step) {
+        sph_chunk_dir_slot* s = &tbl->slots[idx];
+        uint32_t st = __atomic_load_n(&s->state, __ATOMIC_RELAXED);
+        if (st == 0) {
+            s->page_tag = pg;
+            s->mem_start = mem_start;
+            s->mem_end = mem_end;
+            s->chunk = chunk;
+            s->stride = stride;
+            tbl->used++;
+            tbl->count++;
+            __atomic_store_n(&s->state, 1U, __ATOMIC_RELEASE);
+            return;
+        }
+        idx = (idx + 1) & tbl->mask;
+    }
+}
+
+static void sph_chunk_dir_add(sph_slab_chunk* chunk, size_t stride) {
+    if (!chunk) return;
+    uintptr_t mem_start = (uintptr_t)chunk->memory;
+    uintptr_t mem_end = (uintptr_t)chunk + sizeof(sph_slab_chunk);
+    uintptr_t p0 = mem_start >> 16;
+    uintptr_t p1 = (mem_end - 1) >> 16;
+    size_t need = (p1 != p0) ? 2 : 1;
+
+    sph_chunk_dir_lock();
+    sph_chunk_dir_table* tbl = __atomic_load_n(&g_chunk_dir_table, __ATOMIC_RELAXED);
+    sph_chunk_dir_table* old_tbl = NULL;
+    if (!tbl) {
+        tbl = sph_chunk_dir_alloc_table(1024);
+        __atomic_store_n(&g_chunk_dir_table, tbl, __ATOMIC_RELEASE);
+    } else if ((tbl->used + need) * 2 >= tbl->cap) {
+        size_t next_cap = (tbl->count * 4 >= tbl->cap) ? (tbl->cap * 2) : tbl->cap;
+        if (next_cap < 1024) next_cap = 1024;
+        sph_chunk_dir_table* next = sph_chunk_dir_alloc_table(next_cap);
+        for (size_t i = 0; i < tbl->cap; ++i) {
+            sph_chunk_dir_slot* src = &tbl->slots[i];
+            if (__atomic_load_n(&src->state, __ATOMIC_RELAXED) == 1U) {
+                sph_chunk_dir_insert_locked(next, src->page_tag, src->mem_start,
+                                            src->mem_end, src->chunk, src->stride);
+            }
+        }
+        old_tbl = tbl;
+        tbl = next;
+    }
+
+    sph_chunk_dir_insert_locked(tbl, p0, mem_start, mem_end, chunk, (uint32_t)stride);
+    if (p1 != p0) {
+        sph_chunk_dir_insert_locked(tbl, p1, mem_start, mem_end, chunk, (uint32_t)stride);
+    }
+    if (old_tbl) {
+        __atomic_store_n(&g_chunk_dir_table, tbl, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    sph_chunk_dir_unlock();
+
+    if (old_tbl) {
+        sph_chunk_dir_wait_hazard(old_tbl, 1);
+        free(old_tbl->slots);
+        free(old_tbl);
+    }
+}
+
+static void sph_chunk_dir_retire_and_free(sph_slab_chunk* chunk) {
+    if (!chunk) return;
+    uintptr_t mem_start = (uintptr_t)chunk->memory;
+    uintptr_t mem_end = (uintptr_t)chunk + sizeof(sph_slab_chunk);
+    uintptr_t pages[2] = { mem_start >> 16, (mem_end - 1) >> 16 };
+    size_t npages = (pages[1] != pages[0]) ? 2 : 1;
+
+    sph_chunk_dir_lock();
+    sph_chunk_dir_table* tbl = __atomic_load_n(&g_chunk_dir_table, __ATOMIC_RELAXED);
+    if (tbl && tbl->slots && tbl->cap > 0) {
+        for (size_t k = 0; k < npages; ++k) {
+            size_t idx = sph_alloc_ptr_hash(pages[k], tbl->mask);
+            for (size_t step = 0; step < tbl->cap; ++step) {
+                sph_chunk_dir_slot* s = &tbl->slots[idx];
+                uint32_t st = __atomic_load_n(&s->state, __ATOMIC_RELAXED);
+                if (st == 0U) break;
+                if (st == 1U && s->chunk == chunk) {
+                    __atomic_store_n(&s->state, 2U, __ATOMIC_RELEASE);
+                    if (tbl->count > 0) tbl->count--;
+                }
+                idx = (idx + 1) & tbl->mask;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    sph_chunk_dir_unlock();
+
+    sph_chunk_dir_wait_hazard(chunk, 0);
+    free(chunk);
+}
+
+// Lock-free slab pointer lookup & hazard pin; returns 1 and pins chunk into tc->hazard_chunk if valid boundary in live chunk.
+static int sph_chunk_dir_pin_slab_ptr(const void* ptr, sph_slab_chunk** out_chunk, sph_slab_thread_cache** out_tc) {
+    uintptr_t addr = (uintptr_t)ptr;
+    uintptr_t pg = addr >> 16;
+    sph_slab_thread_cache* tc = sph_slab_get_tls();
+    if (!tc) tc = sph_slab_get_or_init_cache();
+
+    if (!tc) {
+        // Fallback during thread exit teardown when TLS is unavailable
+        sph_chunk_dir_lock();
+        sph_chunk_dir_table* tbl = __atomic_load_n(&g_chunk_dir_table, __ATOMIC_RELAXED);
+        sph_slab_chunk* found = NULL;
+        if (tbl && tbl->slots && tbl->cap > 0) {
+            size_t idx = sph_alloc_ptr_hash(pg, tbl->mask);
+            for (size_t step = 0; step < tbl->cap; ++step) {
+                sph_chunk_dir_slot* s = &tbl->slots[idx];
+                uint32_t st = __atomic_load_n(&s->state, __ATOMIC_RELAXED);
+                if (st == 0U) break;
+                if (st == 1U && s->page_tag == pg) {
+                    uintptr_t min_p = s->mem_start + sizeof(sph_slab_block);
+                    if (addr >= min_p && addr < s->mem_end && ((addr - min_p) % s->stride) == 0) {
+                        found = s->chunk;
+                        break;
+                    }
+                }
+                idx = (idx + 1) & tbl->mask;
+            }
+        }
+        sph_chunk_dir_unlock();
+        if (found) {
+            *out_chunk = found;
+            *out_tc = NULL;
+            return 1;
+        }
+        return 0;
+    }
+
+retry_table:;
+    sph_chunk_dir_table* tbl = __atomic_load_n(&g_chunk_dir_table, __ATOMIC_ACQUIRE);
+    if (!tbl) return 0;
+    __atomic_store_n(&tc->hazard_table, tbl, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_chunk_dir_table, __ATOMIC_ACQUIRE) != tbl) {
+        __atomic_store_n(&tc->hazard_table, NULL, __ATOMIC_RELEASE);
+        goto retry_table;
+    }
+
+    sph_slab_chunk* found = NULL;
+    size_t idx = sph_alloc_ptr_hash(pg, tbl->mask);
+    for (size_t step = 0; step < tbl->cap; ++step) {
+        sph_chunk_dir_slot* s = &tbl->slots[idx];
+        uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        if (st == 0U) break;
+        if (st == 1U && s->page_tag == pg) {
+            uintptr_t min_p = s->mem_start + sizeof(sph_slab_block);
+            if (addr >= min_p && addr < s->mem_end && ((addr - min_p) % s->stride) == 0) {
+                sph_slab_chunk* cand = s->chunk;
+                __atomic_store_n(&tc->hazard_chunk, cand, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == 1U) {
+                    found = cand;
+                    break;
+                }
+                __atomic_store_n(&tc->hazard_chunk, NULL, __ATOMIC_RELEASE);
+            }
+        }
+        idx = (idx + 1) & tbl->mask;
+    }
+    __atomic_store_n(&tc->hazard_table, NULL, __ATOMIC_RELEASE);
+    if (found) {
+        *out_chunk = found;
+        *out_tc = tc;
+        return 1;
+    }
+    return 0;
+}
+
+static inline void sph_chunk_dir_unpin(sph_slab_thread_cache* tc, sph_slab_chunk* chunk) {
+    (void)chunk;
+    if (tc) {
+        __atomic_store_n(&tc->hazard_chunk, NULL, __ATOMIC_RELEASE);
+    }
+}
+
 int32_t sph_mem_validate_ptr(void* ptr) {
     if (!ptr) return 0;
     if (((uintptr_t)ptr & 0x7) != 0 || (uintptr_t)ptr < 4096) return 0;
+
+    sph_slab_chunk* slab_chunk = NULL;
+    sph_slab_thread_cache* pin_tc = NULL;
+    if (sph_chunk_dir_pin_slab_ptr(ptr, &slab_chunk, &pin_tc)) {
+        sph_slab_block* blk = ((sph_slab_block*)ptr) - 1;
+        uint32_t magic = __atomic_load_n(&blk->magic, __ATOMIC_ACQUIRE);
+        int ok = 0;
+        if (magic == SPH_SLAB_MAGIC) {
+            uint32_t cookie = __atomic_load_n(&blk->cookie, __ATOMIC_RELAXED);
+            ok = (cookie == sph_compute_block_cookie(blk, SPH_SLAB_MAGIC) &&
+                  __atomic_load_n(&blk->magic, __ATOMIC_ACQUIRE) == SPH_SLAB_MAGIC) ? 1 : 0;
+        }
+        sph_chunk_dir_unpin(pin_tc, slab_chunk);
+        return ok;
+    }
+
     if (!sph_alloc_registry_contains(ptr)) return 0;
     sph_slab_block* blk = ((sph_slab_block*)ptr) - 1;
     uint32_t magic = __atomic_load_n(&blk->magic, __ATOMIC_ACQUIRE);
@@ -1286,7 +1561,7 @@ static void sph_slab_reclaim_empty_chunk(sph_slab_tier_cache* tcache, sph_slab_c
     if (tcache->chunk_count > 0) {
         tcache->chunk_count--;
     }
-    free(target_chunk);
+    sph_chunk_dir_retire_and_free(target_chunk);
 }
 
 void sph_slab_trim_thread_cache(void) {
@@ -1316,7 +1591,8 @@ void sph_slab_trim_thread_cache(void) {
     }
 }
 
-static void* sph_alloc_raw(int64_t size, int track_stats) {
+static void* sph_alloc_raw(int64_t size, int track_stats, int* out_needs_registry) {
+    if (out_needs_registry) *out_needs_registry = 1;
     if (size < 0) {
         sph_panic("sph_alloc: negative allocation size");
     }
@@ -1346,6 +1622,7 @@ static void* sph_alloc_raw(int64_t size, int track_stats) {
                 tcache->free_pool = blk->next;
                 if (blk->chunk) {
                     blk->chunk->owner_allocs++;
+                    if (out_needs_registry) *out_needs_registry = 0;
                 }
                 blk->magic = SPH_SLAB_MAGIC;
                 blk->size = (uint32_t)size;
@@ -1381,6 +1658,7 @@ static void* sph_alloc_raw(int64_t size, int track_stats) {
                         batch->size = (uint32_t)size;
                         batch->tier = (uint32_t)tier | tier_flags;
                         batch->cookie = sph_compute_block_cookie(batch, SPH_SLAB_MAGIC);
+                        if (out_needs_registry) *out_needs_registry = 0;
                         void* res = (void*)(batch + 1);
                         if (track_stats) record_alloc_stats_tc(tc, res, size, tier);
                         else remove_from_freed_history(tc, res);
@@ -1396,6 +1674,7 @@ static void* sph_alloc_raw(int64_t size, int track_stats) {
                 blk->chunk = tcache->current_chunk;
                 if (blk->chunk) {
                     blk->chunk->owner_allocs++;
+                    if (out_needs_registry) *out_needs_registry = 0;
                 }
                 blk->magic = SPH_SLAB_MAGIC;
                 blk->size = (uint32_t)size;
@@ -1420,6 +1699,8 @@ static void* sph_alloc_raw(int64_t size, int track_stats) {
                 new_chunk->tier = (uint32_t)tier;
                 __atomic_store_n(&new_chunk->owner, tc, __ATOMIC_RELEASE);
 
+                sph_chunk_dir_add(new_chunk, block_stride);
+
                 tcache->chunk_head = new_chunk;
                 tcache->current_chunk = new_chunk;
                 tcache->chunk_count++;
@@ -1432,6 +1713,7 @@ static void* sph_alloc_raw(int64_t size, int track_stats) {
                 blk->size = (uint32_t)size;
                 blk->tier = (uint32_t)tier | tier_flags;
                 blk->cookie = sph_compute_block_cookie(blk, SPH_SLAB_MAGIC);
+                if (out_needs_registry) *out_needs_registry = 0;
                 void* res = (void*)(blk + 1);
                 if (track_stats) record_alloc_stats_tc(tc, res, size, tier);
                 else remove_from_freed_history(tc, res);
@@ -1473,8 +1755,9 @@ static void* sph_alloc_raw(int64_t size, int track_stats) {
 }
 
 static void* sph_alloc_impl(int64_t size, int track_stats) {
-    void* res = sph_alloc_raw(size, track_stats);
-    if (res) {
+    int needs_registry = 1;
+    void* res = sph_alloc_raw(size, track_stats, &needs_registry);
+    if (res && needs_registry) {
         sph_alloc_registry_add(res);
     }
     return res;
@@ -1550,12 +1833,18 @@ void sph_free(void* ptr) {
         return;
     }
 
-    // Verify global live provenance BEFORE consulting per-thread freed_history (cross-thread address reuse may still sit in another thread's freed_history)
-    if (!sph_alloc_registry_contains(ptr)) {
-        if (is_in_freed_history(ptr)) {
-            return;
+    sph_slab_chunk* dir_chunk = NULL;
+    sph_slab_thread_cache* pin_tc = NULL;
+    int in_chunk_dir = sph_chunk_dir_pin_slab_ptr(ptr, &dir_chunk, &pin_tc);
+
+    if (!in_chunk_dir) {
+        // Fallback / large / aligned provenance check BEFORE consulting per-thread freed_history
+        if (!sph_alloc_registry_contains(ptr)) {
+            if (is_in_freed_history(ptr)) {
+                return;
+            }
+            sph_panic("sph_free: corrupted allocation header or invalid pointer provenance");
         }
-        sph_panic("sph_free: corrupted allocation header or invalid pointer provenance");
     }
     {
         sph_slab_thread_cache* cur_tc = sph_slab_get_tls();
@@ -1570,13 +1859,16 @@ void sph_free(void* ptr) {
         uint32_t cookie_snap = __atomic_load_n(&blk->cookie, __ATOMIC_RELAXED);
         if (cookie_snap != sph_compute_block_cookie(blk, SPH_SLAB_MAGIC)) {
             if (__atomic_load_n(&blk->magic, __ATOMIC_ACQUIRE) == SPH_SLAB_FREED_MAGIC) {
+                sph_chunk_dir_unpin(pin_tc, dir_chunk);
                 return;
             }
+            sph_chunk_dir_unpin(pin_tc, dir_chunk);
             sph_panic("sph_free: corrupted slab block cookie");
         }
         uint32_t expected_magic = SPH_SLAB_MAGIC;
         if (!__atomic_compare_exchange_n(&blk->magic, &expected_magic, SPH_SLAB_FREED_MAGIC, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            sph_chunk_dir_unpin(pin_tc, dir_chunk);
             return;
         }
         __atomic_store_n(&blk->cookie, 0, __ATOMIC_RELEASE);
@@ -1588,7 +1880,9 @@ void sph_free(void* ptr) {
 
         sph_slab_thread_cache* tc = sph_slab_get_tls();
         add_to_freed_history(ptr);
-        sph_alloc_registry_remove(ptr);
+        if (!in_chunk_dir) {
+            sph_alloc_registry_remove(ptr);
+        }
         if (!untracked) {
             sph_global_sub_live_bytes(freed_sz);
             __atomic_fetch_add(&g_global_total_freed_bytes, freed_sz, __ATOMIC_RELAXED);
@@ -1603,6 +1897,7 @@ void sph_free(void* ptr) {
 
         sph_slab_chunk* chunk = blk->chunk;
         if (!chunk) {
+            sph_chunk_dir_unpin(pin_tc, dir_chunk);
             free(blk);
             return;
         }
@@ -1612,36 +1907,50 @@ void sph_free(void* ptr) {
             blk->next = tcache->free_pool;
             tcache->free_pool = blk;
             chunk->owner_frees++;
+            int reclaim = 0;
             if (chunk != tcache->current_chunk && tcache->chunk_count > 1) {
                 int64_t remote = __atomic_load_n(&chunk->remote_freed_count, __ATOMIC_ACQUIRE);
                 if (chunk->owner_allocs - chunk->owner_frees - remote == 0) {
-                    sph_slab_reclaim_empty_chunk(tcache, chunk);
+                    reclaim = 1;
                 }
+            }
+            sph_chunk_dir_unpin(pin_tc, dir_chunk);
+            if (reclaim) {
+                sph_slab_reclaim_empty_chunk(tcache, chunk);
             }
             return;
         }
 
         // Cross-thread or post-owner-exit free protected by chunk remote_lock
         sph_chunk_lock(chunk);
+        int free_orphan = 0;
         if (__atomic_load_n(&chunk->owner, __ATOMIC_ACQUIRE) != NULL) {
             blk->next = __atomic_load_n(&chunk->remote_free, __ATOMIC_RELAXED);
             __atomic_store_n(&chunk->remote_free, blk, __ATOMIC_RELEASE);
             chunk->remote_freed_locked++;
             __atomic_store_n(&chunk->remote_freed_count, chunk->remote_freed_locked, __ATOMIC_RELEASE);
-            sph_chunk_unlock(chunk);
         } else {
             chunk->orphan_live--;
-            int free_now = (chunk->orphan_live <= 0);
-            sph_chunk_unlock(chunk);
-            if (free_now) {
-                free(chunk);
-            }
+            free_orphan = (chunk->orphan_live <= 0);
+        }
+        sph_chunk_unlock(chunk);
+        sph_chunk_dir_unpin(pin_tc, dir_chunk);
+        if (free_orphan) {
+            sph_chunk_dir_retire_and_free(chunk);
         }
         return;
     }
     if (magic == SPH_SLAB_FREED_MAGIC) {
+        sph_chunk_dir_unpin(pin_tc, dir_chunk);
         add_to_freed_history(ptr);
         return;
+    }
+    if (in_chunk_dir) {
+        sph_chunk_dir_unpin(pin_tc, dir_chunk);
+        if (is_in_freed_history(ptr)) {
+            return;
+        }
+        sph_panic("sph_free: corrupted allocation header or invalid pointer provenance");
     }
 
     sph_large_block* lhdr = ((sph_large_block*)ptr) - 1;
@@ -2082,46 +2391,57 @@ char* sph_string_append(char* s, const char* suffix) {
     }
     if (!s) return sph_string_concat("", suffix);
 
+    if (suffix[0] == '\0') return s;
+    size_t len_suffix = (suffix[1] == '\0') ? 1 : strlen(suffix);
     sph_slab_thread_cache* tc = sph_slab_get_or_init_cache();
 
-    // Hot path: 1-entry MRU TLS cache hit with 1-byte suffix append (no strlen/hash/memcpy)
+    // Hot path: 1-entry MRU TLS cache hit for arbitrary suffix length (skips hash lookup)
     if (tc && tc->str_mru.ptr == s) {
         size_t len_s = tc->str_mru.len;
         size_t cap_s = tc->str_mru.cap;
         if (len_s <= cap_s && s[len_s] == '\0') {
-            char c0 = suffix[0];
-            if (c0 != '\0' && suffix[1] == '\0') {
-                size_t needed = 0;
-                if (!sph_checked_add_size(len_s, 2, &needed)) {
-                    sph_panic("sph_string_append: length overflow");
-                }
-                if (needed <= cap_s) {
-                    s[len_s] = c0;
-                    s[len_s + 1] = '\0';
-                    tc->str_mru.len = len_s + 1;
-                    return s;
-                }
-                uintptr_t old_addr = (uintptr_t)s;
-                size_t old_idx = sph_str_cache_hash(s);
-                size_t new_cap = 0;
-                if (!sph_checked_mul_size(cap_s, 2, &new_cap) || new_cap < needed) {
-                    if (!sph_checked_mul_size(needed, 2, &new_cap)) new_cap = needed;
-                }
-                char* new_ptr = (char*)realloc(s, new_cap);
-                if (!new_ptr) return s;
-                sph_aux_account_alloc((int64_t)new_cap);
-                new_ptr[len_s] = c0;
-                new_ptr[len_s + 1] = '\0';
-                if ((uintptr_t)new_ptr != old_addr) {
-                    sph_str_cache_remove_hash_tc(tc, old_addr, old_idx);
-                }
-                sph_str_cache_put_tc(tc, new_ptr, len_s + 1, new_cap);
-                return new_ptr;
+            size_t sum_len = 0;
+            size_t needed = 0;
+            if (!sph_checked_add_size(len_s, len_suffix, &sum_len) ||
+                !sph_checked_add_size(sum_len, 1, &needed)) {
+                sph_panic("sph_string_append: length overflow");
             }
+            if (needed <= cap_s) {
+                if (len_suffix == 1) {
+                    s[len_s] = suffix[0];
+                    s[len_s + 1] = '\0';
+                } else {
+                    memcpy(s + len_s, suffix, len_suffix);
+                    s[sum_len] = '\0';
+                }
+                tc->str_mru.len = sum_len;
+                return s;
+            }
+            uintptr_t old_addr = (uintptr_t)s;
+            size_t old_idx = sph_str_cache_hash(s);
+            size_t new_cap = 0;
+            if (!sph_checked_mul_size(cap_s, 2, &new_cap) || new_cap < needed) {
+                if (needed < 64) new_cap = 64;
+                else if (!sph_checked_mul_size(needed, 2, &new_cap)) new_cap = needed;
+            }
+            char* new_ptr = (char*)realloc(s, new_cap);
+            if (!new_ptr) return s;
+            sph_aux_account_alloc((int64_t)new_cap);
+            if (len_suffix == 1) {
+                new_ptr[len_s] = suffix[0];
+                new_ptr[len_s + 1] = '\0';
+            } else {
+                memcpy(new_ptr + len_s, suffix, len_suffix);
+                new_ptr[sum_len] = '\0';
+            }
+            if ((uintptr_t)new_ptr != old_addr) {
+                sph_str_cache_remove_hash_tc(tc, old_addr, old_idx);
+            }
+            sph_str_cache_put_tc(tc, new_ptr, sum_len, new_cap);
+            return new_ptr;
         }
     }
 
-    size_t len_suffix = (suffix[0] == '\0') ? 0 : (suffix[1] == '\0' ? 1 : strlen(suffix));
     sph_str_cache_entry* entry_s = sph_str_cache_get_tc(tc, s);
     if (entry_s && entry_s->len <= entry_s->cap && s[entry_s->len] == '\0') {
         size_t len_s = entry_s->len;
@@ -2849,6 +3169,116 @@ int32_t sph_path_is_within_root(const char* root, const char* target) {
     return (norm_target[rlen] == '\0' || norm_target[rlen] == '/') ? 1 : 0;
 }
 
+static int sph_os_resolve_existing_path(const char* path, char* out_buf, size_t out_cap) {
+    if (!path || !path[0] || !out_buf || out_cap == 0) return 0;
+#if defined(_WIN32)
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    char raw[4096];
+    DWORD len = GetFinalPathNameByHandleA(h, raw, (DWORD)sizeof(raw), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (len == 0 || len >= sizeof(raw)) return 0;
+    const char* clean = raw;
+    char unc_buf[4096];
+    if (strncmp(raw, "\\\\?\\UNC\\", 8) == 0) {
+        if (snprintf(unc_buf, sizeof(unc_buf), "\\\\%s", raw + 8) >= (int)sizeof(unc_buf)) return 0;
+        clean = unc_buf;
+    } else if (strncmp(raw, "\\\\?\\", 4) == 0) {
+        clean = raw + 4;
+    }
+    if (strlen(clean) >= out_cap) return 0;
+    snprintf(out_buf, out_cap, "%s", clean);
+    return 1;
+#else
+    char* rp = realpath(path, NULL);
+    if (!rp) return 0;
+    int ok = (strlen(rp) < out_cap);
+    if (ok) {
+        snprintf(out_buf, out_cap, "%s", rp);
+    }
+    free(rp);
+    return ok;
+#endif
+}
+
+static int sph_resolve_longest_prefix(const char* norm_path, char* out_resolved, size_t out_cap) {
+    char probe[4096];
+    int n = snprintf(probe, sizeof(probe), "%s", norm_path);
+    if (n <= 0 || n >= (int)sizeof(probe)) return 0;
+
+    char existing[4096];
+    if (sph_os_resolve_existing_path(probe, existing, sizeof(existing))) {
+        int abs_flag = 0;
+        char drv = 0;
+        char norm_ex[4096];
+        if (!sph_normalize_path_parts(existing, norm_ex, &abs_flag, &drv)) return 0;
+        if (strlen(norm_ex) >= out_cap) return 0;
+        snprintf(out_resolved, out_cap, "%s", norm_ex);
+        return 1;
+    }
+
+    size_t len = strlen(probe);
+    while (len > 0) {
+        size_t cut = len;
+        while (cut > 0 && probe[cut - 1] != '/') --cut;
+        if (cut == 0) break;
+        size_t prefix_len = (cut > 1 && probe[cut - 2] != ':') ? (cut - 1) : cut;
+        char saved = probe[prefix_len];
+        probe[prefix_len] = '\0';
+        int resolved = sph_os_resolve_existing_path(probe, existing, sizeof(existing));
+        probe[prefix_len] = saved;
+        if (resolved) {
+            int abs_flag = 0;
+            char drv = 0;
+            char norm_ex[4096];
+            if (!sph_normalize_path_parts(existing, norm_ex, &abs_flag, &drv)) return 0;
+            const char* suffix = norm_path + cut;
+            int w = suffix[0] ? snprintf(out_resolved, out_cap, "%s/%s", norm_ex, suffix)
+                              : snprintf(out_resolved, out_cap, "%s", norm_ex);
+            return (w > 0 && w < (int)out_cap) ? 1 : 0;
+        }
+        len = (cut > 0) ? (cut - 1) : 0;
+    }
+
+    int w = snprintf(out_resolved, out_cap, "%s", norm_path);
+    return (w > 0 && w < (int)out_cap) ? 1 : 0;
+}
+
+int32_t sph_path_resolve_within_root(const char* root, const char* target) {
+    if (!sph_path_is_within_root(root, target)) return 0;
+
+    char norm_root[4096];
+    int root_abs = 0;
+    char root_drive = 0;
+    if (!sph_normalize_path_parts(root, norm_root, &root_abs, &root_drive)) return 0;
+
+    int target_has_root_prefix = (target[0] == '/' || target[0] == '\\' ||
+                                  (isalpha((unsigned char)target[0]) && target[1] == ':'));
+    char combined[4096];
+    if (!target_has_root_prefix) {
+        int n = snprintf(combined, sizeof(combined), "%s/%s", norm_root, target);
+        if (n <= 0 || n >= (int)sizeof(combined)) return 0;
+    } else {
+        int n = snprintf(combined, sizeof(combined), "%s", target);
+        if (n <= 0 || n >= (int)sizeof(combined)) return 0;
+    }
+
+    char norm_target[4096];
+    int target_abs = 0;
+    char target_drive = 0;
+    if (!sph_normalize_path_parts(combined, norm_target, &target_abs, &target_drive)) return 0;
+
+    char real_root[4096];
+    char real_target[4096];
+    if (!sph_resolve_longest_prefix(norm_root, real_root, sizeof(real_root))) return 0;
+    if (!sph_resolve_longest_prefix(norm_target, real_target, sizeof(real_target))) return 0;
+
+    size_t rlen = strlen(real_root);
+    if (rlen == 0 || strncmp(real_target, real_root, rlen) != 0) return 0;
+    return (real_target[rlen] == '\0' || real_target[rlen] == '/') ? 1 : 0;
+}
+
 char* sph_file_read(const char* path) {
     if (!path || !path[0]) {
         char* empty = (char*)malloc(1);
@@ -3038,8 +3468,9 @@ int32_t sph_process_pid(void) {
 #endif
 }
 
-uint32_t sph_random_u32(void) {
-    uint32_t val = 0;
+static int sph_fill_csprng_bytes(void* out, size_t len) {
+    if (!out && len > 0) return 0;
+    if (len == 0) return 1;
 #if defined(_WIN32)
     typedef long (WINAPI *sph_bcrypt_gen_random_fn)(void*, unsigned char*, unsigned long, unsigned long);
     static sph_bcrypt_gen_random_fn p_bcrypt = NULL;
@@ -3053,52 +3484,77 @@ uint32_t sph_random_u32(void) {
         __atomic_store_n(&bcrypt_checked, 1, __ATOMIC_RELEASE);
     }
     sph_bcrypt_gen_random_fn fn = __atomic_load_n(&p_bcrypt, __ATOMIC_ACQUIRE);
-    if (fn && fn(NULL, (unsigned char*)&val, (unsigned long)sizeof(val), 0x00000002UL /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */) == 0) {
-        return val;
+    if (fn && len <= 0x7FFFFFFFUL &&
+        fn(NULL, (unsigned char*)out, (unsigned long)len, 0x00000002UL /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */) == 0) {
+        return 1;
     }
     typedef unsigned char (WINAPI *sph_rtl_gen_random_fn)(void*, unsigned long);
     HMODULE hAdv = LoadLibraryA("advapi32.dll");
     if (hAdv) {
         sph_rtl_gen_random_fn rtl_fn = (sph_rtl_gen_random_fn)(void*)GetProcAddress(hAdv, "SystemFunction036");
-        if (rtl_fn && rtl_fn(&val, (unsigned long)sizeof(val))) {
-            return val;
+        if (rtl_fn && len <= 0x7FFFFFFFUL && rtl_fn(out, (unsigned long)len)) {
+            return 1;
         }
     }
-    sph_panic("sph_random_u32: OS CSPRNG unavailable on Windows");
     return 0;
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-    arc4random_buf(&val, sizeof(val));
-    return val;
-#elif defined(__linux__)
-    ssize_t n = 0;
-    do {
-        n = getrandom(&val, sizeof(val), 0);
-    } while (n < 0 && errno == EINTR);
-    if (n == (ssize_t)sizeof(val)) {
-        return val;
-    }
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        ssize_t r = read(fd, &val, sizeof(val));
-        close(fd);
-        if (r == (ssize_t)sizeof(val)) {
-            return val;
-        }
-    }
-    sph_panic("sph_random_u32: OS CSPRNG unavailable on Linux");
-    return 0;
+    arc4random_buf(out, len);
+    return 1;
 #else
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        ssize_t r = read(fd, &val, sizeof(val));
-        close(fd);
-        if (r == (ssize_t)sizeof(val)) {
-            return val;
+    uint8_t* dst = (uint8_t*)out;
+    size_t filled = 0;
+#if defined(__linux__)
+    while (filled < len) {
+        ssize_t n = getrandom(dst + filled, len - filled, 0);
+        if (n > 0) {
+            filled += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
         }
     }
-    sph_panic("sph_random_u32: OS CSPRNG unavailable");
+    if (filled == len) return 1;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        while (filled < len) {
+            ssize_t r = read(fd, dst + filled, len - filled);
+            if (r > 0) {
+                filled += (size_t)r;
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        close(fd);
+        if (filled == len) return 1;
+    }
     return 0;
 #endif
+}
+
+uint32_t sph_random_u32(void) {
+    uint32_t val = 0;
+    if (!sph_fill_csprng_bytes(&val, sizeof(val))) {
+        sph_panic("sph_random_u32: OS CSPRNG unavailable");
+        return 0;
+    }
+    return val;
+}
+
+int32_t sph_crypto_random_bytes(void* out, int64_t len) {
+    if (!out || len < 0) {
+        sph_panic("sph_crypto_random_bytes: invalid buffer or negative length");
+        return 0;
+    }
+    if (len == 0) return 1;
+    if (!sph_fill_csprng_bytes(out, (size_t)len)) {
+        sph_panic("sph_crypto_random_bytes: OS CSPRNG unavailable");
+        return 0;
+    }
+    return 1;
 }
 
 char* sph_crypto_sha256(const char* input) {
@@ -3107,6 +3563,27 @@ char* sph_crypto_sha256(const char* input) {
     size_t len = input ? strlen(input) : 0;
     sph_sha256_hex((const uint8_t*)input, len, out);
     return out;
+}
+
+int32_t sph_crypto_timingsafe_memeq(const void* a, int64_t a_len, const void* b, int64_t b_len) {
+    if (!a || !b || a_len < 0 || b_len < 0) return 0;
+    size_t la = (size_t)a_len;
+    size_t lb = (size_t)b_len;
+    size_t common = (la < lb) ? la : lb;
+    volatile uint8_t diff = (la != lb) ? 1 : 0;
+    const volatile uint8_t* pa = (const volatile uint8_t*)a;
+    const volatile uint8_t* pb = (const volatile uint8_t*)b;
+    for (size_t i = 0; i < common; ++i) {
+        diff = (uint8_t)(diff | (pa[i] ^ pb[i]));
+    }
+    return (diff == 0) ? 1 : 0;
+}
+
+int32_t sph_crypto_timingsafe_eq(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    return sph_crypto_timingsafe_memeq(a, (int64_t)la, b, (int64_t)lb);
 }
 
 // ============================================================================
@@ -3129,12 +3606,26 @@ static char g_test_last_panic_msg[512] = {0};
 void sph_print_backtrace(void) {
 #if defined(_WIN32)
     HANDLE proc = GetCurrentProcess();
-    SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
-    SymInitialize(proc, NULL, TRUE);
-
     void* frames[32];
     WORD count = CaptureStackBackTrace(1, 32, frames, NULL);
     fprintf(stderr, "Stack backtrace (%u frames):\n", (unsigned)count);
+
+    typedef DWORD (WINAPI *pfn_SymSetOptions)(DWORD);
+    typedef BOOL (WINAPI *pfn_SymInitialize)(HANDLE, PCSTR, BOOL);
+    typedef BOOL (WINAPI *pfn_SymFromAddr)(HANDLE, DWORD64, PDWORD64, PSYMBOL_INFO);
+    typedef BOOL (WINAPI *pfn_SymGetLineFromAddr64)(HANDLE, DWORD64, PDWORD, PIMAGEHLP_LINE64);
+
+    HMODULE hDbg = LoadLibraryA("dbghelp.dll");
+    pfn_SymSetOptions fnSetOpts = hDbg ? (pfn_SymSetOptions)(void*)GetProcAddress(hDbg, "SymSetOptions") : NULL;
+    pfn_SymInitialize fnInit = hDbg ? (pfn_SymInitialize)(void*)GetProcAddress(hDbg, "SymInitialize") : NULL;
+    pfn_SymFromAddr fnFromAddr = hDbg ? (pfn_SymFromAddr)(void*)GetProcAddress(hDbg, "SymFromAddr") : NULL;
+    pfn_SymGetLineFromAddr64 fnGetLine = hDbg ? (pfn_SymGetLineFromAddr64)(void*)GetProcAddress(hDbg, "SymGetLineFromAddr64") : NULL;
+
+    int symReady = (fnInit && fnFromAddr);
+    if (symReady) {
+        if (fnSetOpts) fnSetOpts(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME);
+        if (!fnInit(proc, NULL, TRUE)) symReady = 0;
+    }
 
     char symBuf[sizeof(SYMBOL_INFO) + 256];
     PSYMBOL_INFO sym = (PSYMBOL_INFO)symBuf;
@@ -3148,8 +3639,8 @@ void sph_print_backtrace(void) {
     for (WORD i = 0; i < count; ++i) {
         DWORD64 addr = (DWORD64)(uintptr_t)frames[i];
         DWORD64 symDisp = 0;
-        if (SymFromAddr(proc, addr, &symDisp, sym)) {
-            if (SymGetLineFromAddr64(proc, addr, &displacement, &lineInfo)) {
+        if (symReady && fnFromAddr(proc, addr, &symDisp, sym)) {
+            if (fnGetLine && fnGetLine(proc, addr, &displacement, &lineInfo)) {
                 fprintf(stderr, "  #%2u: 0x%llx in %s (%s:%lu)\n",
                         (unsigned)i, (unsigned long long)addr, sym->Name,
                         lineInfo.FileName ? lineInfo.FileName : "?", (unsigned long)lineInfo.LineNumber);
@@ -3160,6 +3651,9 @@ void sph_print_backtrace(void) {
         } else {
             fprintf(stderr, "  #%2u: 0x%llx\n", (unsigned)i, (unsigned long long)addr);
         }
+    }
+    if (hDbg) {
+        FreeLibrary(hDbg);
     }
 #elif !defined(__EMSCRIPTEN__)
     void* frames[32];

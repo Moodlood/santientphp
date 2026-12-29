@@ -148,8 +148,61 @@ void X86_64CodeGen::loadValueToReg(const IRValue& val, const std::string& reg) {
         return;
     }
 
+    if (m_lsra && m_lsra->hasFloatRegister(&val)) {
+        const auto& xmm = m_lsra->getFloatRegister(&val);
+        if (val.getType()->isF32()) {
+            m_out << "  movd " << getReg32(reg) << ", " << xmm << "\n";
+        } else {
+            m_out << "  movq " << reg << ", " << xmm << "\n";
+        }
+        return;
+    }
+
     int32_t offset = getSlotOffset(val);
     m_out << "  mov " << reg << ", " << memRef(offset) << "\n";
+}
+
+void X86_64CodeGen::loadFloatToXmm(const IRValue& val, const std::string& xmmReg) {
+    if (val.isConstant()) {
+        loadValueToReg(val, "rax");
+        if (val.getType()->isF32()) {
+            m_out << "  movd " << xmmReg << ", eax\n";
+        } else {
+            m_out << "  movq " << xmmReg << ", rax\n";
+        }
+        return;
+    }
+    if (m_lsra && m_lsra->hasFloatRegister(&val)) {
+        const auto& physXmm = m_lsra->getFloatRegister(&val);
+        if (physXmm != xmmReg) {
+            m_out << (val.getType()->isF32() ? "  movss " : "  movsd ")
+                  << xmmReg << ", " << physXmm << "\n";
+        }
+        return;
+    }
+    int32_t offset = getSlotOffset(val);
+    if (val.getType()->isF32()) {
+        m_out << "  movss " << xmmReg << ", dword ptr " << memRef(offset) << "\n";
+    } else {
+        m_out << "  movsd " << xmmReg << ", qword ptr " << memRef(offset) << "\n";
+    }
+}
+
+void X86_64CodeGen::storeXmmToFloat(const std::string& xmmReg, const IRValue& val) {
+    if (m_lsra && m_lsra->hasFloatRegister(&val)) {
+        const auto& physXmm = m_lsra->getFloatRegister(&val);
+        if (physXmm != xmmReg) {
+            m_out << (val.getType()->isF32() ? "  movss " : "  movsd ")
+                  << physXmm << ", " << xmmReg << "\n";
+        }
+        return;
+    }
+    int32_t offset = getSlotOffset(val);
+    if (val.getType()->isF32()) {
+        m_out << "  movss dword ptr " << memRef(offset) << ", " << xmmReg << "\n";
+    } else {
+        m_out << "  movsd qword ptr " << memRef(offset) << ", " << xmmReg << "\n";
+    }
 }
 
 void X86_64CodeGen::emitMemoryCopy(const std::string& dstReg, const std::string& srcReg, int32_t byteSize) {
@@ -317,12 +370,7 @@ void X86_64CodeGen::emitCallArgs(const CallInst& callInst, bool isSret, int32_t 
         size_t floatIdx = 0;
         for (size_t i = 0; i < args.size(); ++i) {
             if (args[i]->getType()->isFloatingPoint() && floatIdx < 8) {
-                loadValueToReg(*args[i], "rax");
-                if (args[i]->getType()->isF32()) {
-                    m_out << "  movd xmm" << floatIdx++ << ", eax\n";
-                } else {
-                    m_out << "  movq xmm" << floatIdx++ << ", rax\n";
-                }
+                loadFloatToXmm(*args[i], "xmm" + std::to_string(floatIdx++));
             }
         }
         m_out << "  mov al, " << floatIdx << "\n";
@@ -349,11 +397,26 @@ void X86_64CodeGen::storeRegToValue(const std::string& reg, const IRValue& val) 
         }
         return;
     }
+    if (m_lsra && m_lsra->hasFloatRegister(&val)) {
+        const auto& xmm = m_lsra->getFloatRegister(&val);
+        if (val.getType()->isF32()) {
+            m_out << "  movd " << xmm << ", " << getReg32(reg) << "\n";
+        } else {
+            m_out << "  movq " << xmm << ", " << reg << "\n";
+        }
+        return;
+    }
     int32_t offset = getSlotOffset(val);
     storeRegToSlot(reg, offset);
 }
 
 void X86_64CodeGen::emitEpilogue(const IRFunction& /*fn*/) {
+    for (const auto& xreg : m_usedCalleeSavedXmm) {
+        auto it = m_calleeSavedXmmSlots.find(xreg);
+        if (it != m_calleeSavedXmmSlots.end()) {
+            m_out << "  movups " << xreg << ", " << memRef(it->second) << "\n";
+        }
+    }
     if (m_useFramePointer) {
         for (const auto& [reg, offset] : m_calleeSavedSlots) {
             m_out << "  mov " << reg << ", [rbp - " << offset << "]\n";
@@ -516,6 +579,12 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
             m_calleeSavedSlots[reg] = m_currentOffset;
         }
     }
+    m_usedCalleeSavedXmm = m_lsra->getUsedCalleeSavedXmmRegs();
+    m_calleeSavedXmmSlots.clear();
+    for (const auto& xreg : m_usedCalleeSavedXmm) {
+        m_currentOffset += 16;
+        m_calleeSavedXmmSlots[xreg] = m_currentOffset;
+    }
 
     m_currentFnReturnsSret = false;
     m_currentFnSretSlot = 0;
@@ -533,7 +602,10 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
     // Reserve stack slots only for parameters not permanently assigned a register
     const auto& params = fn.getParameters();
     for (const auto& param : params) {
-        if (param->getType()->isFloatingPoint() || !m_lsra || !m_lsra->hasRegister(param.get())) {
+        bool hasReg = param->getType()->isFloatingPoint()
+            ? (m_lsra && m_lsra->hasFloatRegister(param.get()))
+            : (m_lsra && m_lsra->hasRegister(param.get()));
+        if (!hasReg) {
             getSlotOffset(*param);
         }
     }
@@ -549,7 +621,10 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
             auto op = inst->getOpcode();
             if (op == IROpcode::Phi) {
                 bbPhiCount++;
-                if (inst->getType()->isFloatingPoint() || !m_lsra || !m_lsra->hasRegister(inst.get())) {
+                bool hasReg = inst->getType()->isFloatingPoint()
+                    ? (m_lsra && m_lsra->hasFloatRegister(inst.get()))
+                    : (m_lsra && m_lsra->hasRegister(inst.get()));
+                if (!hasReg) {
                     getSlotOffset(*inst);
                 }
                 continue;
@@ -612,18 +687,21 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
                     size = (size + 7) & ~7;
                     m_currentOffset += size;
                     m_slots[inst.get()] = m_currentOffset;
-                } else if (!inst->getType()->isVoid() &&
-                           (inst->getType()->isFloatingPoint() || !m_lsra || !m_lsra->hasRegister(inst.get()))) {
-                    getSlotOffset(*inst);
+                } else if (!inst->getType()->isVoid()) {
+                    bool hasReg = inst->getType()->isFloatingPoint()
+                        ? (m_lsra && m_lsra->hasFloatRegister(inst.get()))
+                        : (m_lsra && m_lsra->hasRegister(inst.get()));
+                    if (!hasReg) getSlotOffset(*inst);
                 }
             } else if (op == IROpcode::Load || op == IROpcode::GetFieldPtr ||
                        op == IROpcode::GetElementPtr || op == IROpcode::AddressOf ||
                        op == IROpcode::SetJmp || op == IROpcode::RcAlloc ||
                        op == IROpcode::ArcAlloc ||
                        (op >= IROpcode::Add && op <= IROpcode::Cast)) {
-                if (inst->getType()->isFloatingPoint() || !m_lsra || !m_lsra->hasRegister(inst.get())) {
-                    getSlotOffset(*inst);
-                }
+                bool hasReg = inst->getType()->isFloatingPoint()
+                    ? (m_lsra && m_lsra->hasFloatRegister(inst.get()))
+                    : (m_lsra && m_lsra->hasRegister(inst.get()));
+                if (!hasReg) getSlotOffset(*inst);
             }
         }
         if (bbPhiCount > maxPhiCopies) {
@@ -659,9 +737,19 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
     const IRBasicBlock* shrinkSlowTargetBb = nullptr;
     bool didShrinkWrap = false;
     if (!m_useFramePointer && !m_currentFnReturnsSret && !hasTco && !m_debugInfo &&
+        m_usedCalleeSavedXmm.empty() &&
         (hasCalls || !m_usedCalleeSaved.empty()) && params.size() <= 4) {
         didShrinkWrap = tryEmitShrinkWrappedEntry(fn, shrinkSkippedEarlyBb, shrinkSlowTargetBb);
     }
+
+    auto emitCalleeSavedXmmPrologueSaves = [&]() {
+        for (const auto& xreg : m_usedCalleeSavedXmm) {
+            auto it = m_calleeSavedXmmSlots.find(xreg);
+            if (it != m_calleeSavedXmmSlots.end()) {
+                m_out << "  movups " << memRef(it->second) << ", " << xreg << "\n";
+            }
+        }
+    };
 
     if (m_useFramePointer) {
         m_frameSize = m_currentOffset + outgoingSpace;
@@ -704,6 +792,7 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
                 m_out << "  .cfi_offset " << reg << ", -" << (16 + offset) << "\n";
             }
         }
+        emitCalleeSavedXmmPrologueSaves();
     } else {
         m_calleePushCount = m_usedCalleeSaved.size();
         for (const auto& reg : m_usedCalleeSaved) {
@@ -741,6 +830,7 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
                 m_out << "  .cfi_adjust_cfa_offset " << m_rspAllocSize << "\n";
             }
         }
+        emitCalleeSavedXmmPrologueSaves();
     }
 
     // Copy incoming parameters into slots or directly into LSRA registers (conflict-free order)
@@ -779,6 +869,42 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
         }
     };
 
+    struct XmmMove {
+        std::string dst;
+        std::string src;
+        bool isF32;
+    };
+    std::vector<XmmMove> pendingXmmParamMoves;
+    auto resolveXmmParamMoves = [&]() {
+        while (!pendingXmmParamMoves.empty()) {
+            auto it = std::find_if(pendingXmmParamMoves.begin(), pendingXmmParamMoves.end(), [&](const XmmMove& m) {
+                for (const auto& other : pendingXmmParamMoves) {
+                    if (&other != &m && other.src == m.dst) return false;
+                }
+                return true;
+            });
+            if (it != pendingXmmParamMoves.end()) {
+                if (it->dst != it->src) {
+                    m_out << (it->isF32 ? "  movss " : "  movsd ") << it->dst << ", " << it->src << "\n";
+                }
+                pendingXmmParamMoves.erase(it);
+            } else {
+                std::string cycleSrc = pendingXmmParamMoves[0].src;
+                std::string cycleDst = pendingXmmParamMoves[0].dst;
+                bool isF32 = pendingXmmParamMoves[0].isF32;
+                m_out << (isF32 ? "  movd eax, " : "  movq rax, ") << cycleDst << "\n";
+                m_out << (isF32 ? "  movss " : "  movsd ") << cycleDst << ", " << cycleSrc << "\n";
+                pendingXmmParamMoves.erase(pendingXmmParamMoves.begin());
+                for (auto& rem : pendingXmmParamMoves) {
+                    if (rem.src == cycleDst) {
+                        m_out << (rem.isF32 ? "  movd " : "  movq ") << rem.dst << ", " << (rem.isF32 ? "eax" : "rax") << "\n";
+                        rem.src = rem.dst;
+                    }
+                }
+            }
+        }
+    };
+
     if (isSysV()) {
         struct PendingStackParam {
             const IRValue* val;
@@ -792,12 +918,17 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
         for (size_t i = 0; i < params.size(); ++i) {
             bool isFloat = params[i]->getType()->isFloatingPoint();
             if (isFloat && floatRegIdx < 8) {
-                int32_t offset = getSlotOffset(*params[i]);
-                std::string destMem = memRef(offset);
-                if (params[i]->getType()->isF32()) {
-                    m_out << "  movss dword ptr " << destMem << ", xmm" << floatRegIdx++ << "\n";
+                std::string srcXmm = "xmm" + std::to_string(floatRegIdx++);
+                if (m_lsra && m_lsra->hasFloatRegister(params[i].get())) {
+                    pendingXmmParamMoves.push_back({m_lsra->getFloatRegister(params[i].get()), srcXmm, params[i]->getType()->isF32()});
                 } else {
-                    m_out << "  movsd qword ptr " << destMem << ", xmm" << floatRegIdx++ << "\n";
+                    int32_t offset = getSlotOffset(*params[i]);
+                    std::string destMem = memRef(offset);
+                    if (params[i]->getType()->isF32()) {
+                        m_out << "  movss dword ptr " << destMem << ", " << srcXmm << "\n";
+                    } else {
+                        m_out << "  movsd qword ptr " << destMem << ", " << srcXmm << "\n";
+                    }
                 }
             } else if (!isFloat && intRegIdx < 6) {
                 const char* srcReg = getParamReg(intRegIdx++);
@@ -812,11 +943,19 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
             }
         }
         resolveParamMoves();
-        // Load stack arguments only after incoming register params (e.g. r9) are moved
+        resolveXmmParamMoves();
+        // Load stack arguments only after incoming register params are moved
         // to their allocated destinations so stack-param register assignments don't clobber them.
         for (const auto& sp : pendingStackParams) {
             if (m_lsra && !sp.isFloat && m_lsra->hasRegister(sp.val)) {
                 m_out << "  mov " << m_lsra->getRegister(sp.val) << ", " << argStackRef(sp.stackOffset) << "\n";
+            } else if (m_lsra && sp.isFloat && m_lsra->hasFloatRegister(sp.val)) {
+                const auto& dstXmm = m_lsra->getFloatRegister(sp.val);
+                if (sp.val->getType()->isF32()) {
+                    m_out << "  movss " << dstXmm << ", dword ptr " << argStackRef(sp.stackOffset) << "\n";
+                } else {
+                    m_out << "  movsd " << dstXmm << ", qword ptr " << argStackRef(sp.stackOffset) << "\n";
+                }
             } else {
                 m_out << "  mov rax, " << argStackRef(sp.stackOffset) << "\n";
                 storeRegToSlot("rax", getSlotOffset(*sp.val));
@@ -828,28 +967,45 @@ void X86_64CodeGen::generateFunction(const IRFunction& fn) {
         for (size_t i = 0; i < params.size() && (i + regOffset) < fnMaxRegs; ++i) {
             bool isFloat = params[i]->getType()->isFloatingPoint();
             if (isFloat && (i + regOffset) < 4) {
-                int32_t offset = getSlotOffset(*params[i]);
-                std::string destMem = memRef(offset);
-                if (params[i]->getType()->isF32()) {
-                    m_out << "  movss dword ptr " << destMem << ", xmm" << (i + regOffset) << "\n";
+                std::string srcXmm = "xmm" + std::to_string(i + regOffset);
+                if (m_lsra && m_lsra->hasFloatRegister(params[i].get())) {
+                    pendingXmmParamMoves.push_back({m_lsra->getFloatRegister(params[i].get()), srcXmm, params[i]->getType()->isF32()});
                 } else {
-                    m_out << "  movsd qword ptr " << destMem << ", xmm" << (i + regOffset) << "\n";
+                    int32_t offset = getSlotOffset(*params[i]);
+                    std::string destMem = memRef(offset);
+                    if (params[i]->getType()->isF32()) {
+                        m_out << "  movss dword ptr " << destMem << ", " << srcXmm << "\n";
+                    } else {
+                        m_out << "  movsd qword ptr " << destMem << ", " << srcXmm << "\n";
+                    }
                 }
             } else {
                 const char* srcReg = getFastCCParamReg(i + regOffset, isInternalFastCC(fn));
                 if (m_lsra && m_lsra->hasRegister(params[i].get())) {
                     pendingParamMoves.push_back({m_lsra->getRegister(params[i].get()), srcReg});
+                } else if (m_lsra && isFloat && m_lsra->hasFloatRegister(params[i].get())) {
+                    const auto& dstXmm = m_lsra->getFloatRegister(params[i].get());
+                    m_out << (params[i]->getType()->isF32() ? "  movd " : "  movq ")
+                          << dstXmm << ", " << (params[i]->getType()->isF32() ? getReg32(srcReg) : std::string(srcReg)) << "\n";
                 } else {
                     storeRegToSlot(srcReg, getSlotOffset(*params[i]));
                 }
             }
         }
         resolveParamMoves();
+        resolveXmmParamMoves();
         int32_t winStackBase = isInternalFastCC(fn) ? 16 : 48;
         for (size_t i = (fnMaxRegs > regOffset ? fnMaxRegs - regOffset : 0); i < params.size(); ++i) {
             int32_t stackOffset = winStackBase + static_cast<int32_t>((i + regOffset - fnMaxRegs) * 8);
             if (m_lsra && !params[i]->getType()->isFloatingPoint() && m_lsra->hasRegister(params[i].get())) {
                 m_out << "  mov " << m_lsra->getRegister(params[i].get()) << ", " << argStackRef(stackOffset) << "\n";
+            } else if (m_lsra && params[i]->getType()->isFloatingPoint() && m_lsra->hasFloatRegister(params[i].get())) {
+                const auto& dstXmm = m_lsra->getFloatRegister(params[i].get());
+                if (params[i]->getType()->isF32()) {
+                    m_out << "  movss " << dstXmm << ", dword ptr " << argStackRef(stackOffset) << "\n";
+                } else {
+                    m_out << "  movsd " << dstXmm << ", qword ptr " << argStackRef(stackOffset) << "\n";
+                }
             } else {
                 m_out << "  mov rax, " << argStackRef(stackOffset) << "\n";
                 storeRegToSlot("rax", getSlotOffset(*params[i]));
@@ -1295,6 +1451,9 @@ void X86_64CodeGen::emitParallelPhiCopies(const IRBasicBlock& target, const IRBa
         if (m_lsra && m_lsra->hasRegister(v)) {
             return "reg:" + m_lsra->getRegister(v);
         }
+        if (m_lsra && m_lsra->hasFloatRegister(v)) {
+            return "xmm:" + m_lsra->getFloatRegister(v);
+        }
         if (v->isConstant()) return "";
         return "val:" + std::to_string(reinterpret_cast<uintptr_t>(v));
     };
@@ -1326,6 +1485,15 @@ void X86_64CodeGen::emitParallelPhiCopies(const IRBasicBlock& target, const IRBa
     if (pending.empty()) return;
 
     auto emitDirectCopy = [&](const IRValue* src, const PhiInst* dst) {
+        if (dst->getType()->isFloatingPoint()) {
+            if (m_lsra && m_lsra->hasFloatRegister(dst)) {
+                loadFloatToXmm(*src, m_lsra->getFloatRegister(dst));
+            } else {
+                loadFloatToXmm(*src, "xmm0");
+                storeXmmToFloat("xmm0", *dst);
+            }
+            return;
+        }
         if (m_lsra && m_lsra->hasRegister(dst)) {
             loadValueToReg(*src, m_lsra->getRegister(dst));
         } else {
@@ -1357,7 +1525,14 @@ void X86_64CodeGen::emitParallelPhiCopies(const IRBasicBlock& target, const IRBa
             const auto* srcVal = it->src;
             auto scIt = !it->srcLoc.empty() ? scratchMap.find(it->srcLoc) : scratchMap.end();
             if (scIt != scratchMap.end()) {
-                if (m_lsra && m_lsra->hasRegister(it->dst)) {
+                if (it->dst->getType()->isFloatingPoint()) {
+                    std::string tmpXmm = (m_lsra && m_lsra->hasFloatRegister(it->dst))
+                        ? m_lsra->getFloatRegister(it->dst) : "xmm0";
+                    m_out << (it->dst->getType()->isF32() ? "  movss " : "  movsd ")
+                          << tmpXmm << ", " << (it->dst->getType()->isF32() ? "dword ptr " : "qword ptr ")
+                          << memRef(scIt->second) << "\n";
+                    if (tmpXmm == "xmm0") storeXmmToFloat("xmm0", *it->dst);
+                } else if (m_lsra && m_lsra->hasRegister(it->dst)) {
                     m_out << "  mov " << m_lsra->getRegister(it->dst) << ", " << memRef(scIt->second) << "\n";
                 } else {
                     m_out << "  mov rax, " << memRef(scIt->second) << "\n";
@@ -1374,8 +1549,14 @@ void X86_64CodeGen::emitParallelPhiCopies(const IRBasicBlock& target, const IRBa
             scratchCounter++;
             int32_t scratchSlot = m_tcoScratchOffset + scratchCounter * 8;
 
-            loadValueToReg(*cycleDst, "rax");
-            storeRegToSlot("rax", scratchSlot);
+            if (cycleDst->getType()->isFloatingPoint()) {
+                loadFloatToXmm(*cycleDst, "xmm0");
+                m_out << (cycleDst->getType()->isF32() ? "  movss dword ptr " : "  movsd qword ptr ")
+                      << memRef(scratchSlot) << ", xmm0\n";
+            } else {
+                loadValueToReg(*cycleDst, "rax");
+                storeRegToSlot("rax", scratchSlot);
+            }
             if (!cycleDstLoc.empty()) {
                 scratchMap[cycleDstLoc] = scratchSlot;
             }
@@ -1383,7 +1564,14 @@ void X86_64CodeGen::emitParallelPhiCopies(const IRBasicBlock& target, const IRBa
             const auto* cycleSrc = pending[0].src;
             auto scIt = !pending[0].srcLoc.empty() ? scratchMap.find(pending[0].srcLoc) : scratchMap.end();
             if (scIt != scratchMap.end()) {
-                if (m_lsra && m_lsra->hasRegister(cycleDst)) {
+                if (cycleDst->getType()->isFloatingPoint()) {
+                    std::string tmpXmm = (m_lsra && m_lsra->hasFloatRegister(cycleDst))
+                        ? m_lsra->getFloatRegister(cycleDst) : "xmm0";
+                    m_out << (cycleDst->getType()->isF32() ? "  movss " : "  movsd ")
+                          << tmpXmm << ", " << (cycleDst->getType()->isF32() ? "dword ptr " : "qword ptr ")
+                          << memRef(scIt->second) << "\n";
+                    if (tmpXmm == "xmm0") storeXmmToFloat("xmm0", *cycleDst);
+                } else if (m_lsra && m_lsra->hasRegister(cycleDst)) {
                     m_out << "  mov " << m_lsra->getRegister(cycleDst) << ", " << memRef(scIt->second) << "\n";
                 } else {
                     m_out << "  mov rax, " << memRef(scIt->second) << "\n";
@@ -1395,6 +1583,213 @@ void X86_64CodeGen::emitParallelPhiCopies(const IRBasicBlock& target, const IRBa
             pending.erase(pending.begin());
         }
     }
+}
+
+bool X86_64CodeGen::tryEmitSimdIntrinsic(const CallInst& callInst) {
+    const std::string& simdName = callInst.getCallee();
+    const auto& args = callInst.getArgs();
+
+    if ((simdName == "sph_simd_i32x4_zero" || simdName == "sph_simd_f32x4_zero" ||
+         simdName == "sph_simd_f64x2_zero") && args.size() == 1) {
+        loadValueToReg(*args[0], "rax");
+        m_out << "  pxor xmm0, xmm0\n";
+        m_out << "  movdqu [rax], xmm0\n";
+        return true;
+    }
+
+    if ((simdName == "sph_simd_i32x4_load" || simdName == "sph_simd_f32x4_load" ||
+         simdName == "sph_simd_f64x2_load" || simdName == "sph_simd_i32x4_store" ||
+         simdName == "sph_simd_f32x4_store" || simdName == "sph_simd_f64x2_store") && args.size() == 2) {
+        loadValueToReg(*args[0], "rax");
+        loadValueToReg(*args[1], "rcx");
+        m_out << "  movdqu xmm0, [rcx]\n";
+        m_out << "  movdqu [rax], xmm0\n";
+        return true;
+    }
+
+    if (simdName == "sph_simd_f32x4_splat" && args.size() == 2) {
+        loadFloatToXmm(*args[1], "xmm0");
+        loadValueToReg(*args[0], "rcx");
+        m_out << "  shufps xmm0, xmm0, 0\n";
+        m_out << "  movups [rcx], xmm0\n";
+        return true;
+    }
+    if (simdName == "sph_simd_i32x4_splat" && args.size() == 2) {
+        loadValueToReg(*args[0], "rax");
+        loadValueToReg(*args[1], "rcx");
+        m_out << "  movd xmm0, ecx\n";
+        m_out << "  pshufd xmm0, xmm0, 0\n";
+        m_out << "  movdqu [rax], xmm0\n";
+        return true;
+    }
+    if (simdName == "sph_simd_f64x2_splat" && args.size() == 2) {
+        loadFloatToXmm(*args[1], "xmm0");
+        loadValueToReg(*args[0], "rcx");
+        m_out << "  shufpd xmm0, xmm0, 0\n";
+        m_out << "  movupd [rcx], xmm0\n";
+        return true;
+    }
+
+    struct BinSseSpec {
+        const char* name;
+        const char* opcode;
+    };
+    static const BinSseSpec binSpecs[] = {
+        {"sph_simd_i32x4_add", "paddd"}, {"sph_simd_i32x4_sub", "psubd"},
+        {"sph_simd_f32x4_add", "addps"}, {"sph_simd_f32x4_sub", "subps"},
+        {"sph_simd_f32x4_mul", "mulps"}, {"sph_simd_f32x4_div", "divps"},
+        {"sph_simd_f32x4_min", "minps"}, {"sph_simd_f32x4_max", "maxps"},
+        {"sph_simd_f64x2_add", "addpd"}, {"sph_simd_f64x2_sub", "subpd"},
+        {"sph_simd_f64x2_mul", "mulpd"}, {"sph_simd_f64x2_div", "divpd"},
+        {"sph_simd_f64x2_min", "minpd"}, {"sph_simd_f64x2_max", "maxpd"},
+    };
+    if (args.size() == 3) {
+        for (const auto& spec : binSpecs) {
+            if (simdName == spec.name) {
+                loadValueToReg(*args[0], "rax");
+                loadValueToReg(*args[1], "rcx");
+                loadValueToReg(*args[2], "rdx");
+                m_out << "  movups xmm0, [rcx]\n";
+                m_out << "  movups xmm1, [rdx]\n";
+                m_out << "  " << spec.opcode << " xmm0, xmm1\n";
+                m_out << "  movups [rax], xmm0\n";
+                return true;
+            }
+        }
+    }
+
+    if (args.size() == 2 && (simdName == "sph_simd_f32x4_sqrt" || simdName == "sph_simd_f64x2_sqrt")) {
+        loadValueToReg(*args[0], "rax");
+        loadValueToReg(*args[1], "rcx");
+        m_out << "  movups xmm0, [rcx]\n";
+        m_out << (simdName == "sph_simd_f32x4_sqrt" ? "  sqrtps xmm0, xmm0\n" : "  sqrtpd xmm0, xmm0\n");
+        m_out << "  movups [rax], xmm0\n";
+        return true;
+    }
+
+    if (args.size() == 2 && (simdName == "sph_simd_f32x4_abs" || simdName == "sph_simd_f64x2_abs")) {
+        loadValueToReg(*args[0], "rax");
+        loadValueToReg(*args[1], "rcx");
+        m_out << "  movups xmm0, [rcx]\n";
+        m_out << "  pcmpeqd xmm1, xmm1\n";
+        m_out << (simdName == "sph_simd_f32x4_abs" ? "  psrld xmm1, 1\n  andps xmm0, xmm1\n"
+                                                    : "  psrlq xmm1, 1\n  andpd xmm0, xmm1\n");
+        m_out << "  movups [rax], xmm0\n";
+        return true;
+    }
+
+    if (simdName == "sph_simd_i32x4_sum" && args.size() == 1) {
+        loadValueToReg(*args[0], "rcx");
+        m_out << "  movdqu xmm0, [rcx]\n";
+        m_out << "  pshufd xmm1, xmm0, 78\n";
+        m_out << "  paddd xmm0, xmm1\n";
+        m_out << "  pshufd xmm1, xmm0, 177\n";
+        m_out << "  paddd xmm0, xmm1\n";
+        m_out << "  movd eax, xmm0\n";
+        m_out << "  cdqe\n";
+        storeRegToValue("rax", callInst);
+        return true;
+    }
+
+    if ((simdName == "sph_simd_f32x4_sum" && args.size() == 1) ||
+        (simdName == "sph_simd_f32x4_dot" && args.size() == 2)) {
+        if (args.size() == 1) {
+            loadValueToReg(*args[0], "rcx");
+            m_out << "  movups xmm0, [rcx]\n";
+        } else {
+            loadValueToReg(*args[0], "rcx");
+            loadValueToReg(*args[1], "rdx");
+            m_out << "  movups xmm0, [rcx]\n";
+            m_out << "  movups xmm1, [rdx]\n";
+            m_out << "  mulps xmm0, xmm1\n";
+        }
+        m_out << "  movaps xmm1, xmm0\n";
+        m_out << "  shufps xmm1, xmm1, 78\n";
+        m_out << "  addps xmm0, xmm1\n";
+        m_out << "  movaps xmm1, xmm0\n";
+        m_out << "  shufps xmm1, xmm1, 177\n";
+        m_out << "  addss xmm0, xmm1\n";
+        storeXmmToFloat("xmm0", callInst);
+        return true;
+    }
+
+    if ((simdName == "sph_simd_f64x2_sum" && args.size() == 1) ||
+        (simdName == "sph_simd_f64x2_dot" && args.size() == 2)) {
+        if (args.size() == 1) {
+            loadValueToReg(*args[0], "rcx");
+            m_out << "  movupd xmm0, [rcx]\n";
+        } else {
+            loadValueToReg(*args[0], "rcx");
+            loadValueToReg(*args[1], "rdx");
+            m_out << "  movupd xmm0, [rcx]\n";
+            m_out << "  movupd xmm1, [rdx]\n";
+            m_out << "  mulpd xmm0, xmm1\n";
+        }
+        m_out << "  unpckhpd xmm1, xmm0\n";
+        m_out << "  addsd xmm0, xmm1\n";
+        storeXmmToFloat("xmm0", callInst);
+        return true;
+    }
+
+    return false;
+}
+
+bool X86_64CodeGen::tryDirectRegisterFloatBinaryOp(const BinaryInst& binInst) {
+    if (!binInst.getType() || !binInst.getType()->isFloatingPoint()) return false;
+    if (!m_lsra || !m_lsra->hasFloatRegister(&binInst)) return false;
+
+    auto op = binInst.getOpcode();
+    if (op != IROpcode::Add && op != IROpcode::Sub && op != IROpcode::Mul && op != IROpcode::Div) {
+        return false;
+    }
+
+    const bool isF32 = binInst.getType()->isF32();
+    const std::string dstXmm = m_lsra->getFloatRegister(&binInst);
+    const IRValue* lhs = binInst.getLhs().get();
+    const IRValue* rhs = binInst.getRhs().get();
+
+    bool rhsInDst = (m_lsra->hasFloatRegister(rhs) && m_lsra->getFloatRegister(rhs) == dstXmm);
+    bool lhsInDst = (m_lsra->hasFloatRegister(lhs) && m_lsra->getFloatRegister(lhs) == dstXmm);
+
+    if (rhsInDst && !lhsInDst) {
+        if (op == IROpcode::Add || op == IROpcode::Mul) {
+            std::swap(lhs, rhs);
+            lhsInDst = true;
+            rhsInDst = false;
+        } else {
+            return false;
+        }
+    }
+
+    const char* mnemonic = nullptr;
+    switch (op) {
+        case IROpcode::Add: mnemonic = isF32 ? "addss" : "addsd"; break;
+        case IROpcode::Sub: mnemonic = isF32 ? "subss" : "subsd"; break;
+        case IROpcode::Mul: mnemonic = isF32 ? "mulss" : "mulsd"; break;
+        case IROpcode::Div: mnemonic = isF32 ? "divss" : "divsd"; break;
+        default: return false;
+    }
+
+    if (!lhsInDst) {
+        loadFloatToXmm(*lhs, dstXmm);
+    }
+
+    if (rhs == lhs && lhsInDst) {
+        m_out << "  " << mnemonic << " " << dstXmm << ", " << dstXmm << "\n";
+        return true;
+    }
+    if (m_lsra->hasFloatRegister(rhs)) {
+        m_out << "  " << mnemonic << " " << dstXmm << ", " << m_lsra->getFloatRegister(rhs) << "\n";
+        return true;
+    }
+    if (!rhs->isConstant()) {
+        m_out << "  " << mnemonic << " " << dstXmm << ", "
+              << (isF32 ? "dword ptr " : "qword ptr ") << memRef(getSlotOffset(*rhs)) << "\n";
+        return true;
+    }
+    loadFloatToXmm(*rhs, "xmm1");
+    m_out << "  " << mnemonic << " " << dstXmm << ", xmm1\n";
+    return true;
 }
 
 bool X86_64CodeGen::tryDirectRegisterBinaryOp(const BinaryInst& binInst) {
@@ -1571,15 +1966,19 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                      static_cast<const IRInstruction*>(storeInst.getValue().get())->getOpcode() == IROpcode::GetFieldPtr ||
                      static_cast<const IRInstruction*>(storeInst.getValue().get())->getOpcode() == IROpcode::GetElementPtr));
 
-                if (!isPtrVal && (valTy->isBoolean() || valTy->isU8())) {
-                    m_out << "  mov byte ptr " << memOp << ", al\n";
-                } else if (!isPtrVal && valTy->isU16()) {
-                    m_out << "  mov word ptr " << memOp << ", ax\n";
-                } else if (!isPtrVal && (valTy->isI32() || valTy->isU32() || valTy->isEnum() || valTy->isF32())) {
-                    m_out << "  mov dword ptr " << memOp << ", eax\n";
-                } else {
-                    m_out << "  mov qword ptr " << memOp << ", rax\n";
-                }
+            if (!isPtrVal && (valTy->isBoolean() || valTy->isU8())) {
+                m_out << "  mov byte ptr " << memOp << ", al\n";
+            } else if (!isPtrVal && valTy->isU16()) {
+                m_out << "  mov word ptr " << memOp << ", ax\n";
+            } else if (!isPtrVal && valTy->isF32() && m_lsra && m_lsra->hasFloatRegister(storeInst.getValue().get())) {
+                m_out << "  movss dword ptr " << memOp << ", " << m_lsra->getFloatRegister(storeInst.getValue().get()) << "\n";
+            } else if (!isPtrVal && valTy->isFloatingPoint() && m_lsra && m_lsra->hasFloatRegister(storeInst.getValue().get())) {
+                m_out << "  movsd qword ptr " << memOp << ", " << m_lsra->getFloatRegister(storeInst.getValue().get()) << "\n";
+            } else if (!isPtrVal && (valTy->isI32() || valTy->isU32() || valTy->isEnum() || valTy->isF32())) {
+                m_out << "  mov dword ptr " << memOp << ", eax\n";
+            } else {
+                m_out << "  mov qword ptr " << memOp << ", rax\n";
+            }
             }
             break;
         }
@@ -1588,6 +1987,24 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
             bool isAlloca = loadInst.getPointer()->isInstruction() &&
                 static_cast<const IRInstruction*>(loadInst.getPointer().get())->getOpcode() == IROpcode::Alloca;
             const auto& loadTy = loadInst.getType();
+            if (!isAlloca && !isAggregateType(loadTy) && loadTy->isFloatingPoint() &&
+                m_lsra && m_lsra->hasFloatRegister(&loadInst)) {
+                std::string memOp;
+                if (m_foldedPtrs.count(loadInst.getPointer().get())) {
+                    const auto* ptrInst = static_cast<const IRInstruction*>(loadInst.getPointer().get());
+                    memOp = materializeFoldedPtrOperand(*ptrInst, "rdx", "rcx");
+                } else {
+                    loadValueToReg(*loadInst.getPointer(), "rdx");
+                    memOp = "[rdx]";
+                }
+                const auto& dstXmm = m_lsra->getFloatRegister(&loadInst);
+                if (loadTy->isF32()) {
+                    m_out << "  movss " << dstXmm << ", dword ptr " << memOp << "\n";
+                } else {
+                    m_out << "  movsd " << dstXmm << ", qword ptr " << memOp << "\n";
+                }
+                break;
+            }
             if (isAggregateType(loadTy) && getAggregateByteSize(loadTy) > 0) {
                 if (isAlloca) {
                     int32_t ptrOffset = getSlotOffset(*loadInst.getPointer());
@@ -1732,16 +2149,13 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
         case IROpcode::Div:
         case IROpcode::Mod: {
             const auto& binInst = static_cast<const BinaryInst&>(inst);
-            if (tryDirectRegisterBinaryOp(binInst)) {
-                break;
-            }
-            loadValueToReg(*binInst.getLhs(), "rax");
-            loadValueToReg(*binInst.getRhs(), "rcx");
-
             if (binInst.getType()->isFloatingPoint()) {
+                if (tryDirectRegisterFloatBinaryOp(binInst)) {
+                    break;
+                }
+                loadFloatToXmm(*binInst.getLhs(), "xmm0");
+                loadFloatToXmm(*binInst.getRhs(), "xmm1");
                 if (binInst.getType()->isF32()) {
-                    m_out << "  movd xmm0, eax\n";
-                    m_out << "  movd xmm1, ecx\n";
                     switch (binInst.getOpcode()) {
                         case IROpcode::Add: m_out << "  addss xmm0, xmm1\n"; break;
                         case IROpcode::Sub: m_out << "  subss xmm0, xmm1\n"; break;
@@ -1749,10 +2163,7 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                         case IROpcode::Div: m_out << "  divss xmm0, xmm1\n"; break;
                         default: break;
                     }
-                    m_out << "  movd eax, xmm0\n";
                 } else {
-                    m_out << "  movq xmm0, rax\n";
-                    m_out << "  movq xmm1, rcx\n";
                     switch (binInst.getOpcode()) {
                         case IROpcode::Add: m_out << "  addsd xmm0, xmm1\n"; break;
                         case IROpcode::Sub: m_out << "  subsd xmm0, xmm1\n"; break;
@@ -1760,31 +2171,38 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                         case IROpcode::Div: m_out << "  divsd xmm0, xmm1\n"; break;
                         default: break;
                     }
-                    m_out << "  movq rax, xmm0\n";
                 }
-            } else {
-                switch (binInst.getOpcode()) {
-                    case IROpcode::Add:
-                        m_out << "  add rax, rcx\n";
-                        break;
-                    case IROpcode::Sub:
-                        m_out << "  sub rax, rcx\n";
-                        break;
-                    case IROpcode::Mul:
-                        m_out << "  imul rax, rcx\n";
-                        break;
-                    case IROpcode::Div:
-                        m_out << "  cqo\n";
-                        m_out << "  idiv rcx\n";
-                        break;
-                    case IROpcode::Mod:
-                        m_out << "  cqo\n";
-                        m_out << "  idiv rcx\n";
-                        m_out << "  mov rax, rdx\n";
-                        break;
-                    default:
-                        break;
-                }
+                storeXmmToFloat("xmm0", binInst);
+                break;
+            }
+
+            if (tryDirectRegisterBinaryOp(binInst)) {
+                break;
+            }
+            loadValueToReg(*binInst.getLhs(), "rax");
+            loadValueToReg(*binInst.getRhs(), "rcx");
+
+            switch (binInst.getOpcode()) {
+                case IROpcode::Add:
+                    m_out << "  add rax, rcx\n";
+                    break;
+                case IROpcode::Sub:
+                    m_out << "  sub rax, rcx\n";
+                    break;
+                case IROpcode::Mul:
+                    m_out << "  imul rax, rcx\n";
+                    break;
+                case IROpcode::Div:
+                    m_out << "  cqo\n";
+                    m_out << "  idiv rcx\n";
+                    break;
+                case IROpcode::Mod:
+                    m_out << "  cqo\n";
+                    m_out << "  idiv rcx\n";
+                    m_out << "  mov rax, rdx\n";
+                    break;
+                default:
+                    break;
             }
 
             storeRegToValue("rax", binInst);
@@ -1799,19 +2217,15 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
             const auto& binInst = static_cast<const BinaryInst&>(inst);
 
             if (binInst.getLhs()->getType()->isFloatingPoint()) {
-                loadValueToReg(*binInst.getLhs(), "rax");
-                loadValueToReg(*binInst.getRhs(), "rcx");
+                loadFloatToXmm(*binInst.getLhs(), "xmm0");
+                loadFloatToXmm(*binInst.getRhs(), "xmm1");
                 if (binInst.getLhs()->getType()->isF32()) {
-                    m_out << "  movd xmm0, eax\n";
-                    m_out << "  movd xmm1, ecx\n";
                     if (binInst.getOpcode() == IROpcode::Less || binInst.getOpcode() == IROpcode::LessEqual) {
                         m_out << "  ucomiss xmm1, xmm0\n";
                     } else {
                         m_out << "  ucomiss xmm0, xmm1\n";
                     }
                 } else {
-                    m_out << "  movq xmm0, rax\n";
-                    m_out << "  movq xmm1, rcx\n";
                     if (binInst.getOpcode() == IROpcode::Less || binInst.getOpcode() == IROpcode::LessEqual) {
                         m_out << "  ucomisd xmm1, xmm0\n";
                     } else {
@@ -2065,16 +2479,14 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
         case IROpcode::Ret: {
             const auto& retInst = static_cast<const RetInst&>(inst);
             if (retInst.hasValue()) {
-                loadValueToReg(*retInst.getValue(), "rax");
-                if (m_currentFnReturnsSret) {
-                    m_out << "  mov r11, " << memRef(m_currentFnSretSlot) << "\n";
-                    emitMemoryCopy("r11", "rax", m_currentFnSretSize);
-                    m_out << "  mov rax, r11\n";
-                } else if (retInst.getValue()->getType()->isFloatingPoint()) {
-                    if (retInst.getValue()->getType()->isF32()) {
-                        m_out << "  movd xmm0, eax\n";
-                    } else {
-                        m_out << "  movq xmm0, rax\n";
+                if (!m_currentFnReturnsSret && retInst.getValue()->getType()->isFloatingPoint()) {
+                    loadFloatToXmm(*retInst.getValue(), "xmm0");
+                } else {
+                    loadValueToReg(*retInst.getValue(), "rax");
+                    if (m_currentFnReturnsSret) {
+                        m_out << "  mov r11, " << memRef(m_currentFnSretSlot) << "\n";
+                        emitMemoryCopy("r11", "rax", m_currentFnSretSize);
+                        m_out << "  mov rax, r11\n";
                     }
                 }
             }
@@ -2182,6 +2594,12 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                 if (!m_useFramePointer && !isSpecialBuiltin && !sibIsSret &&
                     !hasLocalAllocaArg && args.size() <= regLimit) {
                     emitCallArgs(callInst, false, 0, sibFastCC);
+                    for (const auto& xreg : m_usedCalleeSavedXmm) {
+                        auto xIt = m_calleeSavedXmmSlots.find(xreg);
+                        if (xIt != m_calleeSavedXmmSlots.end()) {
+                            m_out << "  movups " << xreg << ", " << memRef(xIt->second) << "\n";
+                        }
+                    }
                     if (m_rspAllocSize > 0) {
                         m_out << "  add rsp, " << m_rspAllocSize << "\n";
                     }
@@ -2193,69 +2611,9 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                 }
             }
 
-            if (m_optLevel >= OptimizationLevel::O1 && !callInst.isIndirect()) {
-                const std::string& simdName = callInst.getCallee();
-                if ((simdName == "sph_simd_i32x4_zero" || simdName == "sph_simd_f32x4_zero") && args.size() == 1) {
-                    loadValueToReg(*args[0], "rax");
-                    m_out << "  pxor xmm0, xmm0\n";
-                    m_out << "  movdqu [rax], xmm0\n";
-                    break;
-                }
-                if ((simdName == "sph_simd_i32x4_load" || simdName == "sph_simd_f32x4_load") && args.size() == 2) {
-                    loadValueToReg(*args[0], "rax");
-                    loadValueToReg(*args[1], "rcx");
-                    m_out << "  movdqu xmm0, [rcx]\n";
-                    m_out << "  movdqu [rax], xmm0\n";
-                    break;
-                }
-                if ((simdName == "sph_simd_i32x4_store" || simdName == "sph_simd_f32x4_store") && args.size() == 2) {
-                    loadValueToReg(*args[0], "rax");
-                    loadValueToReg(*args[1], "rcx");
-                    m_out << "  movdqu xmm0, [rcx]\n";
-                    m_out << "  movdqu [rax], xmm0\n";
-                    break;
-                }
-                if ((simdName == "sph_simd_i32x4_add" || simdName == "sph_simd_i32x4_sub" ||
-                     simdName == "sph_simd_f32x4_add" || simdName == "sph_simd_f32x4_sub" ||
-                     simdName == "sph_simd_f32x4_mul") && args.size() == 3) {
-                    loadValueToReg(*args[0], "rax");
-                    loadValueToReg(*args[1], "rcx");
-                    loadValueToReg(*args[2], "rdx");
-                    m_out << "  movdqu xmm0, [rcx]\n";
-                    m_out << "  movdqu xmm1, [rdx]\n";
-                    if (simdName == "sph_simd_i32x4_add") m_out << "  paddd xmm0, xmm1\n";
-                    else if (simdName == "sph_simd_i32x4_sub") m_out << "  psubd xmm0, xmm1\n";
-                    else if (simdName == "sph_simd_f32x4_add") m_out << "  addps xmm0, xmm1\n";
-                    else if (simdName == "sph_simd_f32x4_sub") m_out << "  subps xmm0, xmm1\n";
-                    else m_out << "  mulps xmm0, xmm1\n";
-                    m_out << "  movdqu [rax], xmm0\n";
-                    break;
-                }
-                if (simdName == "sph_simd_i32x4_sum" && args.size() == 1) {
-                    loadValueToReg(*args[0], "rcx");
-                    m_out << "  movdqu xmm0, [rcx]\n";
-                    m_out << "  pshufd xmm1, xmm0, 78\n";
-                    m_out << "  paddd xmm0, xmm1\n";
-                    m_out << "  pshufd xmm1, xmm0, 177\n";
-                    m_out << "  paddd xmm0, xmm1\n";
-                    m_out << "  movd eax, xmm0\n";
-                    m_out << "  cdqe\n";
-                    storeRegToValue("rax", callInst);
-                    break;
-                }
-                if (simdName == "sph_simd_f32x4_sum" && args.size() == 1) {
-                    loadValueToReg(*args[0], "rcx");
-                    m_out << "  movups xmm0, [rcx]\n";
-                    m_out << "  movaps xmm1, xmm0\n";
-                    m_out << "  shufps xmm1, xmm1, 78\n";
-                    m_out << "  addps xmm0, xmm1\n";
-                    m_out << "  movaps xmm1, xmm0\n";
-                    m_out << "  shufps xmm1, xmm1, 177\n";
-                    m_out << "  addss xmm0, xmm1\n";
-                    m_out << "  movd eax, xmm0\n";
-                    storeRegToValue("rax", callInst);
-                    break;
-                }
+            if (m_optLevel >= OptimizationLevel::O1 && !callInst.isIndirect() &&
+                tryEmitSimdIntrinsic(callInst)) {
+                break;
             }
 
             bool isSret = isAggregateType(callInst.getType()) &&
@@ -2296,13 +2654,10 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
 
             if (!callInst.getType()->isVoid() && !isSret) {
                 if (callInst.getType()->isFloatingPoint()) {
-                    if (callInst.getType()->isF32()) {
-                        m_out << "  movd eax, xmm0\n";
-                    } else {
-                        m_out << "  movq rax, xmm0\n";
-                    }
+                    storeXmmToFloat("xmm0", callInst);
+                } else {
+                    storeRegToValue("rax", callInst);
                 }
-                storeRegToValue("rax", callInst);
             }
             break;
         }

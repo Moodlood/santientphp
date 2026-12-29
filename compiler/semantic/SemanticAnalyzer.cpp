@@ -56,6 +56,21 @@ SemanticAnalyzer::~SemanticAnalyzer() {
 }
 
 void SemanticAnalyzer::error(SourceSpan span, std::string message, std::string code, std::string hint) {
+    if (code.empty()) {
+        if (message.find("unsafe") != std::string::npos || message.find("raw pointer") != std::string::npos) {
+            code = "E0400";
+        } else if (message.find("moved") != std::string::npos) {
+            code = "E0382";
+        } else if (message.find("mismatched") != std::string::npos ||
+                   message.find("incompatible") != std::string::npos ||
+                   message.find("cannot convert") != std::string::npos ||
+                   message.find("type ") != std::string::npos ||
+                   message.find("expected '") != std::string::npos) {
+            code = "E0308";
+        } else {
+            code = "E0300";
+        }
+    }
     m_diagnostics.emit(Diagnostic::makeError(span, std::move(message), std::move(code), std::move(hint)));
 }
 
@@ -4279,7 +4294,7 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
             if (!node.getArgs().empty()) {
                 error(node.getSpan(), "method 'destroy' on Result expects 0 arguments");
             }
-            m_diagnostics.emit(Diagnostic::makeWarning(node.getSpan(), "'Result::destroy()' is deprecated; Result<T, E> is a value type"));
+            m_diagnostics.emit(Diagnostic::makeWarning(node.getSpan(), "'Result::destroy()' is deprecated; Result<T, E> is a value type", "W0001"));
             node.setInferredType(Type::getVoid());
             return;
         }

@@ -255,7 +255,13 @@ TEST_CASE("Codegen v0.3: X86_64 shrink-wrapping emits leaf fast-path before prol
         "    }\n"
         "    return acc;\n"
         "}\n"
-        "fn main(): i32 { return fib(10); }\n";
+        "fn main(): i32 {\n"
+        "    let f: i32 = fib(10);\n"
+        "    if (f == -1) {\n"
+        "        unsafe { return sum_slice(0 as *i32, 0); }\n"
+        "    }\n"
+        "    return f;\n"
+        "}\n";
     auto mod = buildTestIR(code, false);
     CHECK(mod != nullptr);
     if (!mod) return;

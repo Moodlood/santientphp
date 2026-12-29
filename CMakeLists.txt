@@ -271,6 +271,8 @@ add_library(sphc_core STATIC
     compiler/optimizer/BoundsCheckEliminationPass.cpp
     compiler/optimizer/GVNPass.hpp
     compiler/optimizer/GVNPass.cpp
+    compiler/optimizer/GlobalDCEPass.hpp
+    compiler/optimizer/GlobalDCEPass.cpp
     compiler/optimizer/StringConcatOptPass.hpp
     compiler/optimizer/StringConcatOptPass.cpp
     compiler/optimizer/ArcRcElisionPass.hpp
@@ -371,10 +373,14 @@ add_dependencies(sph_diff_fuzz sph_runtime_core)
 add_executable(sph_fuzz_lp
     tools/fuzz/fuzz_lexer_parser.cpp
 )
-target_link_libraries(sph_fuzz_lp PRIVATE sphc_core)
+target_link_libraries(sph_fuzz_lp PRIVATE sphc_core sph_runtime)
+if(WIN32)
+    target_link_libraries(sph_fuzz_lp PRIVATE ws2_32)
+endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(sph_fuzz_lp PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 endif()
+add_dependencies(sph_fuzz_lp sph_runtime)
 
 # Test Suite
 enable_testing()
@@ -430,10 +436,13 @@ add_executable(sph_tests
     tests/playground/test_playground_engine.cpp
     tests/runtime/test_allocator_v03.cpp
     tests/runtime/test_allocator_v032.cpp
+    tests/runtime/test_allocator_v033.cpp
     tests/security/test_process_and_net_security.cpp
     tests/security/test_security_adversarial_v032.cpp
+    tests/security/test_security_v033.cpp
     tests/optimizer/test_v03_optimizations.cpp
     tests/optimizer/test_v032_optimizer_ir.cpp
+    tests/optimizer/test_v033_optimizations.cpp
     tests/cache/test_incremental_cache.cpp
     tests/tooling/test_lint_profile_dap.cpp
     tests/profiler/test_profiler_v032.cpp

@@ -3,10 +3,19 @@
 // SantientPHP Standard Library: Cryptography & Hashing
 
 extern "C" fn sph_crypto_sha256(input: string): string;
+extern "C" fn sph_crypto_timingsafe_eq(a: string, b: string): i32;
 extern "C" fn sph_random_u32(): i32;
 
 fn crypto_sha256(input: string): string {
     return sph_crypto_sha256(input);
+}
+
+fn crypto_timingsafe_eq(a: string, b: string): bool {
+    return sph_crypto_timingsafe_eq(a, b) != 0;
+}
+
+fn crypto_constant_time_eq(a: string, b: string): bool {
+    return sph_crypto_timingsafe_eq(a, b) != 0;
 }
 
 fn crypto_random_u32(): i32 {

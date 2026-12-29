@@ -200,13 +200,12 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
         args.push_back("-Wl,--nxcompat");
         if (isGui || hasGuiLib) {
             for (const char* l : {"-lcomctl32", "-lcomdlg32", "-lgdi32", "-luser32",
-                                  "-lopengl32", "-lole32", "-luuid", "-lwinmm", "-ldbghelp"}) {
+                                  "-lopengl32", "-lole32", "-luuid", "-lwinmm"}) {
                 args.emplace_back(l);
             }
             if (linkNetwork) args.emplace_back("-lws2_32");
         } else {
             if (linkNetwork) args.emplace_back("-lws2_32");
-            args.emplace_back("-ldbghelp");
         }
     } else if (target.getOS() == TargetOS::MacOS) {
         args.emplace_back("-lpthread");
@@ -352,13 +351,12 @@ bool Linker::linkLLVMExecutable(const std::filesystem::path& llvmIrPath,
         args.emplace_back("-Wl,--nxcompat");
         if (isGui || hasGuiLib) {
             for (const char* l : {"-lcomctl32", "-lcomdlg32", "-lgdi32", "-luser32",
-                                  "-lopengl32", "-lole32", "-luuid", "-lwinmm", "-ldbghelp"}) {
+                                  "-lopengl32", "-lole32", "-luuid", "-lwinmm"}) {
                 args.emplace_back(l);
             }
             if (linkNetwork) args.emplace_back("-lws2_32");
         } else {
             if (linkNetwork) args.emplace_back("-lws2_32");
-            args.emplace_back("-ldbghelp");
         }
     } else if (target.getOS() == TargetOS::MacOS) {
         args.emplace_back("-lpthread");

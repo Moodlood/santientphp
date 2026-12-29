@@ -122,7 +122,29 @@ TEST_CASE("LSP v0.3.2: workspace/symbol and cross-file import completion, refere
     CHECK(renResp["result"]["changes"].isObject());
     CHECK_EQ(renResp["result"]["changes"].asObject().size(), size_t(2));
 
+    // 4. Cross-file hover on imported_mul resolves signature from math_mod.sph
+    auto hovResp = JsonValue::parse(server.handleMessage(
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/hover\",\"params\":{"
+        "\"textDocument\":{\"uri\":" + JsonValue(appUri).serialize() + "},\"position\":{\"line\":2,\"character\":27}}}"));
+    CHECK(hovResp["result"]["contents"]["value"].isString());
+    std::string hovMd = hovResp["result"]["contents"]["value"].asString();
+    CHECK(hovMd.find("imported_mul") != std::string::npos);
+    CHECK(hovMd.find("i64") != std::string::npos);
+
     std::filesystem::remove_all(wsDir, ec);
+}
+
+TEST_CASE("LSP v0.3.3: publishDiagnostics includes structured E0xxx error codes") {
+    LspServer server;
+    std::ostringstream out;
+    std::string badDoc = "<?php\nfn main(): i32 {\n    let x: i32 = \"oops\";\n    return 0;\n}\n";
+    server.handleMessage(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{"
+        "\"textDocument\":{\"uri\":\"file:///diag_code_v033.sph\",\"languageId\":\"sph\",\"version\":1,"
+        "\"text\":" + JsonValue(badDoc).serialize() + "}}}", &out);
+    std::string published = out.str();
+    CHECK(published.find("publishDiagnostics") != std::string::npos);
+    CHECK(published.find("\"code\":\"E0") != std::string::npos);
 }
 
 } // namespace sph::lsp

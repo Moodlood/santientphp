@@ -45,8 +45,17 @@ private:
     void handleMiStopOutput(const std::string& miOut, std::vector<std::string>& replies);
     lsp::JsonValue applyFileBreakpoints(const std::string& srcPath, const std::vector<BreakpointSpec>& specs);
     void stopGdb();
+    int createCompoundVarRef(int frameId, const std::string& expr);
+    void clearCompoundRefs();
+
+    struct CompoundVarRef {
+        int frameId = 0;
+        std::string miVarObj;
+    };
 
     int m_seq = 1;
+    int m_nextCompoundRef = 100000;
+    std::map<int, CompoundVarRef> m_compoundRefs;
     bool m_initialized = false;
     bool m_exitRequested = false;
     bool m_stopOnEntry = false;

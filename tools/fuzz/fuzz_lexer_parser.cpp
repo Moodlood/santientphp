@@ -1,11 +1,14 @@
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
 #include "compiler/lexer/Lexer.hpp"
 #include "compiler/lsp/Json.hpp"
+#include "compiler/manifest/Manifest.hpp"
 #include "compiler/package/Lockfile.hpp"
 #include "compiler/package/SemVer.hpp"
 #include "compiler/parser/Parser.hpp"
 #include "compiler/semantic/SemanticAnalyzer.hpp"
 #include "compiler/source/SourceManager.hpp"
+#include "runtime/core/core.h"
+#include "runtime/net/websocket.h"
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -58,15 +61,30 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         // Must never crash on any arbitrary input
     }
 
-    // Lockfile & SemVer Parser Fuzzing
+    // Lockfile, Manifest & SemVer Parser Fuzzing
     try {
         if (auto lf = sph::Lockfile::fromString(source)) {
             (void)lf->toString();
         }
+        (void)sph::Manifest::fromString(source);
         (void)sph::SemVer::parse(source);
     } catch (...) {
         // Must never crash on any arbitrary input
     }
+
+    // Protocol, Path Containment & Crypto Fuzzing
+    int64_t parsedCl = -1;
+    (void)sph_http_validate_request(source.c_str(), &parsedCl);
+    if (size >= 2) {
+        int64_t frameLen = static_cast<int64_t>(data[0]) | (static_cast<int64_t>(data[1]) << 8);
+        if (size >= 6) {
+            frameLen |= (static_cast<int64_t>(data[2]) << 24) | (static_cast<int64_t>(data[3]) << 32);
+        }
+        (void)sph_ws_validate_frame_header(data[0], data[1], frameLen, static_cast<int32_t>(size & 1U));
+    }
+    (void)sph_path_is_within_root("/tmp/sph_fuzz_root", source.c_str());
+    (void)sph_path_resolve_within_root("/tmp/sph_fuzz_root", source.c_str());
+    (void)sph_crypto_timingsafe_eq(source.c_str(), "fuzz_constant_time_token");
 
     return 0;
 }
@@ -85,7 +103,7 @@ int main(int argc, char** argv) {
     }
 
     // Pseudo-random deterministic fuzz suite
-    std::cout << "[Fuzz Harness] Running 5000 synthetic fuzz iterations (Lexer, Parser, Semantic, JSON)...\n";
+    std::cout << "[Fuzz Harness] Running 5000 synthetic fuzz iterations (Lexer, Parser, Semantic, JSON, Protocol, Manifest)...\n";
     uint32_t seed = 0x12345678;
     for (int iter = 0; iter < 5000; ++iter) {
         size_t len = (iter % 256) + 1;

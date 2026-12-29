@@ -527,6 +527,45 @@ void DapServer::stopGdb() {
     m_mi->active = false;
 }
 
+int DapServer::createCompoundVarRef(int frameId, const std::string& expr) {
+    if (!m_mi || !m_mi->active || expr.empty()) return 0;
+    std::string mi = sendMiCommand("-var-create - @ " + escapeMiArg(expr));
+    std::istringstream iss(mi);
+    std::string rec;
+    while (std::getline(iss, rec)) {
+        if (rec.rfind("^done,", 0) == 0) {
+            MiNode root = parseMiRecordTuple(rec, 6);
+            std::string varName = root.getStr("name");
+            std::string numChildStr = root.getStr("numchild", "0");
+            int numChild = 0;
+            try { numChild = std::stoi(numChildStr); } catch (...) {}
+            if (numChild > 0 && !varName.empty()) {
+                int ref = m_nextCompoundRef++;
+                m_compoundRefs[ref] = CompoundVarRef{frameId, varName};
+                return ref;
+            }
+            if (!varName.empty()) {
+                sendMiCommand("-var-delete " + escapeMiArg(varName));
+            }
+            break;
+        }
+    }
+    return 0;
+}
+
+void DapServer::clearCompoundRefs() {
+    if (m_mi && m_mi->active) {
+        for (const auto& [refId, entry] : m_compoundRefs) {
+            (void)refId;
+            if (!entry.miVarObj.empty() && entry.miVarObj.find('.') == std::string::npos) {
+                sendMiCommand("-var-delete " + escapeMiArg(entry.miVarObj));
+            }
+        }
+    }
+    m_compoundRefs.clear();
+    m_nextCompoundRef = 100000;
+}
+
 lsp::JsonValue DapServer::applyFileBreakpoints(const std::string& srcPath, const std::vector<BreakpointSpec>& specs) {
     lsp::JsonValue::Array bpResp;
     if (m_mi && m_mi->active) {
@@ -921,11 +960,56 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
 
     if (cmd == "variables") {
         int varRef = static_cast<int>(args["variablesReference"].asInt(1));
+        lsp::JsonValue::Array vars;
+
+        if (varRef >= 100000) {
+            auto refIt = m_compoundRefs.find(varRef);
+            if (refIt != m_compoundRefs.end() && m_mi && m_mi->active) {
+                sendMiCommand("-stack-select-frame " + std::to_string(refIt->second.frameId));
+                std::string mi = sendMiCommand("-var-list-children --all-values " + escapeMiArg(refIt->second.miVarObj));
+                std::istringstream iss(mi);
+                std::string rec;
+                while (std::getline(iss, rec)) {
+                    if (rec.rfind("^done,", 0) == 0) {
+                        MiNode root = parseMiRecordTuple(rec, 6);
+                        if (const MiNode* clist = root.get("children")) {
+                            for (const auto& ch : clist->items) {
+                                std::string childObj = ch.getStr("name");
+                                std::string expName = ch.getStr("exp", childObj);
+                                std::string vVal = ch.getStr("value", "");
+                                std::string vType = ch.getStr("type");
+                                std::string numChildStr = ch.getStr("numchild", "0");
+                                int numChild = 0;
+                                try { numChild = std::stoi(numChildStr); } catch (...) {}
+                                int subRef = 0;
+                                if (numChild > 0 && !childObj.empty()) {
+                                    subRef = m_nextCompoundRef++;
+                                    m_compoundRefs[subRef] = CompoundVarRef{refIt->second.frameId, childObj};
+                                }
+                                lsp::JsonValue::Object obj{
+                                    {"name", lsp::JsonValue(expName)},
+                                    {"value", lsp::JsonValue(vVal.empty() ? "{...}" : vVal)},
+                                    {"variablesReference", lsp::JsonValue(subRef)}
+                                };
+                                if (!vType.empty()) obj["type"] = lsp::JsonValue(vType);
+                                vars.push_back(lsp::JsonValue(std::move(obj)));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{
+                {"variables", lsp::JsonValue(std::move(vars))}
+            }).serialize());
+            return replies;
+        }
+
+        int frameId = (varRef >= 1) ? (varRef - 1) : 0;
         if (varRef >= 1 && m_mi && m_mi->active) {
-            sendMiCommand("-stack-select-frame " + std::to_string(varRef - 1));
+            sendMiCommand("-stack-select-frame " + std::to_string(frameId));
         }
         std::string mi = sendMiCommand("-stack-list-variables --all-values");
-        lsp::JsonValue::Array vars;
         std::istringstream iss(mi);
         std::string rec;
         while (std::getline(iss, rec)) {
@@ -937,10 +1021,14 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
                         if (vName.empty()) continue;
                         std::string vVal = v.getStr("value", "<unavailable>");
                         std::string vType = v.getStr("type");
+                        int childRef = 0;
+                        if (m_mi && m_mi->active && !vVal.empty() && (vVal[0] == '{' || vVal[0] == '[')) {
+                            childRef = createCompoundVarRef(frameId, vName);
+                        }
                         lsp::JsonValue::Object obj{
                             {"name", lsp::JsonValue(vName)},
                             {"value", lsp::JsonValue(vVal)},
-                            {"variablesReference", lsp::JsonValue(0)}
+                            {"variablesReference", lsp::JsonValue(childRef)}
                         };
                         if (!vType.empty()) obj["type"] = lsp::JsonValue(vType);
                         vars.push_back(lsp::JsonValue(std::move(obj)));
@@ -962,8 +1050,9 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
                 "No active debug session or empty expression").serialize());
             return replies;
         }
+        int frameId = args["frameId"].isNumber() ? static_cast<int>(args["frameId"].asInt(0)) : 0;
         if (args["frameId"].isNumber()) {
-            sendMiCommand("-stack-select-frame " + std::to_string(args["frameId"].asInt(0)));
+            sendMiCommand("-stack-select-frame " + std::to_string(frameId));
         }
         std::string mi = sendMiCommand("-data-evaluate-expression " + escapeMiArg(expr));
         std::istringstream iss(mi);
@@ -971,9 +1060,14 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
         while (std::getline(iss, rec)) {
             if (rec.rfind("^done,", 0) == 0) {
                 MiNode root = parseMiRecordTuple(rec, 6);
+                std::string evalVal = root.getStr("value");
+                int childRef = 0;
+                if (!evalVal.empty() && (evalVal[0] == '{' || evalVal[0] == '[')) {
+                    childRef = createCompoundVarRef(frameId, expr);
+                }
                 replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{
-                    {"result", lsp::JsonValue(root.getStr("value"))},
-                    {"variablesReference", lsp::JsonValue(0)}
+                    {"result", lsp::JsonValue(evalVal)},
+                    {"variablesReference", lsp::JsonValue(childRef)}
                 }).serialize());
                 return replies;
             }
@@ -1007,6 +1101,7 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
     }
 
     if (cmd == "continue" || cmd == "next" || cmd == "stepIn" || cmd == "stepOut") {
+        clearCompoundRefs();
         replies.push_back(makeResponse(reqSeq, cmd, true,
             lsp::JsonValue::Object{{"allThreadsContinued", lsp::JsonValue(true)}}).serialize());
         if (m_mi && m_mi->active) {
@@ -1023,6 +1118,7 @@ std::vector<std::string> DapServer::handlePacket(const std::string& rawJson) {
     }
 
     if (cmd == "disconnect" || cmd == "terminate") {
+        clearCompoundRefs();
         stopGdb();
         m_exitRequested = true;
         replies.push_back(makeResponse(reqSeq, cmd, true, lsp::JsonValue::Object{}).serialize());

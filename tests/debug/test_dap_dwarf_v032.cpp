@@ -1,5 +1,6 @@
 #include "common/test_framework.hpp"
 #include "compiler/codegen/x86_64/X86_64CodeGen.hpp"
+#include "compiler/common/Process.hpp"
 #include "compiler/dap/DapServer.hpp"
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
 #include "compiler/ir/IRGenerator.hpp"
@@ -8,6 +9,8 @@
 #include "compiler/semantic/SemanticAnalyzer.hpp"
 #include "compiler/source/SourceManager.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 
@@ -89,6 +92,88 @@ TEST_CASE("DWARF v0.3.2: X86_64CodeGen emits callee-saved .cfi_offset directives
     CHECK(s.find(".cfi_endproc") != std::string::npos);
     CHECK(s.find(".debug_info") != std::string::npos);
     CHECK(s.find(".debug_line") != std::string::npos);
+}
+
+TEST_CASE("DAP v0.3.3: Compound struct variable inspection via GDB MI2") {
+    std::string gdbPath = Process::findExecutable("gdb");
+    std::filesystem::path sphcExe = std::filesystem::exists("build/bin/sphc.exe")
+        ? std::filesystem::path("build/bin/sphc.exe")
+        : (std::filesystem::exists("build/bin/sphc") ? std::filesystem::path("build/bin/sphc")
+                                                     : std::filesystem::path(Process::findExecutable("sphc")));
+    if (gdbPath.empty() || sphcExe.empty() || !std::filesystem::exists(sphcExe)) {
+        return;
+    }
+
+    namespace fs = std::filesystem;
+    fs::path tmpDir = fs::temp_directory_path() / "sph_dap_v033_test";
+    std::error_code ec;
+    fs::remove_all(tmpDir, ec);
+    fs::create_directories(tmpDir, ec);
+
+    fs::path sphPath = tmpDir / "struct_dbg.sph";
+    {
+        std::ofstream f(sphPath);
+        f << "<?php\n"
+             "struct Point { x: i32, y: i32 }\n"
+             "fn main(): i32 {\n"
+             "    let pt: Point = Point { x: 11, y: 22 };\n"
+             "    return pt.x + pt.y;\n"
+             "}\n";
+    }
+
+    dap::DapServer srv;
+    srv.setCompilerPath(fs::weakly_canonical(sphcExe).string());
+    (void)srv.handlePacket(R"({"seq":1,"type":"request","command":"initialize","arguments":{}})");
+
+    std::string bpReq = std::string(R"({"seq":2,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":)")
+        + lsp::JsonValue(sphPath.string()).serialize() + R"(},"breakpoints":[{"line":5}]}})";
+    (void)srv.handlePacket(bpReq);
+
+    std::string launchReq = std::string(R"({"seq":3,"type":"request","command":"launch","arguments":{"program":)")
+        + lsp::JsonValue(sphPath.string()).serialize() + R"(,"stopOnEntry":false}})";
+    auto launchOut = srv.handlePacket(launchReq);
+    CHECK(!launchOut.empty());
+    auto launchResp = lsp::JsonValue::parse(launchOut[0]);
+    if (launchResp["success"].asBool()) {
+        auto contOut = srv.handlePacket(R"({"seq":4,"type":"request","command":"configurationDone","arguments":{}})");
+        bool hitStop = false;
+        for (const auto& pkt : contOut) {
+            auto j = lsp::JsonValue::parse(pkt);
+            if (j["event"].asString() == "stopped") hitStop = true;
+        }
+        if (hitStop) {
+            auto varsOut = srv.handlePacket(R"({"seq":5,"type":"request","command":"variables","arguments":{"variablesReference":1}})");
+            if (!varsOut.empty()) {
+                auto vResp = lsp::JsonValue::parse(varsOut[0]);
+                int64_t ptRef = 0;
+                if (vResp["body"]["variables"].isArray()) {
+                    for (const auto& item : vResp["body"]["variables"].asArray()) {
+                        if (item["name"].asString() == "pt") {
+                            ptRef = item["variablesReference"].asInt(0);
+                        }
+                    }
+                }
+                if (ptRef >= 100000) {
+                    auto chOut = srv.handlePacket(
+                        "{\"seq\":6,\"type\":\"request\",\"command\":\"variables\",\"arguments\":{\"variablesReference\":" +
+                        std::to_string(ptRef) + "}}");
+                    CHECK(!chOut.empty());
+                    auto chResp = lsp::JsonValue::parse(chOut[0]);
+                    CHECK(chResp["success"].asBool());
+                    bool sawX = false, sawY = false;
+                    for (const auto& ch : chResp["body"]["variables"].asArray()) {
+                        if (ch["name"].asString() == "x" && ch["value"].asString() == "11") sawX = true;
+                        if (ch["name"].asString() == "y" && ch["value"].asString() == "22") sawY = true;
+                    }
+                    CHECK(sawX);
+                    CHECK(sawY);
+                }
+            }
+        }
+        (void)srv.handlePacket(R"({"seq":7,"type":"request","command":"disconnect","arguments":{}})");
+    }
+
+    fs::remove_all(tmpDir, ec);
 }
 
 } // namespace sph

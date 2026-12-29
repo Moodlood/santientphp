@@ -336,14 +336,14 @@ void BorrowChecker::checkBorrowSafety(const std::vector<CFGBlock>& blocks,
 
             // Check return of reference to local variable
             if (pt.isLocalRefReturn) {
-                m_emitter.emit(Diagnostic::makeError(pt.span, "cannot return reference to local variable '" + pt.targetVar + "'"));
+                m_emitter.emit(Diagnostic::makeError(pt.span, "cannot return reference to local variable '" + pt.targetVar + "'", "E0597"));
             }
 
             // Check new borrows created at this point
             for (const auto& borrow : pt.borrows) {
                 auto itLoc = locals.find(borrow.borrowedVar);
                 if (itLoc != locals.end() && itLoc->second.isMoved) {
-                    m_emitter.emit(Diagnostic::makeError(borrow.span, "borrow of moved value '" + borrow.borrowedVar + "'"));
+                    m_emitter.emit(Diagnostic::makeError(borrow.span, "borrow of moved value '" + borrow.borrowedVar + "'", "E0382"));
                 }
 
                 // Check conflict with other active borrows of this variable
@@ -364,18 +364,18 @@ void BorrowChecker::checkBorrowSafety(const std::vector<CFGBlock>& blocks,
                     if (borrow.isMutable) {
                         if (existing.isMutable) {
                             Diagnostic diag = Diagnostic::makeError(borrow.span,
-                                "cannot borrow '" + borrow.borrowedVar + "' as mutable more than once at a time");
+                                "cannot borrow '" + borrow.borrowedVar + "' as mutable more than once at a time", "E0502");
                             diag.addRelatedSpan(existing.span, "first mutable borrow occurs here");
                             m_emitter.emit(diag);
                         } else {
                             Diagnostic diag = Diagnostic::makeError(borrow.span,
-                                "cannot borrow '" + borrow.borrowedVar + "' as mutable because it is also borrowed as immutable");
+                                "cannot borrow '" + borrow.borrowedVar + "' as mutable because it is also borrowed as immutable", "E0502");
                             diag.addRelatedSpan(existing.span, "immutable borrow occurs here");
                             m_emitter.emit(diag);
                         }
                     } else if (existing.isMutable) {
                         Diagnostic diag = Diagnostic::makeError(borrow.span,
-                            "cannot borrow '" + borrow.borrowedVar + "' as immutable because it is also borrowed as mutable");
+                            "cannot borrow '" + borrow.borrowedVar + "' as immutable because it is also borrowed as mutable", "E0502");
                         diag.addRelatedSpan(existing.span, "mutable borrow occurs here");
                         m_emitter.emit(diag);
                     }
@@ -400,7 +400,7 @@ void BorrowChecker::checkBorrowSafety(const std::vector<CFGBlock>& blocks,
 
                     if (existingIsLive) {
                         Diagnostic diag = Diagnostic::makeError(pt.span,
-                            "cannot assign to '" + pt.targetVar + "' because it is borrowed");
+                            "cannot assign to '" + pt.targetVar + "' because it is borrowed", "E0506");
                         diag.addRelatedSpan(existing.span, "borrow of '" + pt.targetVar + "' occurs here");
                         m_emitter.emit(diag);
                         break;

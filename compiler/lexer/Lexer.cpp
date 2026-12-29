@@ -109,7 +109,7 @@ SourceSpan Lexer::makeSpan(uint32_t startOffset, uint32_t endOffset) const noexc
 
 void Lexer::error(uint32_t startOffset, uint32_t endOffset, std::string message) {
     if (m_diagnostics) {
-        m_diagnostics->emit(Diagnostic::makeError(makeSpan(startOffset, endOffset), std::move(message)));
+        m_diagnostics->emit(Diagnostic::makeError(makeSpan(startOffset, endOffset), std::move(message), "E0100"));
     }
 }
 
