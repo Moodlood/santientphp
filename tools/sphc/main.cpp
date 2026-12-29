@@ -41,6 +41,7 @@
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #else
 #include <unistd.h>
 #include <sys/wait.h>
@@ -723,7 +724,8 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
             std::filesystem::path p = exeDir / cand;
             if (std::filesystem::exists(p, ec)) {
                 auto sz = std::filesystem::file_size(p, ec);
-                auto mt = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+                auto mt = static_cast<long long>(
+                    std::filesystem::last_write_time(p, ec).time_since_epoch().count());
                 oss << ":bin=" << sz << "@" << mt;
                 break;
             }
@@ -731,7 +733,8 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
         std::filesystem::path coreLib = findArchiveByName("libsph_core.a");
         if (!coreLib.empty() && std::filesystem::exists(coreLib, ec)) {
             auto sz = std::filesystem::file_size(coreLib, ec);
-            auto mt = std::filesystem::last_write_time(coreLib, ec).time_since_epoch().count();
+            auto mt = static_cast<long long>(
+                std::filesystem::last_write_time(coreLib, ec).time_since_epoch().count());
             oss << ":core=" << sz << "@" << mt;
         }
         return oss.str();
