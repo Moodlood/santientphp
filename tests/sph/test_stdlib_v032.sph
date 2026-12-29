@@ -102,9 +102,15 @@ fn test_stdlib_v034_hmac_and_json_escape(): void {
     let raw: string = "a\"b\\c\nd\te";
     let esc: string = json_escape(raw);
     assert(esc == "a\\\"b\\\\c\\nd\\te", "json_escape escapes quotes, backslashes, and control chars");
-    let wrapped: string = "{\"k\":\"" . esc . "\"}";
-    let parsed: JsonDoc = json_parse(wrapped).unwrap();
+    let mut w = StringBuf::new();
+    w.push_str("{\"k\":\"");
+    w.push_str(esc);
+    w.push_str("\"}");
+    let parsed: JsonDoc = json_parse(w.as_str()).unwrap();
     let v_idx: i64 = parsed.get(parsed.root(), "k").unwrap();
     assert(parsed.as_str(v_idx).unwrap() == raw, "json_escape round-trips through json_parse");
+    unsafe {
+        sph_free(str_as_ptr(esc));
+    }
 }
 

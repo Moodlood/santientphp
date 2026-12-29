@@ -797,58 +797,70 @@ fn json_escape(s: string): string {
         return "";
     }
     let ptr: *u8 = str_as_ptr(s);
-    let mut needs_escape: bool = false;
+    let mut extra: i64 = 0;
     unsafe {
         let mut k: i64 = 0;
         while (k < slen) {
             let b: i32 = (*(ptr + k)) as i32;
-            if (b == 34 || b == 92 || b < 32) {
-                needs_escape = true;
-                break;
+            if (b == 34 || b == 92 || b == 8 || b == 12 || b == 10 || b == 13 || b == 9) {
+                extra = extra + 1;
+            } else if (b < 32) {
+                extra = extra + 5;
             }
             k = k + 1;
         }
-        if (!needs_escape) {
+        if (extra == 0) {
             return s;
         }
-        let mut out: ByteVec = byte_vec_with_cap(slen + 16);
+        let out_len: i64 = slen + extra;
+        let buf: *u8 = sph_alloc(out_len);
+        let mut pos: i64 = 0;
         let mut i: i64 = 0;
         while (i < slen) {
             let b: i32 = (*(ptr + i)) as i32;
             if (b == 34) {
-                out.push(92 as u8);
-                out.push(34 as u8);
+                *(buf + pos) = 92 as u8;
+                *(buf + pos + 1) = 34 as u8;
+                pos = pos + 2;
             } else if (b == 92) {
-                out.push(92 as u8);
-                out.push(92 as u8);
+                *(buf + pos) = 92 as u8;
+                *(buf + pos + 1) = 92 as u8;
+                pos = pos + 2;
             } else if (b == 8) {
-                out.push(92 as u8);
-                out.push(98 as u8);
+                *(buf + pos) = 92 as u8;
+                *(buf + pos + 1) = 98 as u8;
+                pos = pos + 2;
             } else if (b == 12) {
-                out.push(92 as u8);
-                out.push(102 as u8);
+                *(buf + pos) = 92 as u8;
+                *(buf + pos + 1) = 102 as u8;
+                pos = pos + 2;
             } else if (b == 10) {
-                out.push(92 as u8);
-                out.push(110 as u8);
+                *(buf + pos) = 92 as u8;
+                *(buf + pos + 1) = 110 as u8;
+                pos = pos + 2;
             } else if (b == 13) {
-                out.push(92 as u8);
-                out.push(114 as u8);
+                *(buf + pos) = 92 as u8;
+                *(buf + pos + 1) = 114 as u8;
+                pos = pos + 2;
             } else if (b == 9) {
-                out.push(92 as u8);
-                out.push(116 as u8);
+                *(buf + pos) = 92 as u8;
+                *(buf + pos + 1) = 116 as u8;
+                pos = pos + 2;
             } else if (b < 32) {
-                out.push(92 as u8);
-                out.push(117 as u8);
-                out.push(48 as u8);
-                out.push(48 as u8);
-                out.push(json_hex_nibble((b >> 4) & 15));
-                out.push(json_hex_nibble(b & 15));
+                *(buf + pos) = 92 as u8;
+                *(buf + pos + 1) = 117 as u8;
+                *(buf + pos + 2) = 48 as u8;
+                *(buf + pos + 3) = 48 as u8;
+                *(buf + pos + 4) = json_hex_nibble((b >> 4) & 15);
+                *(buf + pos + 5) = json_hex_nibble(b & 15);
+                pos = pos + 6;
             } else {
-                out.push(b as u8);
+                *(buf + pos) = b as u8;
+                pos = pos + 1;
             }
             i = i + 1;
         }
-        return out.as_str();
+        return str_from_raw(buf, out_len);
     }
 }
 
