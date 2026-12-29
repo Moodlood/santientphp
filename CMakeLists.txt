@@ -61,6 +61,15 @@ endif()
 
 find_package(Threads)
 
+function(sph_add_repo_quote_include target)
+    if(MSVC)
+        target_include_directories(${target} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    else()
+        # Use -iquote so repo root files (e.g. VERSION) cannot shadow C++20 <version> on case-insensitive APFS.
+        target_compile_options(${target} PUBLIC "-iquote${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+endfunction()
+
 # ============================================================================
 # Modular SPH Runtime Libraries (Milestone 2)
 # ============================================================================
@@ -71,8 +80,8 @@ add_library(sph_runtime_core STATIC
     runtime/core/core.h
     runtime/core/core.c
 )
+sph_add_repo_quote_include(sph_runtime_core)
 target_include_directories(sph_runtime_core PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime
 )
 set_target_properties(sph_runtime_core PROPERTIES OUTPUT_NAME "sph_core")
@@ -82,8 +91,8 @@ add_library(sph_runtime_async STATIC
     runtime/async/async.h
     runtime/async/async.c
 )
+sph_add_repo_quote_include(sph_runtime_async)
 target_include_directories(sph_runtime_async PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime
 )
 set_target_properties(sph_runtime_async PROPERTIES OUTPUT_NAME "sph_async")
@@ -93,8 +102,8 @@ add_library(sph_runtime_compat STATIC
     runtime/compat/compat.h
     runtime/compat/compat.c
 )
+sph_add_repo_quote_include(sph_runtime_compat)
 target_include_directories(sph_runtime_compat PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime
 )
 set_target_properties(sph_runtime_compat PROPERTIES OUTPUT_NAME "sph_compat")
@@ -107,8 +116,8 @@ add_library(sph_runtime_net STATIC
     runtime/net/epoll_engine.h
     runtime/net/epoll_engine.c
 )
+sph_add_repo_quote_include(sph_runtime_net)
 target_include_directories(sph_runtime_net PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime
 )
 set_target_properties(sph_runtime_net PROPERTIES OUTPUT_NAME "sph_net")
@@ -118,8 +127,8 @@ add_library(sph_runtime STATIC
     runtime/core/runtime.h
     runtime/core/runtime.c
 )
+sph_add_repo_quote_include(sph_runtime)
 target_include_directories(sph_runtime PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime
 )
 set_target_properties(sph_runtime PROPERTIES OUTPUT_NAME "sph_runtime")
@@ -129,8 +138,8 @@ add_library(sph_runtime_gui STATIC
     runtime/gui/gui.h
     runtime/gui/gui.c
 )
+sph_add_repo_quote_include(sph_runtime_gui)
 target_include_directories(sph_runtime_gui PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime
 )
 set_target_properties(sph_runtime_gui PROPERTIES OUTPUT_NAME "sph_gui")
@@ -308,8 +317,8 @@ add_library(sphc_core STATIC
     compiler/cache/IncrementalCache.cpp
 )
 
+sph_add_repo_quote_include(sphc_core)
 target_include_directories(sphc_core PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 
