@@ -123,23 +123,30 @@ TEST_CASE("Allocator v0.3.3: Concurrent chunk directory pin, trim, and remote re
 }
 
 TEST_CASE("Allocator v0.3.3: TLS MRU string append multi-byte fast-path and growth") {
-    char* s = sph_string_append(nullptr, "seed");
-    CHECK(s != nullptr);
+    char* s0 = sph_string_append(nullptr, "seed");
+    CHECK(s0 != nullptr);
+    char* s = s0;
     for (int i = 0; i < 64; ++i) {
         s = sph_string_append(s, ":chunk");
     }
+    CHECK(s != s0);
+    sph_ffi_free(s0);
     CHECK_EQ(sph_string_len(s), static_cast<int64_t>(4 + 64 * 6));
     CHECK(std::strncmp(s, "seed:chunk:chunk", 16) == 0);
     s = sph_string_append(s, "!");
     CHECK_EQ(sph_string_len(s), static_cast<int64_t>(4 + 64 * 6 + 1));
     sph_ffi_free(s);
 
-    char* l = sph_string_append_len(nullptr, 0, "hdr", 3);
+    char* l0 = sph_string_append_len(nullptr, 0, "hdr", 3);
+    CHECK(l0 != nullptr);
+    char* l = l0;
     int64_t curLen = 3;
     for (int i = 0; i < 40; ++i) {
         l = sph_string_append_len(l, curLen, "|item", 5);
         curLen += 5;
     }
+    CHECK(l != l0);
+    sph_ffi_free(l0);
     CHECK_EQ(sph_string_len(l), curLen);
     sph_ffi_free(l);
 }
