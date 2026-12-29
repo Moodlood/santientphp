@@ -334,7 +334,7 @@ void sph_canvas_present(sph_canvas* canvas) {
             ReleaseDC((HWND)canvas->hwnd, hdc_win);
         }
     }
-#elif defined(__linux__) || (defined(__unix__) && !defined(__APPLE__))
+#elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)
     sph_x11_canvas_present(canvas);
 #endif
 }
@@ -368,7 +368,7 @@ void sph_canvas_map_mouse(sph_canvas* canvas, int32_t client_x, int32_t client_y
             }
         }
     }
-#elif defined(__linux__) || (defined(__unix__) && !defined(__APPLE__))
+#elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)
     if (canvas->hwnd) {
         int32_t win_w = 0, win_h = 0;
         if (sph_x11_get_window_size(canvas->hwnd, &win_w, &win_h) && win_w > 0 && win_h > 0) {
@@ -424,7 +424,7 @@ void* sph_gl_context_create(void* hwnd) {
     }
     ReleaseDC((HWND)hwnd, hdc);
     return (void*)hglrc;
-#elif defined(__linux__) || (defined(__unix__) && !defined(__APPLE__))
+#elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)
     return sph_x11_gl_context_create(hwnd);
 #else
     (void)hwnd;
@@ -441,7 +441,7 @@ void sph_gl_swap_buffers(void* hwnd) {
             ReleaseDC((HWND)hwnd, hdc);
         }
     }
-#elif defined(__linux__) || (defined(__unix__) && !defined(__APPLE__))
+#elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)
     sph_x11_gl_swap_buffers(hwnd);
 #else
     (void)hwnd;
@@ -459,7 +459,7 @@ void sph_gl_make_current(void* hwnd, void* gl_ctx) {
     } else {
         wglMakeCurrent(NULL, NULL);
     }
-#elif defined(__linux__) || (defined(__unix__) && !defined(__APPLE__))
+#elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)
     sph_x11_gl_make_current(hwnd, gl_ctx);
 #else
     (void)hwnd;

@@ -3,7 +3,7 @@
 // Zero third-party UI toolkits: pure libX11, libGL (GLX), epoll + eventfd.
 // ============================================================================
 
-#if defined(__linux__) || (defined(__unix__) && !defined(__APPLE__))
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
 
 #include "gui.h"
 #include <errno.h>
@@ -13,8 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -123,6 +125,7 @@ static void sph_x11_sleep_us(long usec) {
 }
 
 static void sph_x11_ensure_epoll(void) {
+#if defined(__linux__)
     if (g_x11_wake_fd < 0) {
         g_x11_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     }
@@ -136,6 +139,9 @@ static void sph_x11_ensure_epoll(void) {
             epoll_ctl(g_x11_epoll_fd, EPOLL_CTL_ADD, g_x11_wake_fd, &ev);
         }
     }
+#else
+    (void)g_x11_epoll_fd;
+#endif
 }
 
 static void sph_x11_ensure_display(void) {
@@ -217,6 +223,7 @@ static SphX11Widget* sph_x11_find_by_xwin(Window xwin) {
 }
 #endif
 
+#if defined(SPH_HAS_X11)
 static void sph_x11_dispatch_event(SphX11Widget* target, int32_t type, int32_t id, int64_t p1, int64_t p2) {
     sph_gui_event ev;
     ev.event_type = type;
@@ -236,7 +243,6 @@ static void sph_x11_dispatch_event(SphX11Widget* target, int32_t type, int32_t i
     }
 }
 
-#if defined(SPH_HAS_X11)
 static void sph_x11_draw_widget(SphX11Widget* w) {
     if (!g_x11_dpy || !w || !w->xwin || !w->xgc) return;
     if (w->kind == SPH_X11_WINDOW) {
@@ -1058,14 +1064,16 @@ static int32_t sph_x11_pump_events(volatile int32_t* running_flag) {
 
 static void sph_x11_wait_events(int timeout_ms) {
     sph_x11_ensure_epoll();
+#if defined(__linux__)
     if (g_x11_epoll_fd >= 0) {
         struct epoll_event events[4];
         int nfds = epoll_wait(g_x11_epoll_fd, events, 4, timeout_ms);
         (void)nfds;
-    } else {
-        sph_x11_sleep_us(timeout_ms > 0 ? (long)timeout_ms * 1000L : 1000L);
+        return;
     }
+#endif
+    sph_x11_sleep_us(timeout_ms > 0 ? (long)timeout_ms * 1000L : 1000L);
 }
 
-#endif // __linux__ || (__unix__ && !__APPLE__)
+#endif // __linux__ || __unix__ || __APPLE__
 
