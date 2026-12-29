@@ -4429,11 +4429,11 @@ void SemanticAnalyzer::visit(MethodCallExpr& node) {
             }
             node.setInferredType(Type::getVoid());
             return;
-        } else if (mName == "is_ready") {
+        } else if (mName == "is_ready" || mName == "release") {
             if (!node.getArgs().empty()) {
-                error(node.getSpan(), "method 'is_ready' expects 0 arguments, but got " + std::to_string(node.getArgs().size()));
+                error(node.getSpan(), "method '" + mName + "' expects 0 arguments, but got " + std::to_string(node.getArgs().size()));
             }
-            node.setInferredType(Type::getBool());
+            node.setInferredType(mName == "release" ? Type::getVoid() : Type::getBool());
             return;
         } else if (mName == "get_value" || mName == "await") {
             if (!node.getArgs().empty()) {

@@ -6482,6 +6482,12 @@ void IRGenerator::visit(MethodCallExpr& node) {
             m_lastValue = callInst;
             return;
         }
+        if (mName == "release") {
+            auto callInst = std::make_shared<CallInst>("sph_promise_release", std::vector<std::shared_ptr<IRValue>>{promiseVal}, Type::getVoid(), "");
+            emitInst(callInst);
+            m_lastValue = callInst;
+            return;
+        }
         if (mName == "get_value") {
             auto retType = node.getInferredType() ? node.getInferredType() : Type::getI64();
             auto callInst = std::make_shared<CallInst>("sph_promise_get_value", std::vector<std::shared_ptr<IRValue>>{promiseVal}, Type::getI64(), nextTemp());

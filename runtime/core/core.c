@@ -3353,6 +3353,8 @@ static void sph_get_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t* eax, uint32
 #elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
     __cpuid_count(leaf, subleaf, *eax, *ebx, *ecx, *edx);
 #else
+    (void)leaf;
+    (void)subleaf;
     *eax = *ebx = *ecx = *edx = 0;
 #endif
 }

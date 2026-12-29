@@ -299,6 +299,7 @@ public:
         addMethod("is_ready", Type::getBool(), {}, false);
         addMethod("get_value", m_innerType ? m_innerType : Type::getI64(), {}, false);
         addMethod("await", m_innerType ? m_innerType : Type::getI64(), {}, true);
+        addMethod("release", Type::getVoid(), {}, true);
     }
 
     [[nodiscard]] const std::shared_ptr<Type>& getInnerType() const noexcept { return m_innerType; }

@@ -7,6 +7,8 @@ import "std/collections.sph";
 import "std/async.sph";
 import "std/thread.sph";
 
+extern "C" fn free(ptr: *u8): void;
+
 async fn v032_async_double(x: i64): Promise<i64> {
     EventLoop::yield_now();
     return x * 2;
@@ -39,6 +41,9 @@ fn test_stdlib_v032_fs_and_io(): void {
     let br = buffered_reader_open(path, 64);
     let content: string = buffered_reader_read_all(br);
     assert(content == "alpha-beta", "buffered_reader_read_all matches");
+    unsafe {
+        free(str_as_ptr(content));
+    }
     assert(delete_file(path), "delete_file cleans up");
     assert(!file_exists(path), "file_exists false after delete");
 
@@ -63,6 +68,7 @@ fn test_stdlib_v032_collections_async_thread(): void {
     let p: Promise<i64> = v032_async_double(21);
     EventLoop::run();
     let res: i64 = await p;
+    p.release();
     assert(res == 42, "async Promise resolution");
 
     let tok = cancel_token_create();
