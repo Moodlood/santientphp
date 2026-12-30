@@ -124,6 +124,11 @@ std::string LLVMEmitter::formatValue(const IRValue& val) const {
 }
 
 std::string LLVMEmitter::getValueLlvmType(const IRValue& val) const {
+    if (val.isConstant()) {
+        if (dynamic_cast<const ConstantGlobal*>(&val) || dynamic_cast<const ConstantString*>(&val)) {
+            return "ptr";
+        }
+    }
     if (val.isInstruction()) {
         const auto& inst = static_cast<const IRInstruction&>(val);
         switch (inst.getOpcode()) {
