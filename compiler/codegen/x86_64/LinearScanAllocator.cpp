@@ -497,8 +497,21 @@ void LinearScanAllocator::runLinearScan() {
             if (op == IROpcode::GetFieldPtr || op == IROpcode::GetElementPtr || op == IROpcode::AddressOf) {
                 isAddressProducer = true;
             }
+            if (op == IROpcode::Call && type &&
+                (type->isStruct() || type->isClass() || type->isUnion() ||
+                 type->isArray() || type->isSlice() || type->isInterface() ||
+                 type->isOption() || type->isResult() || type->isClosure() ||
+                 type->isString() || type->isStringBuf() || type->isFmtBuf()) &&
+                static_cast<const CallInst*>(li.value)->getCallee().rfind("sph_", 0) != 0) {
+                continue;
+            }
         }
-        if (!isAddressProducer && (type->isStruct() || type->isArray() || type->isSlice() || type->isVector())) {
+        if (!isAddressProducer &&
+            (type->isStruct() || type->isClass() || type->isUnion() ||
+             type->isArray() || type->isSlice() || type->isInterface() ||
+             type->isOption() || type->isResult() || type->isClosure() ||
+             type->isString() || type->isStringBuf() || type->isFmtBuf() ||
+             type->isVector())) {
             continue;
         }
         if (!isAddressProducer && type->isFloatingPoint()) {

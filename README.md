@@ -56,9 +56,9 @@
 - **Triple-Mode Programming Model**:
   - **Static Mode**: Deterministic static typing with value structs, enums, OOP classes, interfaces, and generics.
   - **Systems Mode & Bare-Metal FFI**: C-compatible structs (`#[repr(C)] struct`), C-compatible unions (`#[repr(C)] union`), typed raw pointers (`*T`, `ptr<T>`), compile-time `sizeof(T)`, Win64 FFI passing, native C callback function pointers (`&fn_name`), external library flags (`-l<lib>`, `-L<dir>`), and null-byte safe binary buffers (`ByteBuffer`).
-  - **Dynamic PHP Compatibility Mode**: First-class `dynamic` values (`sph_value`), associative arrays (`sph_array`), loose coercions, PHP object models, WinHTTP cURL, and SQLite PDO.
+  - **Dynamic PHP Compatibility Mode**: First-class `dynamic` values (`sph_value`), associative arrays (`sph_array`), loose coercions, PHP object models, WinHTTP/POSIX socket HTTP cURL (`http_code = 0` + `false` on transport failure), and SQLite PDO.
 - **Native GUI & Hardware-Accelerated Rendering**:
-  - **Native OS Controls**: Direct Win32 bindings on Windows and pure X11 + GLX + `epoll` backend on Linux (`runtime/gui/gui_x11.c`, zero GTK/Qt dependencies) with suppressed console window (`--gui`).
+  - **Native OS Controls**: Direct Win32 bindings on Windows and pure X11 + GLX + `epoll` backend on Linux (`runtime/gui/gui_x11.c`, zero GTK/Qt dependencies) with suppressed console window (`--gui`). Note: `sph_webview_create` is an unsupported stub in v0.3.x and returns `NULL` cleanly (embedded browser engine hosting is deferred beyond v0.3).
   - **SIMD Framebuffer Canvas**: 32-bit RGBA pixel surface accelerated by 128-bit SIMD vectors (SSE2/AVX) and OpenGL context support.
   - **Async EventLoop Fusion**: Non-blocking message pump integrated with cooperative Fiber coroutines and thread-safe UI task queues (`sph_gui_post_to_main`).
 - **Hardware Concurrency & Networking**:
@@ -88,16 +88,16 @@
 
 ---
 
-## What's New in v0.3.0
+## What's New in v0.3.5
 
-SantientPHP v0.3.0 focuses on **Optimization, Memory Management, Security Hardening & Developer Tooling** while preserving 100% compatibility with existing features:
+SantientPHP v0.3.5 finalizes and hardens the **v0.3.x** baseline across compiler, runtime, networking, compatibility, GUI, and developer tooling while preserving compatibility with existing features:
 
-- **Memory Management Overhaul**: Zero-atomic TLS slab fast-path with OS chunk reclamation (`sph_slab_trim_thread_cache`), slab-backed `Rc<T>`/`Arc<T>` + `Weak<T>`, 64-bit overflow-checked block headers, CSPRNG heap integrity cookies + quarantine, and lock-free MSB-tagged `SphValue` immediates.
-- **Process, Binary, Network & Supply-Chain Security**: Shell-free `CreateProcessW`/`execvp` subprocess runner, PE ASLR/DEP/NX + ELF PIE/RELRO/NX hardening, CSPRNG-seeded SipHash-2-4 runtime maps, HTTP/WebSocket CRLF & Slowloris defenses, and offline Ed25519 + SemVer `sph.lock` verification (`--pubkey=`).
-- **Compiler, SPHIR & `x86_64` Optimization**: $O(N)$ def-use index, `BoundsCheckEliminationPass`, `GVNPass`, `StringConcatOptPass` (`sph_string_append_len` / `sph_string_concat_n`), `ArcRcElisionPass`, `LoopVectorizePass`, `X86_64CodeGen` shrink-wrapping, internal 6-GPR `fastcc`, SIB memory folding, and `.sph_cache` incremental `.sphir`/`.o` caching (`--no-cache`).
-- **Developer Tooling & Stdlib Quality**: `sphc lint` (`L001`-`L008`, JSON/SARIF), `sphc profile` (`--profile-time`/`--profile-mem`, Chrome Trace), `sphc dap` (GDB MI2), LSP `references`/`codeAction`/`inlayHint`/`formatting`, VS Code `0.3.0`, and resolved fixed-Huffman DEFLATE / BMP-TGA-PNG / JSON stdlib defects (`DEF-022`, `DEF-023`).
+- **Compiler, Optimizer & Backend Parity**: Fixed CFG fingerprint ABA and dominance cache invalidation, `i32`/`u8`/`u16`/`u32` constant-folding wrapping and unsigned arithmetic, self-concatenation optimization aliasing (`s = s . s`), `x86_64` aggregate `sret` exclusion and unsigned/float branches, `LLVM` `sret` ABI and `returns_twice` `@sph_setjmp`, checked parser literal overflow, centralized `ImportResolver`, expanded `BorrowChecker` coverage, and 352-byte `sph_exception_frame` allocation.
+- **Core Runtime & Async Hardening**: Fixed self-append string aliasing (`sph_string_append_len`), locked OS hazard pins (`[CORE-02]`), atomic cross-thread memory counters, `allow_url_fopen = Off` default (`sph.ini`), CSPRNG caching and `O_CLOEXEC`, Chrome trace escaping, Ed25519 canonical decoding, thread-local async event loops, `[ASYNC-01]` and `[ASYNC-02]` wakeup races, and `mprotect` fiber guard pages.
+- **Networking, Compat & GUI Hardening**: Fixed HTTP framing/smuggling checks, `WSAPoll`/`poll` migration, WebSocket ping loops/fragmentation/UTF-8/`Sec-WebSocket-Accept` validation, handle provenance registry for `sph_array`/`sph_object`/`sph_pdo`/`sph_curl_handle`, `sph_curl_exec` returning `false` (`http_code = 0`) on transport failure with POSIX `http://` client support, `gui_canvas`/`gui_audio` safety, and clean `NULL` WebView stub without `WebView2Loader.dll` module leaks.
+- **Stdlib, Config & Supply-Chain Tooling**: Synchronized `stdlib/{async,fs}.sph`, fail-closed `sph.lock` verification, URI percent-decoding in LSP, shell-free `Doctor` execution, ABI-complete incremental cache keys, and unified `0.3.5` configuration and packaging.
 
-*(Previous releases: [v0.2.2 Benchmark Analysis](docs/releases/v0.2.2/BENCHMARKS.md) and [v0.2.1 Release Notes](docs/release_notes/v0.2.1.md).)*
+*(Previous releases: [v0.3.4 Defect Register](docs/releases/v0.3.4/DEFECT_REGISTER.md), [v0.2.2 Benchmark Analysis](docs/releases/v0.2.2/BENCHMARKS.md), and [v0.2.1 Release Notes](docs/release_notes/v0.2.1.md).)*
 ---
 
 ## Performance Benchmarks

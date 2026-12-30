@@ -191,10 +191,12 @@ if [ -d docs ]; then
 fi
 
 # Copy config
-if [ -f sph.ini ]; then
-    sudo mkdir -p /etc/santientphp
-    sudo cp -f sph.ini /etc/santientphp/sph.ini
-fi
+sudo mkdir -p /etc/santientphp
+for cfg in sph.ini sph.ini-development sph.ini-production; do
+    if [ -f "$cfg" ]; then
+        sudo cp -f "$cfg" "/etc/santientphp/$cfg"
+    fi
+done
 
 # 5. Verify Toolchain
 log_step "Verifying installation with sphc doctor..."

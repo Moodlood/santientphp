@@ -24,6 +24,10 @@ struct IniConfig {
     std::optional<bool> threadSafety;
     std::optional<bool> debugSymbols;
     std::optional<bool> verboseCodegen;
+    std::optional<bool> allowUrlFopen;
+    std::optional<std::string> runtimeSource;
+    std::optional<bool> winhttpEnabled;
+    std::optional<bool> winsqlite3Enabled;
 
     [[nodiscard]] static std::optional<IniConfig> parseString(std::string_view content,
                                                               std::string* outError = nullptr);

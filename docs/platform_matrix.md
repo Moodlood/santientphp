@@ -32,7 +32,7 @@
 | **Threading** | Win32 API (`CreateThread`, `WaitForSingleObject`, `CloseHandle`) | POSIX Threads (`pthread_create`, `pthread_join`, `pthread_detach`) |
 | **Mutual Exclusion** | Win32 `CRITICAL_SECTION` (`EnterCriticalSection`, `LeaveCriticalSection`) | POSIX Mutex (`pthread_mutex_lock`, `pthread_mutex_unlock`) |
 | **Fibers & Coroutines** | Windows Fiber API (`ConvertThreadToFiber`, `CreateFiber`, `SwitchToFiber`) | POSIX `ucontext_t` (`makecontext`, `swapcontext`, stack bounds) |
-| **Event Loop Polling** | Winsock non-blocking polling (`select`, `Sleep`) with GUI hook pump | Linux `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_wait`) / `poll` |
+| **Event Loop Polling** | Winsock non-blocking polling (`WSAPoll`, `Sleep`) with GUI hook pump | Linux `epoll` (`EPOLL_CLOEXEC`, `epoll_ctl`, `epoll_wait`) / `poll` |
 | **High-Res Timers** | `QueryPerformanceCounter` / `GetSystemTimeAsFileTime` | `clock_gettime(CLOCK_MONOTONIC)` |
 | **Network Sockets** | Winsock2 (`WSAStartup`, `WSACleanup`, `closesocket`, `ioctlsocket`) | Berkeley Sockets (`socket`, `close`, `fcntl(O_NONBLOCK)`) |
 | **Thread-Local Storage** | `__declspec(thread)` / `TlsAlloc` | `__thread` / `pthread_key_create` |
@@ -42,7 +42,7 @@
 
 ## 3. Toolchain & Build Requirements
 
-To compile and verify SantientPHP v0.2.1 from source:
+To compile and verify SantientPHP v0.3.5 from source:
 
 - **CMake**: Version 3.20 or newer
 - **Ninja**: Version 1.10 or newer (preferred generator)
@@ -52,4 +52,12 @@ To compile and verify SantientPHP v0.2.1 from source:
 - **System Libraries**:
   - Windows: `ws2_32`, `comctl32`, `gdi32`, `user32`, `opengl32`, `ole32`, `winmm`, `winhttp`
   - Linux: `pthread`, `m`, `dl` (and optional `libsqlite3` if building embedded PDO SQLite)
+
+---
+
+## 4. Known v0.3.x Subsystem Boundaries & Limitations
+
+- **Embedded WebView (`sph_webview_create`)**: Unsupported in the `v0.3.x` baseline (`runtime/gui/gui_webview.c`). Calls return `NULL` cleanly and release any probed `WebView2Loader.dll` module handle on Windows without leaking handles or resources.
+- **HTTP / HTTPS Client (`sph_curl_exec` / `sph_http_get`)**: Windows uses native WinHTTP for both `http://` and `https://`. POSIX platforms use the built-in Berkeley socket HTTP client (`libsph_net`) for `http://` requests and fail closed (`false` / `http_code = 0`) on `https://` without silently downgrading HTTPS to plaintext HTTP. Transport failures always return `false` (`http_code = 0`), distinct from server HTTP error status responses (4xx/5xx).
+- **Remote URL `sph_file_read`**: Disabled by default via `allow_url_fopen = Off` in `sph.ini` (and default runtime flags). Override explicitly via `allow_url_fopen = On` or `SPH_ALLOW_URL_FOPEN=1`.
 

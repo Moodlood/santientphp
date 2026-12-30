@@ -1,13 +1,31 @@
+#if !defined(_WIN32)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 600
+#endif
+#endif
+
 #include "async.h"
 #include "../core/core.h"
 #include "../pal.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <setjmp.h>
 
-#if (defined(__GNUC__) || defined(__clang__)) && !(defined(__APPLE__) && defined(__aarch64__))
+#ifndef SPH_TLS
+#if defined(_MSC_VER)
+#define SPH_TLS __declspec(thread)
+#else
+#define SPH_TLS __thread
+#endif
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__)) && !defined(__APPLE__) && !defined(_WIN32)
 typedef void* sph_async_jmp_buf[5];
 #define SPH_ASYNC_SETJMP(buf) __builtin_setjmp(buf)
 #define SPH_ASYNC_LONGJMP(buf) __builtin_longjmp(buf, 1)
@@ -18,13 +36,11 @@ typedef jmp_buf sph_async_jmp_buf;
 #endif
 
 #if !defined(_WIN32)
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE 1
-#endif
-#if defined(__APPLE__)
-#define _XOPEN_SOURCE 600
-#endif
 #include <ucontext.h>
+#if !defined(__EMSCRIPTEN__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #endif
 
 // ============================================================================
@@ -185,6 +201,10 @@ void* sph_thread_spawn(void* fn_ptr, void* arg) {
     info->fn_ptr = fn_ptr;
     info->arg = arg;
     HANDLE hThread = CreateThread(NULL, 0, sph_thread_trampoline, info, 0, NULL);
+    if (!hThread) {
+        free(info);
+        return NULL;
+    }
     return (void*)hThread;
 }
 
@@ -324,10 +344,16 @@ typedef struct sph_event_loop_state {
     int is_initialized;
 } sph_event_loop_state;
 
-static sph_event_loop_state g_event_loop = {0};
+typedef struct sph_fiber_base {
+    sph_event_loop_state* owner_loop;
+    sph_promise* waiting_on;
+} sph_fiber_base;
+
+static SPH_TLS sph_event_loop_state g_event_loop = {0};
 
 #if defined(_WIN32)
 static CRITICAL_SECTION g_event_loop_lock;
+static CONDITION_VARIABLE g_event_loop_cv;
 static volatile int g_event_loop_lock_state = 0;
 static void sph_event_loop_lock_enter(void) {
     if (__atomic_load_n(&g_event_loop_lock_state, __ATOMIC_ACQUIRE) != 2) {
@@ -335,6 +361,7 @@ static void sph_event_loop_lock_enter(void) {
         if (__atomic_compare_exchange_n(&g_event_loop_lock_state, &expected, 1, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             InitializeCriticalSection(&g_event_loop_lock);
+            InitializeConditionVariable(&g_event_loop_cv);
             __atomic_store_n(&g_event_loop_lock_state, 2, __ATOMIC_RELEASE);
         } else {
             while (__atomic_load_n(&g_event_loop_lock_state, __ATOMIC_ACQUIRE) != 2) {
@@ -347,35 +374,59 @@ static void sph_event_loop_lock_enter(void) {
 static void sph_event_loop_lock_leave(void) {
     LeaveCriticalSection(&g_event_loop_lock);
 }
+static void sph_event_loop_notify_locked(void) {
+    WakeAllConditionVariable(&g_event_loop_cv);
+}
+static void sph_event_loop_wait_ms_locked(DWORD ms) {
+    SleepConditionVariableCS(&g_event_loop_cv, &g_event_loop_lock, ms);
+}
 #else
 static pthread_mutex_t g_event_loop_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_event_loop_cv = PTHREAD_COND_INITIALIZER;
 static void sph_event_loop_lock_enter(void) {
     pthread_mutex_lock(&g_event_loop_lock);
 }
 static void sph_event_loop_lock_leave(void) {
     pthread_mutex_unlock(&g_event_loop_lock);
 }
+static void sph_event_loop_notify_locked(void) {
+    pthread_cond_broadcast(&g_event_loop_cv);
+}
+static void sph_event_loop_wait_ms_locked(uint32_t ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(ms / 1000U);
+    ts.tv_nsec += (long)((ms % 1000U) * 1000000UL);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&g_event_loop_cv, &g_event_loop_lock, &ts);
+}
 #endif
 
-static void sph_event_loop_queue_fiber_locked(void* fiber) {
+static void sph_event_loop_queue_fiber_locked(sph_event_loop_state* target_loop, void* fiber) {
     if (!fiber) return;
+    sph_event_loop_state* loop = target_loop ? target_loop : &g_event_loop;
     sph_coroutine_node* node = (sph_coroutine_node*)malloc(sizeof(sph_coroutine_node));
     if (!node) return;
     node->fiber = fiber;
     node->next = NULL;
-    if (!g_event_loop.queue_head) {
-        g_event_loop.queue_head = node;
-        g_event_loop.queue_tail = node;
+    if (!loop->queue_head) {
+        loop->queue_head = node;
+        loop->queue_tail = node;
     } else {
-        g_event_loop.queue_tail->next = node;
-        g_event_loop.queue_tail = node;
+        loop->queue_tail->next = node;
+        loop->queue_tail = node;
     }
+    sph_event_loop_notify_locked();
 }
 
 static void sph_event_loop_queue_fiber(void* fiber) {
     if (!fiber) return;
+    sph_fiber_base* base = (sph_fiber_base*)fiber;
     sph_event_loop_lock_enter();
-    sph_event_loop_queue_fiber_locked(fiber);
+    sph_event_loop_queue_fiber_locked(base->owner_loop ? base->owner_loop : &g_event_loop, fiber);
     sph_event_loop_lock_leave();
 }
 
@@ -460,30 +511,37 @@ void sph_promise_release(void* promise_ptr) {
     }
 }
 
-#if (defined(__GNUC__) || defined(__clang__)) && !(defined(__APPLE__) && defined(__aarch64__))
-__attribute__((unused))
-#endif
-static void sph_promise_add_waiter(sph_promise* p, void* fiber) {
-    if (!p || !fiber) return;
+static int sph_promise_is_settled_state_early(int32_t st) {
+    return st == SPH_PROMISE_FULFILLED || st == SPH_PROMISE_REJECTED || st == SPH_PROMISE_CANCELLED;
+}
+
+static int sph_promise_add_waiter(sph_promise* p, void* fiber) {
+    if (!p || !fiber) return 0;
     sph_event_loop_lock_enter();
+    if (sph_promise_is_settled_state_early(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE))) {
+        sph_event_loop_lock_leave();
+        return 0;
+    }
     for (int32_t i = 0; i < p->waiting_count; ++i) {
         if (p->waiting_fibers[i] == fiber) {
             sph_event_loop_lock_leave();
-            return;
+            return 1;
         }
     }
     if (p->waiting_count >= p->waiting_capacity) {
         int32_t new_cap = (p->waiting_capacity == 0) ? 4 : (p->waiting_capacity * 2);
-        void** new_arr = (void**)realloc(p->waiting_fibers, sizeof(void*) * new_cap);
+        void** new_arr = (void**)realloc(p->waiting_fibers, sizeof(void*) * (size_t)new_cap);
         if (!new_arr) {
             sph_event_loop_lock_leave();
-            return;
+            return 1;
         }
         p->waiting_fibers = new_arr;
         p->waiting_capacity = new_cap;
     }
+    ((sph_fiber_base*)fiber)->waiting_on = p;
     p->waiting_fibers[p->waiting_count++] = fiber;
     sph_event_loop_lock_leave();
+    return 1;
 }
 
 #define SPH_PROMISE_COMPLETING (-1)
@@ -492,10 +550,13 @@ static void sph_promise_wake_waiters(sph_promise* p) {
     sph_event_loop_lock_enter();
     for (int32_t i = 0; i < p->waiting_count; ++i) {
         if (p->waiting_fibers[i]) {
-            sph_event_loop_queue_fiber_locked(p->waiting_fibers[i]);
+            sph_fiber_base* fb = (sph_fiber_base*)p->waiting_fibers[i];
+            fb->waiting_on = NULL;
+            sph_event_loop_queue_fiber_locked(fb->owner_loop, p->waiting_fibers[i]);
         }
     }
     p->waiting_count = 0;
+    sph_event_loop_notify_locked();
     sph_event_loop_lock_leave();
 }
 
@@ -547,7 +608,16 @@ void sph_promise_set_cancel_token(void* promise_ptr, void* token_ptr) {
     sph_promise* p = (sph_promise*)promise_ptr;
     sph_cancel_token* tok = (sph_cancel_token*)token_ptr;
     __atomic_fetch_add(&tok->ref_count, 1, __ATOMIC_RELAXED);
+    sph_event_loop_lock_enter();
+    void* prev_tok = p->cancel_token;
     p->cancel_token = token_ptr;
+    sph_event_loop_lock_leave();
+    if (prev_tok && prev_tok != token_ptr) {
+        sph_cancel_token_destroy(prev_tok);
+    }
+    if (sph_cancel_token_is_cancelled(token_ptr)) {
+        sph_promise_cancel(promise_ptr);
+    }
 }
 
 void sph_promise_destroy(void* promise_ptr) {
@@ -608,6 +678,7 @@ void sph_event_loop_init(void) {
 }
 
 typedef struct sph_coroutine_start_info {
+    sph_fiber_base base;
     void* fn_ptr;
     void* arg;
     void* promise;
@@ -616,7 +687,7 @@ typedef struct sph_coroutine_start_info {
     sph_async_jmp_buf cancel_jmp;
 } sph_coroutine_start_info;
 
-static sph_coroutine_start_info* g_fiber_ctx_to_delete = NULL;
+static SPH_TLS sph_coroutine_start_info* g_fiber_ctx_to_delete = NULL;
 
 static int sph_promise_is_settled_state(int32_t st) {
     return st == SPH_PROMISE_FULFILLED || st == SPH_PROMISE_REJECTED || st == SPH_PROMISE_CANCELLED;
@@ -678,6 +749,8 @@ void* sph_event_loop_spawn(void* fn_ptr, void* arg) {
         sph_promise_release(promise);
         return NULL;
     }
+    info->base.owner_loop = &g_event_loop;
+    info->base.waiting_on = NULL;
     info->fn_ptr = fn_ptr;
     info->arg = arg;
     info->promise = promise;
@@ -730,7 +803,11 @@ static sph_promise* sph_promise_wait_settled(void* promise_ptr) {
             if (info && sph_coro_should_cancel((sph_promise*)info->promise)) {
                 SPH_ASYNC_LONGJMP(info->cancel_jmp);
             }
-            sph_promise_add_waiter(p, info ? (void*)info : cur);
+            if (info) {
+                if (!sph_promise_add_waiter(p, info)) {
+                    break;
+                }
+            }
             g_event_loop.running_fiber = g_event_loop.main_fiber;
             SwitchToFiber(g_event_loop.main_fiber);
         }
@@ -742,11 +819,13 @@ static sph_promise* sph_promise_wait_settled(void* promise_ptr) {
             }
             sph_coroutine_start_info* next_info = (sph_coroutine_start_info*)sph_event_loop_pop_fiber();
             if (!next_info) {
-                if (g_event_loop_pump_hook) {
-                    Sleep(5);
-                    continue;
+                sph_event_loop_lock_enter();
+                if (!sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE)) &&
+                    !g_event_loop.queue_head) {
+                    sph_event_loop_wait_ms_locked(g_event_loop_pump_hook ? 5 : 10);
                 }
-                break;
+                sph_event_loop_lock_leave();
+                continue;
             }
             sph_exception_state saved_main_exc;
             sph_swap_exception_state(&next_info->exc_state, &saved_main_exc);
@@ -840,9 +919,15 @@ void sph_event_loop_shutdown(void) {
 #else
 
 // POSIX Coroutine Fiber implementation via ucontext_t
+#define SPH_POSIX_CORO_STACK_SIZE (64 * 1024)
+
 typedef struct sph_posix_coro {
+    sph_fiber_base base;
     ucontext_t ctx;
-    char stack[64 * 1024];
+    char* stack_alloc;
+    size_t stack_alloc_size;
+    char* stack_usable;
+    int stack_is_mmap;
     void* fn_ptr;
     void* arg;
     void* promise;
@@ -850,6 +935,22 @@ typedef struct sph_posix_coro {
     sph_exception_state exc_state;
     sph_async_jmp_buf cancel_jmp;
 } sph_posix_coro;
+
+static void sph_posix_coro_free(sph_posix_coro* coro) {
+    if (!coro) return;
+    if (coro->stack_alloc) {
+#if !defined(__EMSCRIPTEN__)
+        if (coro->stack_is_mmap) {
+            munmap(coro->stack_alloc, coro->stack_alloc_size);
+        } else {
+            free(coro->stack_alloc);
+        }
+#else
+        free(coro->stack_alloc);
+#endif
+    }
+    free(coro);
+}
 
 static int sph_promise_is_settled_state(int32_t st) {
     return st == SPH_PROMISE_FULFILLED || st == SPH_PROMISE_REJECTED || st == SPH_PROMISE_CANCELLED;
@@ -862,8 +963,8 @@ static int sph_coro_should_cancel(sph_promise* p) {
     return 0;
 }
 
-static ucontext_t g_posix_main_ctx;
-static sph_posix_coro* g_current_coro = NULL;
+static SPH_TLS ucontext_t g_posix_main_ctx;
+static SPH_TLS sph_posix_coro* g_current_coro = NULL;
 
 void sph_event_loop_init(void) {
     if (g_event_loop.is_initialized) return;
@@ -909,12 +1010,39 @@ void* sph_event_loop_spawn(void* fn_ptr, void* arg) {
     void* volatile promise = sph_promise_create();
     if (!promise) return NULL;
     sph_promise_retain(promise);
-    sph_posix_coro* volatile coro = (sph_posix_coro*)malloc(sizeof(sph_posix_coro));
+    sph_posix_coro* volatile coro = (sph_posix_coro*)calloc(1, sizeof(sph_posix_coro));
     if (!coro) {
         sph_promise_release(promise);
         sph_promise_release(promise);
         return NULL;
     }
+#if !defined(__EMSCRIPTEN__)
+    long pg_raw = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (pg_raw > 0) ? (size_t)pg_raw : 4096U;
+    size_t map_sz = page_sz + SPH_POSIX_CORO_STACK_SIZE;
+    void* mapped = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped != MAP_FAILED) {
+        mprotect(mapped, page_sz, PROT_NONE);
+        coro->stack_alloc = (char*)mapped;
+        coro->stack_alloc_size = map_sz;
+        coro->stack_usable = (char*)mapped + page_sz;
+        coro->stack_is_mmap = 1;
+    } else
+#endif
+    {
+        coro->stack_alloc = (char*)malloc(SPH_POSIX_CORO_STACK_SIZE);
+        if (!coro->stack_alloc) {
+            free(coro);
+            sph_promise_release(promise);
+            sph_promise_release(promise);
+            return NULL;
+        }
+        coro->stack_alloc_size = SPH_POSIX_CORO_STACK_SIZE;
+        coro->stack_usable = coro->stack_alloc;
+        coro->stack_is_mmap = 0;
+    }
+    coro->base.owner_loop = &g_event_loop;
+    coro->base.waiting_on = NULL;
     coro->fn_ptr = fn_ptr;
     coro->arg = arg;
     coro->promise = promise;
@@ -923,8 +1051,8 @@ void* sph_event_loop_spawn(void* fn_ptr, void* arg) {
     coro->exc_state.current_exception = NULL;
 
     getcontext(&coro->ctx);
-    coro->ctx.uc_stack.ss_sp = coro->stack;
-    coro->ctx.uc_stack.ss_size = sizeof(coro->stack);
+    coro->ctx.uc_stack.ss_sp = coro->stack_usable;
+    coro->ctx.uc_stack.ss_size = SPH_POSIX_CORO_STACK_SIZE;
     coro->ctx.uc_link = &g_posix_main_ctx;
     makecontext(&coro->ctx, sph_posix_coro_entry, 0);
 
@@ -962,15 +1090,28 @@ static sph_promise* sph_promise_wait_settled(void* promise_ptr) {
             if (sph_coro_should_cancel((sph_promise*)cur->promise)) {
                 SPH_ASYNC_LONGJMP(cur->cancel_jmp);
             }
-            sph_promise_add_waiter(p, cur);
+            if (!sph_promise_add_waiter(p, cur)) {
+                break;
+            }
             g_current_coro = NULL;
             swapcontext(&cur->ctx, &g_posix_main_ctx);
         }
         return p;
     } else {
         while (!sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE))) {
+            if (g_event_loop_pump_hook) {
+                g_event_loop_pump_hook();
+            }
             void* next = sph_event_loop_pop_fiber();
-            if (!next) break;
+            if (!next) {
+                sph_event_loop_lock_enter();
+                if (!sph_promise_is_settled_state(__atomic_load_n(&p->state, __ATOMIC_ACQUIRE)) &&
+                    !g_event_loop.queue_head) {
+                    sph_event_loop_wait_ms_locked(g_event_loop_pump_hook ? 5U : 10U);
+                }
+                sph_event_loop_lock_leave();
+                continue;
+            }
             sph_posix_coro* coro = (sph_posix_coro*)next;
             sph_exception_state saved_main_exc;
             sph_swap_exception_state(&coro->exc_state, &saved_main_exc);
@@ -978,7 +1119,7 @@ static sph_promise* sph_promise_wait_settled(void* promise_ptr) {
             swapcontext(&g_posix_main_ctx, &coro->ctx);
             sph_swap_exception_state(&saved_main_exc, &coro->exc_state);
             if (coro->is_finished) {
-                free(coro);
+                sph_posix_coro_free(coro);
             }
         }
         return p;
@@ -1020,7 +1161,17 @@ void sph_event_loop_run(void) {
             }
         }
         void* next = sph_event_loop_pop_fiber();
-        if (!next) break;
+        if (!next) {
+            if (g_event_loop_pump_hook) {
+                sph_event_loop_lock_enter();
+                if (!g_event_loop.queue_head) {
+                    sph_event_loop_wait_ms_locked(10U);
+                }
+                sph_event_loop_lock_leave();
+                continue;
+            }
+            break;
+        }
         sph_posix_coro* coro = (sph_posix_coro*)next;
         sph_exception_state saved_main_exc;
         sph_swap_exception_state(&coro->exc_state, &saved_main_exc);
@@ -1028,7 +1179,7 @@ void sph_event_loop_run(void) {
         swapcontext(&g_posix_main_ctx, &coro->ctx);
         sph_swap_exception_state(&saved_main_exc, &coro->exc_state);
         if (coro->is_finished) {
-            free(coro);
+            sph_posix_coro_free(coro);
         }
     }
 }
@@ -1042,7 +1193,7 @@ void sph_event_loop_shutdown(void) {
             sph_promise_release(coro->promise);
             coro->promise = NULL;
         }
-        free(coro);
+        sph_posix_coro_free(coro);
     }
     g_current_coro = NULL;
     g_event_loop.running_fiber = g_event_loop.main_fiber;

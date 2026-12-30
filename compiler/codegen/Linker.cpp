@@ -1,6 +1,7 @@
 #include "Linker.hpp"
 #include "compiler/common/Process.hpp"
 #include <chrono>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -111,7 +112,9 @@ bool Linker::linkExecutable(const std::filesystem::path& asmPath,
 
     std::string tool;
     if (target.isHost()) {
+        static std::mutex s_hostToolMutex;
         static std::string cachedHostTool;
+        std::lock_guard<std::mutex> lock(s_hostToolMutex);
         if (cachedHostTool.empty()) {
             std::string found = Process::findExecutable("gcc");
             if (!found.empty()) {

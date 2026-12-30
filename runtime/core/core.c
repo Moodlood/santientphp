@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <math.h>
 #include <setjmp.h>
+#include <sys/stat.h>
 #if defined(_WIN32)
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
@@ -200,6 +201,8 @@ static int64_t g_global_total_freed_bytes = 0;
 static int64_t g_aux_alloc_count = 0;
 static int64_t g_aux_free_count = 0;
 static int64_t g_aux_alloc_bytes = 0;
+static int64_t g_sized_aux_live_bytes = 0;
+static volatile int32_t g_allow_url_fopen = 0;
 static uint64_t g_retired_tier_hits[SPH_SLAB_NUM_TIERS] = {0};
 static uint64_t g_retired_large_hits = 0;
 
@@ -535,8 +538,14 @@ static int64_t g_fallback_alloc_count = 0;
 static int64_t g_fallback_free_count = 0;
 static int64_t g_fallback_current_bytes = 0;
 
-static void* g_quarantine_ring[SPH_QUARANTINE_SLOTS] = {0};
+typedef struct {
+    void* ptr;
+    int64_t bytes;
+} sph_quarantine_entry;
+
+static sph_quarantine_entry g_quarantine_ring[SPH_QUARANTINE_SLOTS] = {{NULL, 0}};
 static size_t g_quarantine_pos = 0;
+static int64_t g_quarantine_bytes = 0;
 static volatile int g_quarantine_lock = 0;
 static int g_quarantine_atexit = 0;
 
@@ -545,24 +554,47 @@ static void sph_quarantine_flush(void) {
         sph_cpu_relax();
     }
     for (size_t i = 0; i < SPH_QUARANTINE_SLOTS; ++i) {
-        if (g_quarantine_ring[i]) {
-            free(g_quarantine_ring[i]);
-            g_quarantine_ring[i] = NULL;
+        if (g_quarantine_ring[i].ptr) {
+            free(g_quarantine_ring[i].ptr);
+            g_quarantine_ring[i].ptr = NULL;
+            g_quarantine_ring[i].bytes = 0;
         }
     }
     g_quarantine_pos = 0;
+    g_quarantine_bytes = 0;
     __atomic_store_n(&g_quarantine_lock, 0, __ATOMIC_RELEASE);
 }
 
-static void sph_quarantine_push(void* raw_lhdr) {
+static void sph_quarantine_push(void* raw_lhdr, int64_t freed_bytes) {
+    int64_t sz = freed_bytes > 0 ? freed_bytes : 0;
+    int64_t lim = __atomic_load_n(&g_sph_memory_limit_bytes, __ATOMIC_RELAXED);
+    if (lim > 0 && sz > lim / 4) {
+        sph_quarantine_flush();
+        free(raw_lhdr);
+        return;
+    }
     if (__atomic_exchange_n(&g_quarantine_atexit, 1, __ATOMIC_ACQ_REL) == 0) {
         atexit(sph_quarantine_flush);
     }
     while (__atomic_exchange_n(&g_quarantine_lock, 1, __ATOMIC_ACQUIRE) != 0) {
         sph_cpu_relax();
     }
-    void* evicted = g_quarantine_ring[g_quarantine_pos];
-    g_quarantine_ring[g_quarantine_pos] = raw_lhdr;
+    if (lim > 0 && g_quarantine_bytes + sz > lim / 2) {
+        for (size_t i = 0; i < SPH_QUARANTINE_SLOTS; ++i) {
+            if (g_quarantine_ring[i].ptr) {
+                free(g_quarantine_ring[i].ptr);
+                g_quarantine_ring[i].ptr = NULL;
+                g_quarantine_ring[i].bytes = 0;
+            }
+        }
+        g_quarantine_bytes = 0;
+    }
+    void* evicted = g_quarantine_ring[g_quarantine_pos].ptr;
+    int64_t evicted_sz = g_quarantine_ring[g_quarantine_pos].bytes;
+    g_quarantine_ring[g_quarantine_pos].ptr = raw_lhdr;
+    g_quarantine_ring[g_quarantine_pos].bytes = sz;
+    g_quarantine_bytes = g_quarantine_bytes - evicted_sz + sz;
+    if (g_quarantine_bytes < 0) g_quarantine_bytes = 0;
     g_quarantine_pos = (g_quarantine_pos + 1) % SPH_QUARANTINE_SLOTS;
     __atomic_store_n(&g_quarantine_lock, 0, __ATOMIC_RELEASE);
     if (evicted) {
@@ -711,6 +743,12 @@ static inline void sph_ensure_limit_env_init(void) {
             __atomic_store_n(&g_sph_arena_default_bytes, aparsed, __ATOMIC_RELAXED);
             __atomic_store_n(&g_sph_arena_cap_locked, 1, __ATOMIC_RELAXED);
         }
+        const char* url_fopen_env = getenv("SPH_ALLOW_URL_FOPEN");
+        if (url_fopen_env && (strcmp(url_fopen_env, "1") == 0 ||
+                              strcmp(url_fopen_env, "true") == 0 ||
+                              strcmp(url_fopen_env, "on") == 0)) {
+            __atomic_store_n(&g_allow_url_fopen, 1, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&g_sph_limit_env_init, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&g_sph_limit_env_init, __ATOMIC_ACQUIRE) != 2) {
@@ -782,18 +820,46 @@ void sph_runtime_configure_limits(int64_t memory_limit_bytes, int64_t arena_init
     }
 }
 
-static inline void sph_aux_account_alloc(int64_t bytes) {
+static inline void sph_aux_check_limit(int64_t bytes) {
     int64_t sz = bytes > 0 ? bytes : 0;
     int64_t lim = sph_effective_memory_limit();
-    if (__builtin_expect(lim > 0 && sz > lim, 0)) {
-        sph_panic("Out of memory: runtime memory_limit exceeded");
+    if (__builtin_expect(lim > 0 && sz > 0, 0)) {
+        int64_t glive = __atomic_load_n(&g_global_live_bytes, __ATOMIC_RELAXED);
+        int64_t comm = __atomic_load_n(&g_sph_committed_bytes, __ATOMIC_RELAXED);
+        int64_t heap_used = (glive > comm) ? glive : comm;
+        if (heap_used < 0) heap_used = 0;
+        int64_t aux_live = __atomic_load_n(&g_sized_aux_live_bytes, __ATOMIC_RELAXED);
+        if (aux_live < 0) aux_live = 0;
+        int64_t total_live = (aux_live <= INT64_MAX - heap_used) ? (heap_used + aux_live) : INT64_MAX;
+        if (sz > lim || total_live > lim - sz) {
+            sph_panic("Out of memory: runtime memory_limit exceeded");
+        }
     }
+}
+
+static inline void sph_aux_account_alloc(int64_t bytes) {
+    int64_t sz = bytes > 0 ? bytes : 0;
+    sph_aux_check_limit(sz);
     __atomic_fetch_add(&g_aux_alloc_count, 1, __ATOMIC_RELAXED);
     if (sz > 0) {
         __atomic_fetch_add(&g_aux_alloc_bytes, sz, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_global_total_alloc_bytes, sz, __ATOMIC_RELAXED);
     }
     sph_prof_note_alloc_frame(sz);
+}
+
+static inline void sph_aux_account_sized_reserve(int64_t delta) {
+    if (delta <= 0) return;
+    sph_aux_check_limit(delta);
+    __atomic_fetch_add(&g_sized_aux_live_bytes, delta, __ATOMIC_RELAXED);
+}
+
+static inline void sph_aux_account_sized_release(int64_t delta) {
+    if (delta <= 0) return;
+    int64_t next = __atomic_sub_fetch(&g_sized_aux_live_bytes, delta, __ATOMIC_RELAXED);
+    if (next < 0) {
+        __atomic_store_n(&g_sized_aux_live_bytes, 0, __ATOMIC_RELAXED);
+    }
 }
 
 static inline void sph_aux_account_free(void) {
@@ -892,6 +958,22 @@ void sph_prof_func_exit(const char* name) {
     }
 }
 
+static void sph_write_json_escaped(FILE* f, const char* s) {
+    const unsigned char* p = (const unsigned char*)(s ? s : "");
+    while (*p) {
+        unsigned char c = *p++;
+        if (c == '"') fputs("\\\"", f);
+        else if (c == '\\') fputs("\\\\", f);
+        else if (c == '\b') fputs("\\b", f);
+        else if (c == '\f') fputs("\\f", f);
+        else if (c == '\n') fputs("\\n", f);
+        else if (c == '\r') fputs("\\r", f);
+        else if (c == '\t') fputs("\\t", f);
+        else if (c < 0x20) fprintf(f, "\\u%04x", (unsigned)c);
+        else fputc((int)c, f);
+    }
+}
+
 static void sph_prof_dump_func_report(void) {
     while (__atomic_exchange_n(&g_func_prof_lock, 1, __ATOMIC_ACQUIRE) != 0) {
         sph_cpu_relax();
@@ -928,8 +1010,10 @@ static void sph_prof_dump_func_report(void) {
             if (g_func_trace_events) {
                 for (size_t i = 0; i < g_func_trace_count; ++i) {
                     const sph_prof_trace_ev* ev = &g_func_trace_events[i];
-                    fprintf(tf, ",{\"name\":\"%s\",\"cat\":\"runtime\",\"ph\":\"%c\",\"ts\":%.3f,\"pid\":1,\"tid\":%u}",
-                            ev->name, ev->ph, (double)ev->ts_ns / 1000.0, (unsigned)ev->tid);
+                    fputs(",{\"name\":\"", tf);
+                    sph_write_json_escaped(tf, ev->name);
+                    fprintf(tf, "\",\"cat\":\"runtime\",\"ph\":\"%c\",\"ts\":%.3f,\"pid\":1,\"tid\":%u}",
+                            ev->ph, (double)ev->ts_ns / 1000.0, (unsigned)ev->tid);
                 }
             }
             fprintf(tf, "],\"displayTimeUnit\":\"ms\"}");
@@ -941,7 +1025,11 @@ static void sph_prof_dump_func_report(void) {
 
 void sph_prof_enable_func_profiling(int32_t enable, const char* trace_out_path) {
     if (trace_out_path && trace_out_path[0]) {
+        while (__atomic_exchange_n(&g_func_prof_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+            sph_cpu_relax();
+        }
         snprintf(g_func_trace_path, sizeof(g_func_trace_path), "%s", trace_out_path);
+        __atomic_store_n(&g_func_prof_lock, 0, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&g_func_profile_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
     if (enable && __atomic_exchange_n(&g_func_profile_atexit_registered, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -1002,7 +1090,6 @@ static void sph_collect_mem_stats_ex(int64_t* out_allocs, int64_t* out_frees,
     int64_t allocs = g_retired_alloc_count + __atomic_load_n(&g_fallback_alloc_count, __ATOMIC_RELAXED);
     int64_t frees = g_retired_free_count + __atomic_load_n(&g_fallback_free_count, __ATOMIC_RELAXED);
     int64_t cur = g_retired_current_bytes + __atomic_load_n(&g_fallback_current_bytes, __ATOMIC_RELAXED);
-    int64_t peak_sum = g_retired_peak_bytes;
     if (out_tier_hits) {
         for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
             out_tier_hits[t] = g_retired_tier_hits[t];
@@ -1014,10 +1101,6 @@ static void sph_collect_mem_stats_ex(int64_t* out_allocs, int64_t* out_frees,
         allocs += __atomic_load_n(&tc->local_alloc_count, __ATOMIC_RELAXED);
         frees += __atomic_load_n(&tc->local_free_count, __ATOMIC_RELAXED);
         cur += __atomic_load_n(&tc->local_current_bytes, __ATOMIC_RELAXED);
-        int64_t tpeak = __atomic_load_n(&tc->local_peak_bytes, __ATOMIC_RELAXED);
-        if (tpeak > 0) {
-            peak_sum += tpeak;
-        }
         if (out_tier_hits) {
             for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
                 out_tier_hits[t] += __atomic_load_n(&tc->local_tier_hits[t], __ATOMIC_RELAXED);
@@ -1030,8 +1113,8 @@ static void sph_collect_mem_stats_ex(int64_t* out_allocs, int64_t* out_frees,
         cur = 0;
     }
     int64_t peak = __atomic_load_n(&g_global_peak_bytes, __ATOMIC_ACQUIRE);
-    if (peak_sum > peak) {
-        peak = peak_sum;
+    if (g_retired_peak_bytes > peak) {
+        peak = g_retired_peak_bytes;
     }
     if (cur > peak) {
         peak = cur;
@@ -1114,6 +1197,7 @@ void sph_mem_reset_stats(void) {
     __atomic_store_n(&g_aux_alloc_count, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_aux_free_count, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_aux_alloc_bytes, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sized_aux_live_bytes, 0, __ATOMIC_RELAXED);
     for (int t = 0; t < SPH_SLAB_NUM_TIERS; ++t) {
         g_retired_tier_hits[t] = 0;
     }
@@ -1586,6 +1670,8 @@ static inline void sph_tc_owned_page_remove(sph_slab_thread_cache* tc, const sph
     }
 }
 
+#define SPH_HAZARD_DIR_LOCKED ((sph_slab_thread_cache*)(uintptr_t)1)
+
 // Lock-free slab pointer lookup & hazard pin; returns 1 and pins chunk into tc->hazard_chunk if valid boundary in live chunk.
 static int sph_chunk_dir_pin_slab_ptr(const void* ptr, sph_slab_chunk** out_chunk, sph_slab_thread_cache** out_tc) {
     uintptr_t addr = (uintptr_t)ptr;
@@ -1594,7 +1680,7 @@ static int sph_chunk_dir_pin_slab_ptr(const void* ptr, sph_slab_chunk** out_chun
     if (!tc) tc = sph_slab_get_or_init_cache();
 
     if (!tc) {
-        // Fallback during thread exit teardown when TLS is unavailable
+        // Fallback during thread exit teardown when TLS is unavailable: keep dir lock until unpin
         sph_chunk_dir_lock();
         sph_chunk_dir_table* tbl = __atomic_load_n(&g_chunk_dir_table, __ATOMIC_RELAXED);
         sph_slab_chunk* found = NULL;
@@ -1606,7 +1692,9 @@ static int sph_chunk_dir_pin_slab_ptr(const void* ptr, sph_slab_chunk** out_chun
                 if (st == 0U) break;
                 if (st == 1U && s->page_tag == pg) {
                     uintptr_t min_p = s->mem_start + sizeof(sph_slab_block);
-                    if (addr >= min_p && addr < s->mem_end && ((addr - min_p) % s->stride) == 0) {
+                    uint32_t st32 = s->stride;
+                    uint32_t pow2 = ((st32 & (st32 - 1U)) == 0U) ? 1U : 0U;
+                    if (addr >= min_p && addr < s->mem_end && sph_is_aligned_slab_offset(addr, min_p, st32, pow2)) {
                         found = s->chunk;
                         break;
                     }
@@ -1614,12 +1702,12 @@ static int sph_chunk_dir_pin_slab_ptr(const void* ptr, sph_slab_chunk** out_chun
                 idx = (idx + 1) & tbl->mask;
             }
         }
-        sph_chunk_dir_unlock();
         if (found) {
             *out_chunk = found;
-            *out_tc = NULL;
+            *out_tc = SPH_HAZARD_DIR_LOCKED;
             return 1;
         }
+        sph_chunk_dir_unlock();
         return 0;
     }
 
@@ -1665,7 +1753,9 @@ retry_table:;
 
 static inline void sph_chunk_dir_unpin(sph_slab_thread_cache* tc, sph_slab_chunk* chunk) {
     (void)chunk;
-    if (tc) {
+    if (tc == SPH_HAZARD_DIR_LOCKED) {
+        sph_chunk_dir_unlock();
+    } else if (tc) {
         __atomic_store_n(&tc->hazard_chunk, NULL, __ATOMIC_RELEASE);
     }
 }
@@ -1736,6 +1826,7 @@ static inline void remove_from_freed_history(sph_slab_thread_cache* tc, void* pt
 
 static inline void record_alloc_stats_tc(sph_slab_thread_cache* tc, void* ptr, int64_t size, int tier) {
     sph_prof_note_alloc_frame(size);
+    sph_global_add_live_bytes(size);
     if (tc) {
         remove_from_freed_history(tc, ptr);
         int64_t cur = __atomic_load_n(&tc->local_current_bytes, __ATOMIC_RELAXED) + size;
@@ -1761,7 +1852,6 @@ static inline void record_alloc_stats_tc(sph_slab_thread_cache* tc, void* ptr, i
         }
         return;
     }
-    sph_global_add_live_bytes(size);
     __atomic_fetch_add(&g_global_total_alloc_bytes, size, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_fallback_alloc_count, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_fallback_current_bytes, size, __ATOMIC_RELAXED);
@@ -1858,6 +1948,12 @@ static void* sph_alloc_raw(int64_t size, int track_stats, int* out_needs_registr
     int64_t mem_lim = track_stats ? sph_effective_memory_limit() : 0;
     if (__builtin_expect(mem_lim > 0, 0)) {
         if (size > mem_lim) {
+            sph_panic("Out of memory: runtime memory_limit exceeded");
+        }
+        int64_t glive = __atomic_load_n(&g_global_live_bytes, __ATOMIC_RELAXED);
+        int64_t aux_live = __atomic_load_n(&g_sized_aux_live_bytes, __ATOMIC_RELAXED);
+        int64_t used = (glive > 0 ? glive : 0) + (aux_live > 0 ? aux_live : 0);
+        if (used > 0 && size > mem_lim - used) {
             sph_panic("Out of memory: runtime memory_limit exceeded");
         }
         if (tc) {
@@ -2176,6 +2272,7 @@ void sph_free(void* ptr) {
             sph_alloc_registry_remove(ptr);
         }
         if (!untracked) {
+            sph_global_sub_live_bytes(freed_sz);
             if (tc) {
                 __atomic_store_n(&tc->local_free_count,
                                  __atomic_load_n(&tc->local_free_count, __ATOMIC_RELAXED) + 1,
@@ -2187,7 +2284,6 @@ void sph_free(void* ptr) {
                                  __atomic_load_n(&tc->local_total_freed_bytes, __ATOMIC_RELAXED) + freed_sz,
                                  __ATOMIC_RELAXED);
             } else {
-                sph_global_sub_live_bytes(freed_sz);
                 __atomic_fetch_add(&g_global_total_freed_bytes, freed_sz, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&g_fallback_free_count, 1, __ATOMIC_RELAXED);
                 __atomic_fetch_sub(&g_fallback_current_bytes, freed_sz, __ATOMIC_RELAXED);
@@ -2275,6 +2371,7 @@ void sph_free(void* ptr) {
         sph_slab_thread_cache* tc = cur_tc;
         if (!untracked) {
             sph_committed_release(freed_sz);
+            sph_global_sub_live_bytes(freed_sz);
             if (tc) {
                 __atomic_store_n(&tc->local_free_count,
                                  __atomic_load_n(&tc->local_free_count, __ATOMIC_RELAXED) + 1,
@@ -2286,14 +2383,13 @@ void sph_free(void* ptr) {
                                  __atomic_load_n(&tc->local_total_freed_bytes, __ATOMIC_RELAXED) + freed_sz,
                                  __ATOMIC_RELAXED);
             } else {
-                sph_global_sub_live_bytes(freed_sz);
                 __atomic_fetch_add(&g_global_total_freed_bytes, freed_sz, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&g_fallback_free_count, 1, __ATOMIC_RELAXED);
                 __atomic_fetch_sub(&g_fallback_current_bytes, freed_sz, __ATOMIC_RELAXED);
             }
         }
         void* raw_free_base = (void*)((uintptr_t)lhdr - (uintptr_t)lhdr->_pad);
-        sph_quarantine_push(raw_free_base);
+        sph_quarantine_push(raw_free_base, untracked ? 0 : freed_sz);
         return;
     }
     if (magic == SPH_LARGE_FREED_MAGIC) {
@@ -2730,27 +2826,33 @@ char* sph_string_append(char* s, const char* suffix) {
                     s[len_s] = suffix[0];
                     s[len_s + 1] = '\0';
                 } else {
-                    memcpy(s + len_s, suffix, len_suffix);
+                    memmove(s + len_s, suffix, len_suffix);
                     s[sum_len] = '\0';
                 }
                 tc->str_mru.len = sum_len;
                 return s;
             }
             uintptr_t old_addr = (uintptr_t)s;
+            uintptr_t suf_addr = (uintptr_t)suffix;
+            int alias_self = (suf_addr >= old_addr && suf_addr <= old_addr + cap_s);
+            size_t alias_off = alias_self ? (size_t)(suf_addr - old_addr) : 0;
             size_t old_idx = sph_str_cache_hash(s);
             size_t new_cap = 0;
             if (!sph_checked_mul_size(cap_s, 2, &new_cap) || new_cap < needed) {
                 if (needed < 64) new_cap = 64;
                 else if (!sph_checked_mul_size(needed, 2, &new_cap)) new_cap = needed;
             }
+            int64_t delta = (new_cap > cap_s && (new_cap - cap_s) <= (size_t)INT64_MAX) ? (int64_t)(new_cap - cap_s) : 0;
+            sph_aux_check_limit(delta);
             char* new_ptr = (char*)realloc(s, new_cap);
             if (!new_ptr) return s;
-            sph_aux_account_alloc((int64_t)new_cap);
+            sph_aux_account_alloc(delta);
+            const char* src = alias_self ? (new_ptr + alias_off) : suffix;
             if (len_suffix == 1) {
-                new_ptr[len_s] = suffix[0];
+                new_ptr[len_s] = src[0];
                 new_ptr[len_s + 1] = '\0';
             } else {
-                memcpy(new_ptr + len_s, suffix, len_suffix);
+                memmove(new_ptr + len_s, src, len_suffix);
                 new_ptr[sum_len] = '\0';
             }
             if ((uintptr_t)new_ptr != old_addr) {
@@ -2777,23 +2879,29 @@ char* sph_string_append(char* s, const char* suffix) {
                 s[len_s] = suffix[0];
                 s[len_s + 1] = '\0';
             } else {
-                memcpy(s + len_s, suffix, len_suffix);
+                memmove(s + len_s, suffix, len_suffix);
                 s[len_s + len_suffix] = '\0';
             }
             entry_s->len = sum_len;
             return s;
         } else {
             uintptr_t old_addr = (uintptr_t)s;
+            uintptr_t suf_addr = (uintptr_t)suffix;
+            int alias_self = (suf_addr >= old_addr && suf_addr <= old_addr + cap_s);
+            size_t alias_off = alias_self ? (size_t)(suf_addr - old_addr) : 0;
             size_t old_idx = sph_str_cache_hash(s);
             size_t new_cap = 0;
             if (!sph_checked_mul_size(cap_s, 2, &new_cap) || new_cap < needed) {
                 if (needed < 64) new_cap = 64;
                 else if (!sph_checked_mul_size(needed, 2, &new_cap)) new_cap = needed;
             }
+            int64_t delta = (new_cap > cap_s && (new_cap - cap_s) <= (size_t)INT64_MAX) ? (int64_t)(new_cap - cap_s) : 0;
+            sph_aux_check_limit(delta);
             char* new_ptr = (char*)realloc(s, new_cap);
             if (!new_ptr) return s;
-            sph_aux_account_alloc((int64_t)new_cap);
-            memcpy(new_ptr + len_s, suffix, len_suffix);
+            sph_aux_account_alloc(delta);
+            const char* src = alias_self ? (new_ptr + alias_off) : suffix;
+            memmove(new_ptr + len_s, src, len_suffix);
             new_ptr[sum_len] = '\0';
 
             if ((uintptr_t)new_ptr != old_addr) {
@@ -2961,22 +3069,28 @@ char* sph_string_append_len(char* s, int64_t slen, const char* suffix, int64_t s
                     s[len_s] = suffix[0];
                     s[len_s + 1] = '\0';
                 } else {
-                    memcpy(s + len_s, suffix, lsf);
+                    memmove(s + len_s, suffix, lsf);
                     s[sum_len] = '\0';
                 }
                 tc->str_mru.len = sum_len;
                 return s;
             }
             uintptr_t old_addr = (uintptr_t)s;
+            uintptr_t suf_addr = (uintptr_t)suffix;
+            int alias_self = (suf_addr >= old_addr && suf_addr <= old_addr + cap_s);
+            size_t alias_off = alias_self ? (size_t)(suf_addr - old_addr) : 0;
             size_t old_idx = sph_str_cache_hash(s);
             size_t new_cap = 0;
             if (!sph_checked_mul_size(cap_s, 2, &new_cap) || new_cap < needed) {
                 if (!sph_checked_mul_size(needed, 2, &new_cap)) new_cap = needed;
             }
+            int64_t delta = (new_cap > cap_s && (new_cap - cap_s) <= (size_t)INT64_MAX) ? (int64_t)(new_cap - cap_s) : 0;
+            sph_aux_check_limit(delta);
             char* new_ptr = (char*)realloc(s, new_cap);
             if (!new_ptr) return s;
-            sph_aux_account_alloc((int64_t)new_cap);
-            memcpy(new_ptr + len_s, suffix, lsf);
+            sph_aux_account_alloc(delta);
+            const char* src = alias_self ? (new_ptr + alias_off) : suffix;
+            memmove(new_ptr + len_s, src, lsf);
             new_ptr[sum_len] = '\0';
             if ((uintptr_t)new_ptr != old_addr) {
                 sph_str_cache_remove_hash_tc(tc, old_addr, old_idx);
@@ -2988,28 +3102,35 @@ char* sph_string_append_len(char* s, int64_t slen, const char* suffix, int64_t s
 
     sph_str_cache_entry* entry_s = sph_str_cache_get_tc(tc, s);
     if (entry_s && entry_s->len == ls && entry_s->len <= entry_s->cap && s[entry_s->len] == '\0') {
-        if (needed <= entry_s->cap) {
+        size_t cap_s = entry_s->cap;
+        if (needed <= cap_s) {
             if (lsf == 1) {
                 s[ls] = suffix[0];
                 s[ls + 1] = '\0';
             } else {
-                memcpy(s + ls, suffix, lsf);
+                memmove(s + ls, suffix, lsf);
                 s[sum_len] = '\0';
             }
             entry_s->len = sum_len;
             return s;
         }
         uintptr_t old_addr = (uintptr_t)s;
+        uintptr_t suf_addr = (uintptr_t)suffix;
+        int alias_self = (suf_addr >= old_addr && suf_addr <= old_addr + cap_s);
+        size_t alias_off = alias_self ? (size_t)(suf_addr - old_addr) : 0;
         size_t old_idx = sph_str_cache_hash(s);
         size_t new_cap = 0;
-        if (!sph_checked_mul_size(entry_s->cap, 2, &new_cap) || new_cap < needed) {
+        if (!sph_checked_mul_size(cap_s, 2, &new_cap) || new_cap < needed) {
             if (needed < 64) new_cap = 64;
             else if (!sph_checked_mul_size(needed, 2, &new_cap)) new_cap = needed;
         }
+        int64_t delta = (new_cap > cap_s && (new_cap - cap_s) <= (size_t)INT64_MAX) ? (int64_t)(new_cap - cap_s) : 0;
+        sph_aux_check_limit(delta);
         char* new_ptr = (char*)realloc(s, new_cap);
         if (!new_ptr) return s;
-        sph_aux_account_alloc((int64_t)new_cap);
-        memcpy(new_ptr + ls, suffix, lsf);
+        sph_aux_account_alloc(delta);
+        const char* src = alias_self ? (new_ptr + alias_off) : suffix;
+        memmove(new_ptr + ls, src, lsf);
         new_ptr[sum_len] = '\0';
         if ((uintptr_t)new_ptr != old_addr) {
             sph_str_cache_remove_hash_tc(tc, old_addr, old_idx);
@@ -3121,6 +3242,9 @@ void sph_string_buf_push_byte(sph_string_buf* buf, uint8_t b) {
 
 void sph_string_buf_push_char(sph_string_buf* buf, int32_t c) {
     if (!buf) return;
+    if (c < 0 || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF) {
+        c = 0xFFFD;
+    }
     if (c < 0x80) {
         sph_string_buf_push_byte(buf, (uint8_t)c);
     } else if (c < 0x800) {
@@ -3259,16 +3383,22 @@ void* sph_vec_create(int64_t elem_size, int64_t initial_cap) {
     if (elem_size == 0) elem_size = 8;
     if (initial_cap == 0) initial_cap = 4;
     size_t data_bytes = 0;
-    if (!sph_checked_mul_size((size_t)elem_size, (size_t)initial_cap, &data_bytes)) {
+    if (!sph_checked_mul_size((size_t)elem_size, (size_t)initial_cap, &data_bytes) ||
+        data_bytes > (size_t)INT64_MAX) {
         sph_panic("sph_vec_create: capacity overflow");
     }
+    sph_aux_account_sized_reserve((int64_t)data_bytes);
     sph_vec* v = (sph_vec*)sph_alloc((int64_t)sizeof(sph_vec));
-    if (!v) return NULL;
+    if (!v) {
+        sph_aux_account_sized_release((int64_t)data_bytes);
+        return NULL;
+    }
     v->elem_size = elem_size;
     v->len = 0;
     v->cap = initial_cap;
     v->data = malloc(data_bytes);
     if (!v->data) {
+        sph_aux_account_sized_release((int64_t)data_bytes);
         sph_free(v);
         sph_panic("sph_vec_create: out of memory");
     }
@@ -3285,13 +3415,20 @@ void sph_vec_push(void* vec_ptr, const void* elem_ptr) {
         }
         int64_t new_cap = v->cap * 2;
         if (new_cap < 4) new_cap = 4;
+        size_t old_bytes = (size_t)v->elem_size * (size_t)v->cap;
         size_t new_bytes = 0;
-        if (!sph_checked_mul_size((size_t)v->elem_size, (size_t)new_cap, &new_bytes)) {
+        if (!sph_checked_mul_size((size_t)v->elem_size, (size_t)new_cap, &new_bytes) ||
+            new_bytes > (size_t)INT64_MAX) {
             sph_panic("sph_vec_push: allocation size overflow");
         }
+        int64_t delta = (new_bytes > old_bytes) ? (int64_t)(new_bytes - old_bytes) : 0;
+        sph_aux_account_sized_reserve(delta);
         void* new_data = realloc(v->data, new_bytes);
-        if (!new_data) sph_panic("sph_vec_push: out of memory");
-        sph_aux_account_alloc((int64_t)new_bytes);
+        if (!new_data) {
+            sph_aux_account_sized_release(delta);
+            sph_panic("sph_vec_push: out of memory");
+        }
+        sph_aux_account_alloc(delta);
         v->data = new_data;
         v->cap = new_cap;
     }
@@ -3345,20 +3482,61 @@ void sph_vec_destroy(void* vec_ptr) {
     if (!vec_ptr) return;
     sph_vec* v = (sph_vec*)vec_ptr;
     if (v->data) {
+        int64_t cap_bytes = (v->cap > 0 && v->elem_size > 0 && v->cap <= INT64_MAX / v->elem_size)
+                                ? (v->cap * v->elem_size)
+                                : 0;
+        sph_aux_account_sized_release(cap_bytes);
         sph_aux_account_free();
         free(v->data);
     }
     sph_free(v);
 }
 
-// Standard I/O, Filesystem & OS Process APIs
-// Standard I/O, Filesystem & OS Process APIs
-typedef char* (*sph_file_read_http_fn)(const char* url);
 static sph_file_read_http_fn g_http_get_hook = NULL;
 
 void sph_register_http_get_hook(sph_file_read_http_fn hook) {
     g_http_get_hook = hook;
 }
+
+void sph_runtime_set_allow_url_fopen(int32_t enable) {
+    __atomic_store_n(&g_allow_url_fopen, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+int32_t sph_runtime_get_allow_url_fopen(void) {
+    sph_ensure_limit_env_init();
+    return __atomic_load_n(&g_allow_url_fopen, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+#ifdef _WIN32
+static int sph_win32_is_reserved_device_segment(const char* seg, size_t len) {
+    if (!seg || len == 0) return 0;
+    size_t base_len = 0;
+    while (base_len < len && seg[base_len] != '.') {
+        base_len++;
+    }
+    while (base_len > 0 && (seg[base_len - 1] == ' ' || seg[base_len - 1] == '.')) {
+        base_len--;
+    }
+    if (base_len == 3) {
+        char u[4];
+        for (size_t i = 0; i < 3; ++i) u[i] = (char)toupper((unsigned char)seg[i]);
+        u[3] = '\0';
+        if (strcmp(u, "CON") == 0 || strcmp(u, "PRN") == 0 ||
+            strcmp(u, "AUX") == 0 || strcmp(u, "NUL") == 0) {
+            return 1;
+        }
+    } else if (base_len == 4) {
+        char u[5];
+        for (size_t i = 0; i < 4; ++i) u[i] = (char)toupper((unsigned char)seg[i]);
+        u[4] = '\0';
+        if ((strncmp(u, "COM", 3) == 0 || strncmp(u, "LPT", 3) == 0) &&
+            u[3] >= '1' && u[3] <= '9') {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
 
 static int sph_path_is_safe_cstr(const char* path) {
     if (!path || !path[0]) return 0;
@@ -3370,12 +3548,24 @@ static int sph_path_is_safe_cstr(const char* path) {
 #ifdef _WIN32
     // Reject NTFS Alternate Data Streams after drive prefix (e.g. C:\foo\bar.txt:hidden)
     const char* colon = strchr(path, ':');
+    const char* seg_scan = path;
     if (colon != NULL) {
         if (colon == path + 1 && isalpha((unsigned char)path[0])) {
             if (strchr(colon + 1, ':') != NULL) return 0;
+            seg_scan = colon + 1;
         } else {
             return 0;
         }
+    }
+    while (*seg_scan) {
+        while (*seg_scan == '/' || *seg_scan == '\\') seg_scan++;
+        if (!*seg_scan) break;
+        const char* seg_end = seg_scan;
+        while (*seg_end && *seg_end != '/' && *seg_end != '\\') seg_end++;
+        if (sph_win32_is_reserved_device_segment(seg_scan, (size_t)(seg_end - seg_scan))) {
+            return 0;
+        }
+        seg_scan = seg_end;
     }
 #endif
     return 1;
@@ -3484,8 +3674,8 @@ int32_t sph_path_is_within_root(const char* root, const char* target) {
     if (root_abs != target_abs || root_drive != target_drive) return 0;
 
     size_t rlen = strlen(norm_root);
-    if (strncmp(norm_target, norm_root, rlen) != 0) return 0;
-    return (norm_target[rlen] == '\0' || norm_target[rlen] == '/') ? 1 : 0;
+    if (rlen == 0 || strncmp(norm_target, norm_root, rlen) != 0) return 0;
+    return (norm_target[rlen] == '\0' || norm_root[rlen - 1] == '/' || norm_target[rlen] == '/') ? 1 : 0;
 }
 
 static int sph_os_resolve_existing_path(const char* path, char* out_buf, size_t out_cap) {
@@ -3595,7 +3785,7 @@ int32_t sph_path_resolve_within_root(const char* root, const char* target) {
 
     size_t rlen = strlen(real_root);
     if (rlen == 0 || strncmp(real_target, real_root, rlen) != 0) return 0;
-    return (real_target[rlen] == '\0' || real_target[rlen] == '/') ? 1 : 0;
+    return (real_target[rlen] == '\0' || real_root[rlen - 1] == '/' || real_target[rlen] == '/') ? 1 : 0;
 }
 
 char* sph_file_read(const char* path) {
@@ -3611,10 +3801,21 @@ char* sph_file_read(const char* path) {
             return empty;
         }
     }
-    if (strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0 || strncmp(path, "mock://", 7) == 0) {
+    if (strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0) {
+        if (sph_runtime_get_allow_url_fopen() && g_http_get_hook) {
+            return g_http_get_hook(path);
+        }
+        char* empty = (char*)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    if (strncmp(path, "mock://", 7) == 0) {
         if (g_http_get_hook) {
             return g_http_get_hook(path);
         }
+        char* empty = (char*)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
     }
     if (!sph_path_is_safe_cstr(path)) {
         char* empty = (char*)malloc(1);
@@ -3627,37 +3828,67 @@ char* sph_file_read(const char* path) {
         if (empty) empty[0] = '\0';
         return empty;
     }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        char* empty = (char*)malloc(1);
-        if (empty) empty[0] = '\0';
-        return empty;
+    uint64_t known_size = 0;
+    int have_reg_size = 0;
+#ifdef _WIN32
+    struct __stat64 st;
+    if (_fstat64(_fileno(f), &st) == 0 && (st.st_mode & _S_IFREG) != 0 && st.st_size >= 0) {
+        known_size = (uint64_t)st.st_size;
+        have_reg_size = 1;
     }
-    long size = ftell(f);
-    if (size < 0) {
-        fclose(f);
-        char* empty = (char*)malloc(1);
-        if (empty) empty[0] = '\0';
-        return empty;
+#else
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+        known_size = (uint64_t)st.st_size;
+        have_reg_size = 1;
     }
-    if (fseek(f, 0, SEEK_SET) != 0) {
+#endif
+    if (have_reg_size) {
+        if (known_size > (uint64_t)(SIZE_MAX - 1)) {
+            fclose(f);
+            char* empty = (char*)malloc(1);
+            if (empty) empty[0] = '\0';
+            return empty;
+        }
+        size_t alloc_sz = (size_t)known_size + 1;
+        char* buf = (char*)malloc(alloc_sz);
+        if (!buf) {
+            fclose(f);
+            char* empty = (char*)malloc(1);
+            if (empty) empty[0] = '\0';
+            return empty;
+        }
+        size_t read_bytes = 0;
+        if (known_size > 0) {
+            read_bytes = fread(buf, 1, (size_t)known_size, f);
+        }
+        buf[read_bytes] = '\0';
         fclose(f);
-        char* empty = (char*)malloc(1);
-        if (empty) empty[0] = '\0';
-        return empty;
+        return buf;
     }
-    char* buf = (char*)malloc((size_t)size + 1);
+    size_t cap = 4096;
+    size_t total = 0;
+    char* buf = (char*)malloc(cap);
     if (!buf) {
         fclose(f);
         char* empty = (char*)malloc(1);
         if (empty) empty[0] = '\0';
         return empty;
     }
-    size_t read_bytes = 0;
-    if (size > 0) {
-        read_bytes = fread(buf, 1, (size_t)size, f);
+    for (;;) {
+        if (total + 1 >= cap) {
+            if (cap > SIZE_MAX / 2) break;
+            size_t next_cap = cap * 2;
+            char* next_buf = (char*)realloc(buf, next_cap);
+            if (!next_buf) break;
+            buf = next_buf;
+            cap = next_cap;
+        }
+        size_t n = fread(buf + total, 1, cap - total - 1, f);
+        total += n;
+        if (n == 0) break;
     }
-    buf[read_bytes] = '\0';
+    buf[total] = '\0';
     fclose(f);
     return buf;
 }
@@ -3808,12 +4039,19 @@ static int sph_fill_csprng_bytes(void* out, size_t len) {
         return 1;
     }
     typedef unsigned char (WINAPI *sph_rtl_gen_random_fn)(void*, unsigned long);
-    HMODULE hAdv = LoadLibraryA("advapi32.dll");
-    if (hAdv) {
-        sph_rtl_gen_random_fn rtl_fn = (sph_rtl_gen_random_fn)(void*)GetProcAddress(hAdv, "SystemFunction036");
-        if (rtl_fn && len <= 0x7FFFFFFFUL && rtl_fn(out, (unsigned long)len)) {
-            return 1;
+    static sph_rtl_gen_random_fn p_rtl = NULL;
+    static int rtl_checked = 0;
+    if (!__atomic_load_n(&rtl_checked, __ATOMIC_ACQUIRE)) {
+        HMODULE hAdv = LoadLibraryA("advapi32.dll");
+        if (hAdv) {
+            sph_rtl_gen_random_fn fn_rtl = (sph_rtl_gen_random_fn)(void*)GetProcAddress(hAdv, "SystemFunction036");
+            __atomic_store_n(&p_rtl, fn_rtl, __ATOMIC_RELEASE);
         }
+        __atomic_store_n(&rtl_checked, 1, __ATOMIC_RELEASE);
+    }
+    sph_rtl_gen_random_fn rtl_fn = __atomic_load_n(&p_rtl, __ATOMIC_ACQUIRE);
+    if (rtl_fn && len <= 0x7FFFFFFFUL && rtl_fn(out, (unsigned long)len)) {
+        return 1;
     }
     return 0;
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
@@ -3835,7 +4073,11 @@ static int sph_fill_csprng_bytes(void* out, size_t len) {
     }
     if (filled == len) return 1;
 #endif
+#ifdef O_CLOEXEC
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+#else
     int fd = open("/dev/urandom", O_RDONLY);
+#endif
     if (fd >= 0) {
         while (filled < len) {
             ssize_t r = read(fd, dst + filled, len - filled);
@@ -3885,11 +4127,30 @@ void sph_crypto_zero(void* ptr, int64_t len) {
 #endif
 }
 
+char* sph_crypto_sha256_bytes(const void* data, int64_t len) {
+    if (len < 0) sph_panic("sph_crypto_sha256_bytes: negative length");
+    char* out = (char*)malloc(65);
+    if (!out) return NULL;
+    sph_aux_account_alloc(65);
+    sph_sha256_hex((const uint8_t*)data, (size_t)(data ? len : 0), out);
+    return out;
+}
+
 char* sph_crypto_sha256(const char* input) {
     char* out = (char*)malloc(65);
     if (!out) return NULL;
     size_t len = input ? strlen(input) : 0;
     sph_sha256_hex((const uint8_t*)input, len, out);
+    return out;
+}
+
+char* sph_crypto_hmac_sha256_bytes(const void* key, int64_t key_len, const void* message, int64_t message_len) {
+    if (key_len < 0 || message_len < 0) sph_panic("sph_crypto_hmac_sha256_bytes: negative length");
+    char* out = (char*)malloc(65);
+    if (!out) return NULL;
+    sph_aux_account_alloc(65);
+    sph_hmac_sha256_hex((const uint8_t*)key, (size_t)(key ? key_len : 0),
+                        (const uint8_t*)message, (size_t)(message ? message_len : 0), out);
     return out;
 }
 
@@ -3949,10 +4210,69 @@ int32_t sph_crypto_timingsafe_eq(const char* a, const char* b) {
 // Panic, Native Stack Traces, Bounds/Null Traps, & Recoverable Test Harness
 // ============================================================================
 
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__)) && !defined(__APPLE__)
-static void* g_test_recover_jmp[5];
-#define SPH_TEST_SETJMP(buf) __builtin_setjmp(buf)
-#define SPH_TEST_LONGJMP(buf) __builtin_longjmp(buf, 1)
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+static unsigned char g_test_recover_jmp[256] __attribute__((aligned(16)));
+__attribute__((returns_twice)) static int sph_test_setjmp_impl(void* env);
+__attribute__((naked)) static int sph_test_setjmp_impl(__attribute__((unused)) void* env) {
+    __asm__(
+        "movq %rbx, 0(%rcx)\n\t"
+        "movq %rbp, 8(%rcx)\n\t"
+        "leaq 8(%rsp), %rax\n\t"
+        "movq %rax, 16(%rcx)\n\t"
+        "movq %r12, 24(%rcx)\n\t"
+        "movq %r13, 32(%rcx)\n\t"
+        "movq %r14, 40(%rcx)\n\t"
+        "movq %r15, 48(%rcx)\n\t"
+        "movq (%rsp), %rax\n\t"
+        "movq %rax, 56(%rcx)\n\t"
+        "movdqu %xmm6, 64(%rcx)\n\t"
+        "movdqu %xmm7, 80(%rcx)\n\t"
+        "movdqu %xmm8, 96(%rcx)\n\t"
+        "movdqu %xmm9, 112(%rcx)\n\t"
+        "movdqu %xmm10, 128(%rcx)\n\t"
+        "movdqu %xmm11, 144(%rcx)\n\t"
+        "movdqu %xmm12, 160(%rcx)\n\t"
+        "movdqu %xmm13, 176(%rcx)\n\t"
+        "movdqu %xmm14, 192(%rcx)\n\t"
+        "movdqu %xmm15, 208(%rcx)\n\t"
+        "movq %rdi, 224(%rcx)\n\t"
+        "movq %rsi, 232(%rcx)\n\t"
+        "xorl %eax, %eax\n\t"
+        "ret\n\t"
+    );
+}
+__attribute__((naked, noreturn)) static void sph_test_longjmp_impl(__attribute__((unused)) void* env, __attribute__((unused)) int val) {
+    __asm__(
+        "movl %edx, %eax\n\t"
+        "testl %eax, %eax\n\t"
+        "jnz 1f\n\t"
+        "incl %eax\n\t"
+        "1:\n\t"
+        "movq 0(%rcx), %rbx\n\t"
+        "movq 8(%rcx), %rbp\n\t"
+        "movq 16(%rcx), %rsp\n\t"
+        "movq 24(%rcx), %r12\n\t"
+        "movq 32(%rcx), %r13\n\t"
+        "movq 40(%rcx), %r14\n\t"
+        "movq 48(%rcx), %r15\n\t"
+        "movq 56(%rcx), %r8\n\t"
+        "movdqu 64(%rcx), %xmm6\n\t"
+        "movdqu 80(%rcx), %xmm7\n\t"
+        "movdqu 96(%rcx), %xmm8\n\t"
+        "movdqu 112(%rcx), %xmm9\n\t"
+        "movdqu 128(%rcx), %xmm10\n\t"
+        "movdqu 144(%rcx), %xmm11\n\t"
+        "movdqu 160(%rcx), %xmm12\n\t"
+        "movdqu 176(%rcx), %xmm13\n\t"
+        "movdqu 192(%rcx), %xmm14\n\t"
+        "movdqu 208(%rcx), %xmm15\n\t"
+        "movq 224(%rcx), %rdi\n\t"
+        "movq 232(%rcx), %rsi\n\t"
+        "jmp *%r8\n\t"
+    );
+}
+#define SPH_TEST_SETJMP(buf) sph_test_setjmp_impl(buf)
+#define SPH_TEST_LONGJMP(buf) sph_test_longjmp_impl((buf), 1)
 #else
 static jmp_buf g_test_recover_jmp;
 #define SPH_TEST_SETJMP(buf) setjmp(buf)
@@ -4797,24 +5117,50 @@ void sph_println_i64x2(const sph_i64x2* vec) {
 
 sph_byte_buffer* sph_buffer_alloc(int64_t capacity) {
     if (capacity < 0) capacity = 0;
+    int64_t cap = capacity > 16 ? capacity : 16;
+    if ((uint64_t)cap > (uint64_t)SIZE_MAX) {
+        sph_panic("sph_buffer_alloc: capacity overflow");
+    }
+    sph_aux_account_sized_reserve(cap);
     sph_byte_buffer* buf = (sph_byte_buffer*)malloc(sizeof(sph_byte_buffer));
-    if (!buf) return NULL;
+    if (!buf) {
+        sph_aux_account_sized_release(cap);
+        return NULL;
+    }
+    buf->data = (uint8_t*)calloc((size_t)cap, 1);
+    if (!buf->data) {
+        sph_aux_account_sized_release(cap);
+        free(buf);
+        return NULL;
+    }
     buf->len = capacity;
-    buf->cap = capacity > 16 ? capacity : 16;
-    buf->data = (uint8_t*)calloc((size_t)buf->cap, 1);
-    if (buf->data) sph_aux_account_alloc(buf->cap);
+    buf->cap = cap;
+    sph_aux_account_alloc(cap);
     return buf;
 }
 
 sph_byte_buffer* sph_buffer_from_raw(const uint8_t* ptr, int64_t len) {
     if (len < 0) len = 0;
+    int64_t cap = len > 16 ? len : 16;
+    if ((uint64_t)cap > (uint64_t)SIZE_MAX) {
+        sph_panic("sph_buffer_from_raw: capacity overflow");
+    }
+    sph_aux_account_sized_reserve(cap);
     sph_byte_buffer* buf = (sph_byte_buffer*)malloc(sizeof(sph_byte_buffer));
-    if (!buf) return NULL;
+    if (!buf) {
+        sph_aux_account_sized_release(cap);
+        return NULL;
+    }
+    buf->data = (uint8_t*)calloc((size_t)cap, 1);
+    if (!buf->data) {
+        sph_aux_account_sized_release(cap);
+        free(buf);
+        return NULL;
+    }
     buf->len = len;
-    buf->cap = len > 16 ? len : 16;
-    buf->data = (uint8_t*)calloc((size_t)buf->cap, 1);
-    if (buf->data) sph_aux_account_alloc(buf->cap);
-    if (ptr && len > 0 && buf->data) {
+    buf->cap = cap;
+    sph_aux_account_alloc(cap);
+    if (ptr && len > 0) {
         memcpy(buf->data, ptr, (size_t)len);
     }
     return buf;
@@ -4876,9 +5222,15 @@ void sph_buffer_append(sph_byte_buffer* buf, const uint8_t* src, int64_t len) {
     if (needed > buf->cap) {
         int64_t new_cap = (buf->cap <= INT64_MAX / 2) ? (buf->cap * 2) : needed;
         if (new_cap < needed) new_cap = needed;
+        if ((uint64_t)new_cap > (uint64_t)SIZE_MAX) sph_panic("sph_buffer_append: capacity overflow");
+        int64_t delta = (new_cap > buf->cap) ? (new_cap - buf->cap) : 0;
+        sph_aux_account_sized_reserve(delta);
         uint8_t* new_data = (uint8_t*)realloc(buf->data, (size_t)new_cap);
-        if (!new_data) return;
-        sph_aux_account_alloc(new_cap);
+        if (!new_data) {
+            sph_aux_account_sized_release(delta);
+            sph_panic("sph_buffer_append: out of memory");
+        }
+        sph_aux_account_alloc(delta);
         buf->data = new_data;
         buf->cap = new_cap;
     }
@@ -4893,9 +5245,15 @@ void sph_buffer_write(sph_byte_buffer* buf, int64_t offset, const void* src, int
     if (needed > buf->cap) {
         int64_t new_cap = (buf->cap <= INT64_MAX / 2) ? (buf->cap * 2) : needed;
         if (new_cap < needed) new_cap = needed;
+        if ((uint64_t)new_cap > (uint64_t)SIZE_MAX) sph_panic("sph_buffer_write: capacity overflow");
+        int64_t delta = (new_cap > buf->cap) ? (new_cap - buf->cap) : 0;
+        sph_aux_account_sized_reserve(delta);
         uint8_t* new_data = (uint8_t*)realloc(buf->data, (size_t)new_cap);
-        if (!new_data) return;
-        sph_aux_account_alloc(new_cap);
+        if (!new_data) {
+            sph_aux_account_sized_release(delta);
+            sph_panic("sph_buffer_write: out of memory");
+        }
+        sph_aux_account_alloc(delta);
         buf->data = new_data;
         buf->cap = new_cap;
     }
@@ -4926,6 +5284,7 @@ sph_byte_buffer* sph_buffer_slice(const sph_byte_buffer* buf, int64_t start, int
 void sph_buffer_free(sph_byte_buffer* buf) {
     if (!buf) return;
     if (buf->data) {
+        sph_aux_account_sized_release(buf->cap);
         sph_aux_account_free();
         free(buf->data);
         buf->data = NULL;

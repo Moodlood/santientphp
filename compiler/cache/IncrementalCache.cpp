@@ -1,6 +1,7 @@
 #include "IncrementalCache.hpp"
 #include "compiler/Version.hpp"
 #include "compiler/optimizer/Pass.hpp"
+#include "compiler/source/ImportResolver.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -129,33 +130,7 @@ struct ScopedCacheDirLock {
 };
 
 std::optional<std::filesystem::path> resolveImportCandidate(const std::filesystem::path& currentFile, const std::string& rel) {
-    std::error_code ec;
-    auto isReg = [&](const std::filesystem::path& p) {
-        return std::filesystem::exists(p, ec) && std::filesystem::is_regular_file(p, ec);
-    };
-
-    std::filesystem::path baseDir = currentFile.has_parent_path() ? currentFile.parent_path() : std::filesystem::current_path(ec);
-    if (isReg(baseDir / rel)) return baseDir / rel;
-    if (isReg(std::filesystem::path(rel))) return std::filesystem::path(rel);
-
-    std::string stdRel = rel;
-    if (stdRel.rfind("stdlib/", 0) == 0) stdRel = stdRel.substr(7);
-    else if (stdRel.rfind("std/", 0) == 0) stdRel = stdRel.substr(4);
-
-    std::vector<std::filesystem::path> stdCandidates = {
-        std::filesystem::path("stdlib") / rel,
-        std::filesystem::path("stdlib") / stdRel,
-        std::filesystem::path("stdlib/std") / stdRel,
-        baseDir / "stdlib" / stdRel,
-        baseDir / "../stdlib" / stdRel
-    };
-    if (const char* sphHome = std::getenv("SPH_HOME")) {
-        stdCandidates.push_back(std::filesystem::path(sphHome) / "stdlib" / stdRel);
-    }
-    for (const auto& c : stdCandidates) {
-        if (isReg(c)) return c;
-    }
-    return std::nullopt;
+    return ImportResolver::resolveImportPath(rel, currentFile);
 }
 
 std::vector<std::string> scanImportPathsFast(const std::string& src) {

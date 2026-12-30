@@ -295,6 +295,7 @@ uint64_t computeCfgFingerprint(const IRFunction& fn) noexcept {
         h *= 1099511628211ULL;
     };
     mix(reinterpret_cast<uintptr_t>(&fn));
+    mix(static_cast<uintptr_t>(fn.getInstanceId()));
     mix(fn.getBlocks().size());
     for (const auto& bb : fn.getBlocks()) {
         mix(reinterpret_cast<uintptr_t>(bb.get()));
@@ -316,6 +317,7 @@ uint64_t computeCfgFingerprint(const IRFunction& fn) noexcept {
 
 struct CachedDomState {
     const IRFunction* fn = nullptr;
+    uint64_t instanceId = 0;
     uint64_t cfgHash = 0;
     std::unique_ptr<DominatorTree> dom;
     bool loopsValid = false;
@@ -328,8 +330,10 @@ thread_local CachedDomState t_domCache;
 
 const DominatorTree& getCachedDominatorTree(const IRFunction& fn) {
     uint64_t fp = computeCfgFingerprint(fn);
-    if (t_domCache.fn != &fn || t_domCache.cfgHash != fp || !t_domCache.dom) {
+    if (t_domCache.fn != &fn || t_domCache.instanceId != fn.getInstanceId() ||
+        t_domCache.cfgHash != fp || !t_domCache.dom) {
         t_domCache.fn = &fn;
+        t_domCache.instanceId = fn.getInstanceId();
         t_domCache.cfgHash = fp;
         t_domCache.dom = std::make_unique<DominatorTree>(fn);
         t_domCache.loopsValid = false;
@@ -347,8 +351,15 @@ const std::vector<NaturalLoop>& getCachedNaturalLoops(const IRFunction& fn) {
     return t_domCache.loops;
 }
 
+void invalidateCachedDominanceFor(const IRFunction& fn) noexcept {
+    if (t_domCache.fn == &fn && t_domCache.instanceId == fn.getInstanceId()) {
+        clearCachedDominance();
+    }
+}
+
 void clearCachedDominance() noexcept {
     t_domCache.fn = nullptr;
+    t_domCache.instanceId = 0;
     t_domCache.cfgHash = 0;
     t_domCache.dom.reset();
     t_domCache.loopsValid = false;

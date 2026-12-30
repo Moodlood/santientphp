@@ -170,67 +170,74 @@ static inline void sph_fe_frombytes(sph_fe h, const uint8_t s[32]) {
     h[5] = (int32_t)h5; h[6] = (int32_t)h6; h[7] = (int32_t)h7; h[8] = (int32_t)h8; h[9] = (int32_t)h9;
 }
 
+static inline int32_t sph_fe_asr32(int32_t v, int shift) {
+    if (v >= 0) return (int32_t)((uint32_t)v >> shift);
+    uint64_t mag = (uint64_t)(-(int64_t)v);
+    uint64_t q = (mag + ((UINT64_C(1) << shift) - UINT64_C(1))) >> shift;
+    return -(int32_t)q;
+}
+
 static inline void sph_fe_tobytes(uint8_t s[32], const sph_fe h) {
     /* Carry-normalize limbs into [0, 2^26) / [0, 2^25), then conditionally subtract p = 2^255 - 19 */
     int32_t h0 = h[0], h1 = h[1], h2 = h[2], h3 = h[3], h4 = h[4];
     int32_t h5 = h[5], h6 = h[6], h7 = h[7], h8 = h[8], h9 = h[9];
     int32_t c0, c1, c2, c3, c4, c5, c6, c7, c8, c9;
-    c0 = h0 >> 26; h1 += c0; h0 -= c0 << 26;
-    c1 = h1 >> 25; h2 += c1; h1 -= c1 << 25;
-    c2 = h2 >> 26; h3 += c2; h2 -= c2 << 26;
-    c3 = h3 >> 25; h4 += c3; h3 -= c3 << 25;
-    c4 = h4 >> 26; h5 += c4; h4 -= c4 << 26;
-    c5 = h5 >> 25; h6 += c5; h5 -= c5 << 25;
-    c6 = h6 >> 26; h7 += c6; h6 -= c6 << 26;
-    c7 = h7 >> 25; h8 += c7; h7 -= c7 << 25;
-    c8 = h8 >> 26; h9 += c8; h8 -= c8 << 26;
-    c9 = h9 >> 25; h0 += 19 * c9; h9 -= c9 << 25;
+    c0 = sph_fe_asr32(h0, 26); h1 += c0; h0 -= (int32_t)((int64_t)c0 * 67108864LL);
+    c1 = sph_fe_asr32(h1, 25); h2 += c1; h1 -= (int32_t)((int64_t)c1 * 33554432LL);
+    c2 = sph_fe_asr32(h2, 26); h3 += c2; h2 -= (int32_t)((int64_t)c2 * 67108864LL);
+    c3 = sph_fe_asr32(h3, 25); h4 += c3; h3 -= (int32_t)((int64_t)c3 * 33554432LL);
+    c4 = sph_fe_asr32(h4, 26); h5 += c4; h4 -= (int32_t)((int64_t)c4 * 67108864LL);
+    c5 = sph_fe_asr32(h5, 25); h6 += c5; h5 -= (int32_t)((int64_t)c5 * 33554432LL);
+    c6 = sph_fe_asr32(h6, 26); h7 += c6; h6 -= (int32_t)((int64_t)c6 * 67108864LL);
+    c7 = sph_fe_asr32(h7, 25); h8 += c7; h7 -= (int32_t)((int64_t)c7 * 33554432LL);
+    c8 = sph_fe_asr32(h8, 26); h9 += c8; h8 -= (int32_t)((int64_t)c8 * 67108864LL);
+    c9 = sph_fe_asr32(h9, 25); h0 += 19 * c9; h9 -= (int32_t)((int64_t)c9 * 33554432LL);
 
-    c0 = h0 >> 26; h1 += c0; h0 -= c0 << 26;
-    c1 = h1 >> 25; h2 += c1; h1 -= c1 << 25;
-    c2 = h2 >> 26; h3 += c2; h2 -= c2 << 26;
-    c3 = h3 >> 25; h4 += c3; h3 -= c3 << 25;
-    c4 = h4 >> 26; h5 += c4; h4 -= c4 << 26;
-    c5 = h5 >> 25; h6 += c5; h5 -= c5 << 25;
-    c6 = h6 >> 26; h7 += c6; h6 -= c6 << 26;
-    c7 = h7 >> 25; h8 += c7; h7 -= c7 << 25;
-    c8 = h8 >> 26; h9 += c8; h8 -= c8 << 26;
-    c9 = h9 >> 25; h0 += 19 * c9; h9 -= c9 << 25;
+    c0 = sph_fe_asr32(h0, 26); h1 += c0; h0 -= (int32_t)((int64_t)c0 * 67108864LL);
+    c1 = sph_fe_asr32(h1, 25); h2 += c1; h1 -= (int32_t)((int64_t)c1 * 33554432LL);
+    c2 = sph_fe_asr32(h2, 26); h3 += c2; h2 -= (int32_t)((int64_t)c2 * 67108864LL);
+    c3 = sph_fe_asr32(h3, 25); h4 += c3; h3 -= (int32_t)((int64_t)c3 * 33554432LL);
+    c4 = sph_fe_asr32(h4, 26); h5 += c4; h4 -= (int32_t)((int64_t)c4 * 67108864LL);
+    c5 = sph_fe_asr32(h5, 25); h6 += c5; h5 -= (int32_t)((int64_t)c5 * 33554432LL);
+    c6 = sph_fe_asr32(h6, 26); h7 += c6; h6 -= (int32_t)((int64_t)c6 * 67108864LL);
+    c7 = sph_fe_asr32(h7, 25); h8 += c7; h7 -= (int32_t)((int64_t)c7 * 33554432LL);
+    c8 = sph_fe_asr32(h8, 26); h9 += c8; h8 -= (int32_t)((int64_t)c8 * 67108864LL);
+    c9 = sph_fe_asr32(h9, 25); h0 += 19 * c9; h9 -= (int32_t)((int64_t)c9 * 33554432LL);
 
     /* Check if h >= p by computing q = floor((h + 19) / 2^255) */
-    int32_t q = (h0 + 19) >> 26;
-    q = (h1 + q) >> 25;
-    q = (h2 + q) >> 26;
-    q = (h3 + q) >> 25;
-    q = (h4 + q) >> 26;
-    q = (h5 + q) >> 25;
-    q = (h6 + q) >> 26;
-    q = (h7 + q) >> 25;
-    q = (h8 + q) >> 26;
-    q = (h9 + q) >> 25;
+    int32_t q = sph_fe_asr32(h0 + 19, 26);
+    q = sph_fe_asr32(h1 + q, 25);
+    q = sph_fe_asr32(h2 + q, 26);
+    q = sph_fe_asr32(h3 + q, 25);
+    q = sph_fe_asr32(h4 + q, 26);
+    q = sph_fe_asr32(h5 + q, 25);
+    q = sph_fe_asr32(h6 + q, 26);
+    q = sph_fe_asr32(h7 + q, 25);
+    q = sph_fe_asr32(h8 + q, 26);
+    q = sph_fe_asr32(h9 + q, 25);
 
     h0 += 19 * q;
-    c0 = h0 >> 26; h1 += c0; h0 -= c0 << 26;
-    c1 = h1 >> 25; h2 += c1; h1 -= c1 << 25;
-    c2 = h2 >> 26; h3 += c2; h2 -= c2 << 26;
-    c3 = h3 >> 25; h4 += c3; h3 -= c3 << 25;
-    c4 = h4 >> 26; h5 += c4; h4 -= c4 << 26;
-    c5 = h5 >> 25; h6 += c5; h5 -= c5 << 25;
-    c6 = h6 >> 26; h7 += c6; h6 -= c6 << 26;
-    c7 = h7 >> 25; h8 += c7; h7 -= c7 << 25;
-    c8 = h8 >> 26; h9 += c8; h8 -= c8 << 26;
-    c9 = h9 >> 25; h9 -= c9 << 25;
+    c0 = sph_fe_asr32(h0, 26); h1 += c0; h0 -= (int32_t)((int64_t)c0 * 67108864LL);
+    c1 = sph_fe_asr32(h1, 25); h2 += c1; h1 -= (int32_t)((int64_t)c1 * 33554432LL);
+    c2 = sph_fe_asr32(h2, 26); h3 += c2; h2 -= (int32_t)((int64_t)c2 * 67108864LL);
+    c3 = sph_fe_asr32(h3, 25); h4 += c3; h3 -= (int32_t)((int64_t)c3 * 33554432LL);
+    c4 = sph_fe_asr32(h4, 26); h5 += c4; h4 -= (int32_t)((int64_t)c4 * 67108864LL);
+    c5 = sph_fe_asr32(h5, 25); h6 += c5; h5 -= (int32_t)((int64_t)c5 * 33554432LL);
+    c6 = sph_fe_asr32(h6, 26); h7 += c6; h6 -= (int32_t)((int64_t)c6 * 67108864LL);
+    c7 = sph_fe_asr32(h7, 25); h8 += c7; h7 -= (int32_t)((int64_t)c7 * 33554432LL);
+    c8 = sph_fe_asr32(h8, 26); h9 += c8; h8 -= (int32_t)((int64_t)c8 * 67108864LL);
+    c9 = sph_fe_asr32(h9, 25); h9 -= (int32_t)((int64_t)c9 * 33554432LL);
 
-    s[0]  = (uint8_t)h0; s[1]  = (uint8_t)(h0 >> 8); s[2]  = (uint8_t)(h0 >> 16); s[3]  = (uint8_t)((h0 >> 24) | (h1 << 2));
-    s[4]  = (uint8_t)(h1 >> 6); s[5]  = (uint8_t)(h1 >> 14); s[6]  = (uint8_t)((h1 >> 22) | (h2 << 3));
-    s[7]  = (uint8_t)(h2 >> 5); s[8]  = (uint8_t)(h2 >> 13); s[9]  = (uint8_t)((h2 >> 21) | (h3 << 5));
-    s[10] = (uint8_t)(h3 >> 3); s[11] = (uint8_t)(h3 >> 11); s[12] = (uint8_t)((h3 >> 19) | (h4 << 6));
-    s[13] = (uint8_t)(h4 >> 2); s[14] = (uint8_t)(h4 >> 10); s[15] = (uint8_t)(h4 >> 18);
-    s[16] = (uint8_t)h5; s[17] = (uint8_t)(h5 >> 8); s[18] = (uint8_t)(h5 >> 16); s[19] = (uint8_t)((h5 >> 24) | (h6 << 1));
-    s[20] = (uint8_t)(h6 >> 7); s[21] = (uint8_t)(h6 >> 15); s[22] = (uint8_t)((h6 >> 23) | (h7 << 3));
-    s[23] = (uint8_t)(h7 >> 5); s[24] = (uint8_t)(h7 >> 13); s[25] = (uint8_t)((h7 >> 21) | (h8 << 4));
-    s[26] = (uint8_t)(h8 >> 4); s[27] = (uint8_t)(h8 >> 12); s[28] = (uint8_t)((h8 >> 20) | (h9 << 6));
-    s[29] = (uint8_t)(h9 >> 2); s[30] = (uint8_t)(h9 >> 10); s[31] = (uint8_t)(h9 >> 18);
+    s[0]  = (uint8_t)(uint32_t)h0; s[1]  = (uint8_t)((uint32_t)h0 >> 8); s[2]  = (uint8_t)((uint32_t)h0 >> 16); s[3]  = (uint8_t)(((uint32_t)h0 >> 24) | ((uint32_t)h1 << 2));
+    s[4]  = (uint8_t)((uint32_t)h1 >> 6); s[5]  = (uint8_t)((uint32_t)h1 >> 14); s[6]  = (uint8_t)(((uint32_t)h1 >> 22) | ((uint32_t)h2 << 3));
+    s[7]  = (uint8_t)((uint32_t)h2 >> 5); s[8]  = (uint8_t)((uint32_t)h2 >> 13); s[9]  = (uint8_t)(((uint32_t)h2 >> 21) | ((uint32_t)h3 << 5));
+    s[10] = (uint8_t)((uint32_t)h3 >> 3); s[11] = (uint8_t)((uint32_t)h3 >> 11); s[12] = (uint8_t)(((uint32_t)h3 >> 19) | ((uint32_t)h4 << 6));
+    s[13] = (uint8_t)((uint32_t)h4 >> 2); s[14] = (uint8_t)((uint32_t)h4 >> 10); s[15] = (uint8_t)((uint32_t)h4 >> 18);
+    s[16] = (uint8_t)(uint32_t)h5; s[17] = (uint8_t)((uint32_t)h5 >> 8); s[18] = (uint8_t)((uint32_t)h5 >> 16); s[19] = (uint8_t)(((uint32_t)h5 >> 24) | ((uint32_t)h6 << 1));
+    s[20] = (uint8_t)((uint32_t)h6 >> 7); s[21] = (uint8_t)((uint32_t)h6 >> 15); s[22] = (uint8_t)(((uint32_t)h6 >> 23) | ((uint32_t)h7 << 3));
+    s[23] = (uint8_t)((uint32_t)h7 >> 5); s[24] = (uint8_t)((uint32_t)h7 >> 13); s[25] = (uint8_t)(((uint32_t)h7 >> 21) | ((uint32_t)h8 << 4));
+    s[26] = (uint8_t)((uint32_t)h8 >> 4); s[27] = (uint8_t)((uint32_t)h8 >> 12); s[28] = (uint8_t)(((uint32_t)h8 >> 20) | ((uint32_t)h9 << 6));
+    s[29] = (uint8_t)((uint32_t)h9 >> 2); s[30] = (uint8_t)((uint32_t)h9 >> 10); s[31] = (uint8_t)((uint32_t)h9 >> 18);
 }
 
 static inline int sph_fe_isnonzero(const sph_fe f) {
@@ -409,6 +416,23 @@ static inline int sph_ge_frombytes_vartime(sph_ge_p3* h, const uint8_t s[32]) {
         0xa7, 0xd7, 0xfb, 0x3d, 0x99, 0x00, 0x4d, 0x2b,
         0x0b, 0xdf, 0xc1, 0x4f, 0x80, 0x24, 0x83, 0x2b
     };
+    /* Reject non-canonical y >= p = 2^255 - 19 */
+    static const uint8_t p_bytes[32] = {
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f
+    };
+    uint8_t y_only[32];
+    memcpy(y_only, s, 32);
+    y_only[31] &= 0x7fU;
+    int lt_p = 0;
+    for (int i = 31; i >= 0; --i) {
+        if (y_only[i] < p_bytes[i]) { lt_p = 1; break; }
+        if (y_only[i] > p_bytes[i]) { return -1; }
+    }
+    if (!lt_p) return -1;
+
     sph_fe d, sqrtm1;
     sph_fe_frombytes(d, d_bytes);
     sph_fe_frombytes(sqrtm1, sqrtm1_bytes);
@@ -436,6 +460,9 @@ static inline int sph_ge_frombytes_vartime(sph_ge_p3* h, const uint8_t s[32]) {
         sph_fe_add(check, vxx, u);
         if (sph_fe_isnonzero(check)) return -1;
         sph_fe_mul(h->X, h->X, sqrtm1);
+    }
+    if (!sph_fe_isnonzero(h->X) && (s[31] >> 7) != 0) {
+        return -1;
     }
     if (sph_fe_isnegative(h->X) != (s[31] >> 7)) {
         sph_fe_neg(h->X, h->X);

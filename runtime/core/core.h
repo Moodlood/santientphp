@@ -208,6 +208,8 @@ void sph_vec_destroy(void* vec_ptr);
 
 typedef char* (*sph_file_read_http_fn)(const char* url);
 void sph_register_http_get_hook(sph_file_read_http_fn hook);
+void sph_runtime_set_allow_url_fopen(int32_t enable);
+int32_t sph_runtime_get_allow_url_fopen(void);
 
 char* sph_file_read(const char* path);
 int32_t sph_file_write(const char* path, const char* content);
@@ -226,7 +228,9 @@ uint32_t sph_random_u32(void);
 int32_t sph_crypto_random_bytes(void* out, int64_t len);
 void sph_crypto_zero(void* ptr, int64_t len);
 char* sph_crypto_sha256(const char* input);
+char* sph_crypto_sha256_bytes(const void* data, int64_t len);
 char* sph_crypto_hmac_sha256(const char* key, const char* message);
+char* sph_crypto_hmac_sha256_bytes(const void* key, int64_t key_len, const void* message, int64_t message_len);
 int32_t sph_crypto_hmac_sha256_verify(const char* key, const char* message, const char* expected_hex);
 int32_t sph_crypto_timingsafe_eq(const char* a, const char* b);
 int32_t sph_crypto_timingsafe_memeq(const void* a, int64_t a_len, const void* b, int64_t b_len);
@@ -239,6 +243,9 @@ int32_t sph_server_write_response_ex(int32_t client_fd, int32_t status_code, con
 int32_t sph_server_write_raw(int32_t client_fd, const uint8_t* data, int64_t len);
 int32_t sph_server_poll_read(int32_t fd, int32_t timeout_ms);
 int32_t sph_http_validate_request(const char* raw_req, int64_t* out_content_length);
+int32_t sph_http_raw_request(const char* url, const char* method, const char* headers,
+                             const char* body, int32_t timeout_sec,
+                             int64_t* out_http_code, char** out_body, int64_t* out_len);
 char* sph_http_get(const char* url);
 char* sph_http_post(const char* url, const char* body);
 

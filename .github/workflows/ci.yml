@@ -49,10 +49,11 @@ jobs:
               exit $LASTEXITCODE
           }
 
-      - name: Run Differential IR/Codegen Fuzzer
+      - name: Run Differential IR/Codegen and Frontend Fuzzers
         shell: powershell
         run: |
           .\build\bin\sph_diff_fuzz.exe --iterations 100 --native 6
+          .\build\bin\sph_fuzz_lp.exe
 
       - name: Verify CLI Compiler Run
         shell: powershell
@@ -119,9 +120,10 @@ jobs:
           ./build/bin/sphc build /tmp/x11_smoke.sph -O2 --gui -o /tmp/x11_smoke
           xvfb-run -a /tmp/x11_smoke
 
-      - name: Run Differential IR/Codegen Fuzzer
+      - name: Run Differential IR/Codegen and Frontend Fuzzers
         run: |
           ./build/bin/sph_diff_fuzz --iterations 200 --native 10
+          ./build/bin/sph_fuzz_lp
 
       - name: Verify CLI Compiler Run
         run: |

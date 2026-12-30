@@ -132,6 +132,7 @@ private:
     IRBasicBlock* m_currentBlock = nullptr;
     std::shared_ptr<IRValue> m_lastValue;
     size_t m_tempCounter = 0;
+    size_t m_thunkCounter = 0;
     SourceLocation m_currentLoc;
     bool m_boundsCheck = false;
     std::unordered_map<uint32_t, std::string> m_sourceFilenames;

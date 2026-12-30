@@ -49,6 +49,40 @@ static char* sph_utf16_to_utf8(const wchar_t* wstr) {
 // Internal window procedure hook storage
 typedef LRESULT (CALLBACK *sph_wndproc_hook_t)(HWND, UINT, WPARAM, LPARAM);
 
+#define SPH_WIN32_MAX_HANDLERS 128
+typedef struct sph_win32_handler_entry {
+    int32_t used;
+    int32_t id;
+    sph_gui_event_callback cb;
+    void* user_data;
+} sph_win32_handler_entry;
+
+static sph_win32_handler_entry g_win32_handlers[SPH_WIN32_MAX_HANDLERS];
+
+static void sph_win32_dispatch_handlers(sph_gui_event* ev) {
+    for (int i = 0; i < SPH_WIN32_MAX_HANDLERS; ++i) {
+        if (g_win32_handlers[i].used && g_win32_handlers[i].cb &&
+            (g_win32_handlers[i].id == ev->id || g_win32_handlers[i].id == 0)) {
+            g_win32_handlers[i].cb(ev, g_win32_handlers[i].user_data);
+        }
+    }
+}
+
+static wchar_t* sph_utf8_filter_to_utf16(const char* filter) {
+    if (!filter || !filter[0]) return NULL;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, filter, -1, NULL, 0);
+    if (wlen <= 0) return NULL;
+    wchar_t* out = (wchar_t*)malloc((size_t)(wlen + 2) * sizeof(wchar_t));
+    if (!out) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, filter, -1, out, wlen);
+    for (int i = 0; i < wlen - 1; ++i) {
+        if (out[i] == L'|') out[i] = L'\0';
+    }
+    out[wlen - 1] = L'\0';
+    out[wlen] = L'\0';
+    return out;
+}
+
 static void sph_init_gui_font(void) {
     if (!g_gui_font) {
         NONCLIENTMETRICSW ncm;
@@ -92,6 +126,7 @@ static LRESULT CALLBACK sph_main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (cb) {
                 cb(&ev, (void*)(intptr_t)GetPropW(hwnd, L"SPH_EV_DATA"));
             }
+            sph_win32_dispatch_handlers(&ev);
             break;
         }
 
@@ -124,6 +159,7 @@ static LRESULT CALLBACK sph_main_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             if (cb) {
                 cb(&ev, (void*)(intptr_t)GetPropW(hwnd, L"SPH_EV_DATA"));
             }
+            sph_win32_dispatch_handlers(&ev);
             DestroyWindow(hwnd);
             return 0;
         }
@@ -467,12 +503,9 @@ const char* sph_gui_file_picker_open(void* parent_hwnd, const char* title, const
     ofn.lpstrTitle = wtitle;
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
 
-    // Default filter if none provided
-    if (filter) {
-        ofn.lpstrFilter = sph_utf8_to_utf16(filter);
-    } else {
-        ofn.lpstrFilter = L"All Files (*.*)\0*.*\0\0";
-    }
+    // Default filter if none provided (double-NUL terminated)
+    wchar_t* wfilter = sph_utf8_filter_to_utf16(filter);
+    ofn.lpstrFilter = wfilter ? wfilter : L"All Files (*.*)\0*.*\0\0";
 
     g_file_picker_buffer[0] = '\0';
     if (GetOpenFileNameW(&ofn)) {
@@ -485,7 +518,7 @@ const char* sph_gui_file_picker_open(void* parent_hwnd, const char* title, const
     }
 
     if (wtitle) free(wtitle);
-    if (filter && ofn.lpstrFilter) free((void*)ofn.lpstrFilter);
+    if (wfilter) free(wfilter);
 
     return g_file_picker_buffer;
 }
@@ -503,11 +536,8 @@ const char* sph_gui_file_picker_save(void* parent_hwnd, const char* title, const
     ofn.lpstrTitle = wtitle;
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
 
-    if (filter) {
-        ofn.lpstrFilter = sph_utf8_to_utf16(filter);
-    } else {
-        ofn.lpstrFilter = L"All Files (*.*)\0*.*\0\0";
-    }
+    wchar_t* wfilter = sph_utf8_filter_to_utf16(filter);
+    ofn.lpstrFilter = wfilter ? wfilter : L"All Files (*.*)\0*.*\0\0";
 
     g_file_picker_buffer[0] = '\0';
     if (GetSaveFileNameW(&ofn)) {
@@ -520,7 +550,7 @@ const char* sph_gui_file_picker_save(void* parent_hwnd, const char* title, const
     }
 
     if (wtitle) free(wtitle);
-    if (filter && ofn.lpstrFilter) free((void*)ofn.lpstrFilter);
+    if (wfilter) free(wfilter);
 
     return g_file_picker_buffer;
 }
@@ -586,10 +616,23 @@ void sph_gui_set_wndproc_hook(void* hwnd, void* hook_fn) {
 }
 
 void sph_gui_register_event_handler(int32_t id, sph_gui_event_callback callback, void* user_data) {
-    (void)id;
-    (void)callback;
-    (void)user_data;
-    // Store in active windows or main context
+    if (!callback) return;
+    for (int i = 0; i < SPH_WIN32_MAX_HANDLERS; ++i) {
+        if (g_win32_handlers[i].used && g_win32_handlers[i].id == id) {
+            g_win32_handlers[i].cb = callback;
+            g_win32_handlers[i].user_data = user_data;
+            return;
+        }
+    }
+    for (int i = 0; i < SPH_WIN32_MAX_HANDLERS; ++i) {
+        if (!g_win32_handlers[i].used) {
+            g_win32_handlers[i].used = 1;
+            g_win32_handlers[i].id = id;
+            g_win32_handlers[i].cb = callback;
+            g_win32_handlers[i].user_data = user_data;
+            return;
+        }
+    }
 }
 
 // Executes a shell command completely silently with zero console window popups

@@ -118,11 +118,14 @@ void sph_var_dump(void* val_ptr);
 
 // Exception Unwinding & Frame Management
 typedef struct sph_exception_frame {
-    char env[256];
+    char env[320];
     void* caught_exception;
     struct sph_exception_frame* prev;
 } sph_exception_frame;
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((returns_twice))
+#endif
 int sph_setjmp(void* env);
 void sph_longjmp(void* env, int val);
 void sph_exception_push_frame(sph_exception_frame* frame);

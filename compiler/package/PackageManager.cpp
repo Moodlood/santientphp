@@ -171,8 +171,9 @@ bool PackageManager::createProject(const std::string& projectName,
                 file << "<?php\n"
                      << "import \"std/gui.sph\";\n\n"
                      << "fn main(): i32 {\n"
-                     << "    let win = new Window(\"" << projectName << "\", 800, 600);\n"
-                     << "    win.show();\n"
+                     << "    let win = window_create(\"" << projectName << "\", 800, 600);\n"
+                     << "    window_show(win);\n"
+                     << "    window_destroy(win);\n"
                      << "    return 0;\n"
                      << "}\n";
                 break;
@@ -344,19 +345,23 @@ bool PackageManager::generateLockfile(const std::filesystem::path& projectDir,
         if (!dep.path.empty()) {
             pkg.source = "path:" + dep.path;
             std::filesystem::path depDir = projectDir / dep.path;
-            if (std::filesystem::exists(depDir)) {
-                pkg.checksum = Lockfile::computeDirSha256(depDir);
-            } else {
-                pkg.checksum = Lockfile::computeSha256(dep.name + "@" + dep.path);
+            if (!isSafeRelativeSubpath(projectDir, depDir) || !std::filesystem::exists(depDir)) {
+                errorMsg = "Cannot lock path dependency '" + dep.name + "': directory not found or unsafe (" + dep.path + ")";
+                return false;
+            }
+            pkg.checksum = Lockfile::computeDirSha256(depDir);
+            if (!isHexString(pkg.checksum, 64)) {
+                errorMsg = "Failed to compute SHA-256 checksum for path dependency '" + dep.name + "'";
+                return false;
             }
         } else if (!dep.gitUrl.empty()) {
             pkg.source = "git:" + dep.gitUrl;
             pkg.commit = resolveGitHeadCommit(dep.gitUrl);
-            if (!pkg.commit.empty()) {
-                pkg.checksum = Lockfile::computeSha256(dep.name + "@" + dep.gitUrl + "#" + pkg.commit);
-            } else {
-                pkg.checksum = Lockfile::computeSha256(dep.name + "@" + dep.gitUrl);
+            if (pkg.commit.empty()) {
+                errorMsg = "Failed to resolve Git HEAD commit for dependency '" + dep.name + "' (" + dep.gitUrl + ")";
+                return false;
             }
+            pkg.checksum = Lockfile::computeSha256(dep.name + "@" + dep.gitUrl + "#" + pkg.commit);
         } else {
             pkg.source = "registry:" + dep.name;
             pkg.checksum = Lockfile::computeSha256(dep.name + "@" + pkg.version);
@@ -395,11 +400,23 @@ bool PackageManager::verifyLockfile(const std::filesystem::path& projectDir,
     }
 
     auto manifest = Manifest::fromFile((projectDir / "sph.toml").string());
+    if (manifest) {
+        for (const auto& dep : manifest->dependencies) {
+            if (!lockfile->findPackage(dep.name)) {
+                errorMsg = "Lockfile missing declared dependency '" + dep.name + "' from sph.toml";
+                return false;
+            }
+        }
+    }
 
     for (size_t i = 0; i < lockfile->packages.size(); ++i) {
         const auto& pkg = lockfile->packages[i];
         if (!isValidProjectName(pkg.name)) {
             errorMsg = "Invalid package name in lockfile: '" + pkg.name + "'";
+            return false;
+        }
+        if (!isHexString(pkg.checksum, 64)) {
+            errorMsg = "Invalid or missing SHA-256 checksum in lockfile for '" + pkg.name + "'";
             return false;
         }
         for (size_t j = 0; j < i; ++j) {
@@ -453,11 +470,15 @@ bool PackageManager::verifyLockfile(const std::filesystem::path& projectDir,
                 return false;
             }
             std::string currentChecksum = Lockfile::computeDirSha256(depDir);
-            if (!pkg.checksum.empty() && currentChecksum != pkg.checksum) {
+            if (currentChecksum != pkg.checksum) {
                 errorMsg = "Integrity check failed for package '" + pkg.name + "': checksum mismatch";
                 return false;
             }
-        } else if (pkg.source.rfind("git:", 0) == 0 && !pkg.commit.empty()) {
+        } else if (pkg.source.rfind("git:", 0) == 0) {
+            if (pkg.commit.empty() || !isHexCommitHash(pkg.commit)) {
+                errorMsg = "Missing or invalid pinned commit SHA for git package '" + pkg.name + "'";
+                return false;
+            }
             std::filesystem::path checkoutDir = projectDir / ".sph_deps" / pkg.name;
             if (!isSafeRelativeSubpath(projectDir / ".sph_deps", checkoutDir)) {
                 errorMsg = "Unsafe dependency checkout path for '" + pkg.name + "'";
@@ -510,7 +531,7 @@ std::string PackageManager::resolveGitHeadCommit(const std::string& gitUrl) {
         opts.captureStdout = true;
         opts.redirectStderrToNull = true;
         opts.envOverrides = {{"GIT_TERMINAL_PROMPT", "0"}};
-        std::string line = Process::runCaptureFirstLine("git", {"ls-remote", gitUrl, "HEAD"}, opts);
+        std::string line = Process::runCaptureFirstLine("git", {"ls-remote", "--", gitUrl, "HEAD"}, opts);
         size_t tab = line.find('\t');
         if (tab != std::string::npos) {
             std::string sha = line.substr(0, tab);
@@ -553,7 +574,7 @@ bool PackageManager::restoreDependencies(const std::filesystem::path& projectDir
                 return false;
             }
             if (!std::filesystem::exists(target / ".git")) {
-                auto cloneRes = Process::run("git", {"clone", "--quiet", url, target.string()});
+                auto cloneRes = Process::run("git", {"clone", "--quiet", "--", url, target.string()});
                 if (!cloneRes.started || cloneRes.exitCode != 0) {
                     errorMsg = "Failed to clone git dependency '" + pkg.name + "' from " + url;
                     return false;

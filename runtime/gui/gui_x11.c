@@ -447,6 +447,22 @@ void sph_gui_window_destroy(void* hwnd) {
     SphX11Widget* w = (SphX11Widget*)hwnd;
     if (!w) return;
     w->open = 0;
+
+    // Collect child widgets owned by this window first so no dangling parent pointers remain
+    SphX11Widget* children[SPH_X11_MAX_WIDGETS];
+    int32_t child_count = 0;
+    pthread_mutex_lock(&g_x11_lock);
+    for (int32_t i = 0; i < g_x11_widget_count; ++i) {
+        SphX11Widget* cur = g_x11_widgets[i];
+        if (cur && cur != w && cur->parent == w) {
+            children[child_count++] = cur;
+        }
+    }
+    pthread_mutex_unlock(&g_x11_lock);
+    for (int32_t i = 0; i < child_count; ++i) {
+        sph_gui_window_destroy(children[i]);
+    }
+
     sph_x11_unregister_widget(w);
 #if defined(SPH_HAS_X11)
     if (g_x11_dpy) {

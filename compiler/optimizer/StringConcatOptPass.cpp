@@ -100,15 +100,33 @@ bool StringConcatOptPass::runOnFunction(IRFunction& fn) {
                 const auto* phi = static_cast<const PhiInst*>(lhsPtr);
                 if (phi->getParent() != loop.header) continue;
 
-                // Verify phi receives concatCall from inside the loop and is not aliased elsewhere in loop
+                // Reject self-append (`s = s . s`) where suffix pointer aliases phi
+                const IRValue* rhsPtr = concatCall->getArgs()[2].get();
+                if (rhsPtr == phi || rhsPtr == lhsPtr) continue;
+
+                // Verify phi receives concatCall from inside the loop and pre-loop value is not aliased
                 bool feedsBackFromThisConcat = false;
+                bool unsafePreLoopAlias = false;
                 for (const auto& [inBb, inVal] : phi->getIncoming()) {
-                    if (inBb && loop.blocks.count(inBb) && inVal.get() == concatCall) {
-                        feedsBackFromThisConcat = true;
-                        break;
+                    if (!inBb) continue;
+                    if (loop.blocks.count(inBb)) {
+                        if (inVal.get() == concatCall) {
+                            feedsBackFromThisConcat = true;
+                        }
+                    } else if (inVal && !inVal->isConstant()) {
+                        // Ensure pre-loop incoming value has no other uses (except len extraction in preheader/header)
+                        for (const IRInstruction* preUser : fn.getUsers(inVal.get())) {
+                            if (!preUser || preUser == phi) continue;
+                            if (preUser->getOpcode() == IROpcode::Call) {
+                                const auto& pc = static_cast<const CallInst&>(*preUser);
+                                if (pc.getCallee() == "sph_string_len") continue;
+                            }
+                            unsafePreLoopAlias = true;
+                            break;
+                        }
                     }
                 }
-                if (!feedsBackFromThisConcat) continue;
+                if (!feedsBackFromThisConcat || unsafePreLoopAlias) continue;
 
                 // Ensure phi pointer has no users inside the loop other than concatCall itself
                 // (users outside the loop run after loop exit, or phi's len/exit phi uses len separately)
@@ -191,8 +209,23 @@ bool StringConcatOptPass::runOnFunction(IRFunction& fn) {
                 std::vector<std::shared_ptr<IRInstruction>> replacement;
                 auto ptrsAlloca = std::make_shared<AllocaInst>(ptrArrTy, tailCall->getName() + ".parts");
                 auto lensAlloca = std::make_shared<AllocaInst>(lenArrTy, tailCall->getName() + ".lens");
-                replacement.push_back(ptrsAlloca);
-                replacement.push_back(lensAlloca);
+
+                IRBasicBlock* entryBb = fn.getEntryBlock();
+                if (entryBb && entryBb != bb.get()) {
+                    ptrsAlloca->setParent(entryBb);
+                    lensAlloca->setParent(entryBb);
+                    auto& entryInsts = entryBb->getInstructions();
+                    size_t insPos = 0;
+                    while (insPos < entryInsts.size() && entryInsts[insPos] &&
+                           entryInsts[insPos]->getOpcode() == IROpcode::Alloca) {
+                        ++insPos;
+                    }
+                    entryBb->insertInstruction(insPos, ptrsAlloca);
+                    entryBb->insertInstruction(insPos + 1, lensAlloca);
+                } else {
+                    replacement.push_back(ptrsAlloca);
+                    replacement.push_back(lensAlloca);
+                }
 
                 for (size_t k = 0; k < n; ++k) {
                     auto idxC = ConstantInt::get(static_cast<int64_t>(k), Type::getI64());

@@ -41,4 +41,3 @@ fn cancel_token_is_cancelled(token: *u8): bool {
 fn cancel_token_destroy(token: *u8): void {
     sph_cancel_token_destroy(token);
 }
-

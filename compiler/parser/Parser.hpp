@@ -7,6 +7,7 @@
 #include "compiler/lexer/Lexer.hpp"
 #include "compiler/lexer/Token.hpp"
 #include "compiler/source/SourceManager.hpp"
+#include <filesystem>
 #include <memory>
 #include <unordered_set>
 #include <vector>
@@ -16,7 +17,8 @@ namespace sph {
 class Parser {
 public:
     Parser(uint32_t fileId, SourceManager& sourceManager, DiagnosticEmitter* diagnostics = nullptr,
-           std::shared_ptr<std::unordered_set<std::string>> visitedFiles = nullptr);
+           std::shared_ptr<std::unordered_set<std::string>> visitedFiles = nullptr,
+           std::vector<std::filesystem::path> extraIncludePaths = {});
 
     std::unique_ptr<ProgramAST> parseProgram();
 
@@ -88,6 +90,7 @@ private:
     SourceManager& m_sourceManager;
     DiagnosticEmitter* m_diagnostics;
     std::shared_ptr<std::unordered_set<std::string>> m_visitedFiles;
+    std::vector<std::filesystem::path> m_extraIncludePaths;
     std::vector<Token> m_tokens;
     size_t m_current = 0;
     bool m_allowAs = true;

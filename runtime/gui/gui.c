@@ -39,12 +39,20 @@ static volatile int32_t g_gui_running = 1;
 
 #if defined(_WIN32)
 static CRITICAL_SECTION g_dispatch_cs;
-static int g_dispatch_cs_init = 0;
+static volatile int g_dispatch_cs_state = 0;
 
 static void ensure_dispatch_cs(void) {
-    if (!g_dispatch_cs_init) {
-        InitializeCriticalSection(&g_dispatch_cs);
-        g_dispatch_cs_init = 1;
+    if (__atomic_load_n(&g_dispatch_cs_state, __ATOMIC_ACQUIRE) != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_dispatch_cs_state, &expected, 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            InitializeCriticalSection(&g_dispatch_cs);
+            __atomic_store_n(&g_dispatch_cs_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&g_dispatch_cs_state, __ATOMIC_ACQUIRE) != 2) {
+                Sleep(0);
+            }
+        }
     }
 }
 #elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)

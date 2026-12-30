@@ -122,6 +122,8 @@ private:
     int32_t m_tcoScratchOffset = 0;
     bool m_debugInfo = false;
     bool m_emittedAnyLoc = false;
+    size_t m_condEdgeCounter = 0;
+    size_t m_castLabelCounter = 0;
     SourceLocation m_lastEmittedLoc;
     std::vector<DebugFunctionInfo> m_debugFunctions;
 };

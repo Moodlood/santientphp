@@ -4,7 +4,7 @@
 ; Recommended settings for active local software development.
 
 [santientphp]
-version = "0.3.4"
+version = "0.3.5"
 default_target = "host"
 default_optimization = "0"
 color_diagnostics = On
@@ -23,6 +23,7 @@ thread_safety = On
 [subsystems]
 winhttp_enabled = On
 winsqlite3_enabled = On
+allow_url_fopen = Off
 
 [debug]
 debug_symbols = On

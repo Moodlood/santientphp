@@ -184,6 +184,8 @@ add_library(sphc_core STATIC
     compiler/source/SourceLocation.hpp
     compiler/source/SourceManager.hpp
     compiler/source/SourceManager.cpp
+    compiler/source/ImportResolver.hpp
+    compiler/source/ImportResolver.cpp
     compiler/diagnostics/Diagnostic.hpp
     compiler/diagnostics/Diagnostic.cpp
     compiler/diagnostics/DiagnosticEmitter.hpp
@@ -441,6 +443,7 @@ add_executable(sph_tests
     tests/runtime/test_allocator_v032.cpp
     tests/runtime/test_allocator_v033.cpp
     tests/runtime/test_config_memlimit_v034.cpp
+    tests/runtime/test_hardening_v035.cpp
     tests/security/test_process_and_net_security.cpp
     tests/security/test_security_adversarial_v032.cpp
     tests/security/test_security_v033.cpp

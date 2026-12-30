@@ -209,9 +209,19 @@ std::optional<IniConfig> IniConfig::parseString(std::string_view content, std::s
                     }
                     cfg.defaultOptimization = *opt;
                 } else if (key == "color_diagnostics") {
-                    if (auto b = parseBool(val)) cfg.colorDiagnostics = *b;
+                    auto b = parseBool(val);
+                    if (!b) {
+                        if (outError) *outError = "sph.ini:" + std::to_string(lineNo) + ": invalid boolean '" + val + "' for color_diagnostics";
+                        return std::nullopt;
+                    }
+                    cfg.colorDiagnostics = *b;
                 } else if (key == "show_source_context") {
-                    if (auto b = parseBool(val)) cfg.showSourceContext = *b;
+                    auto b = parseBool(val);
+                    if (!b) {
+                        if (outError) *outError = "sph.ini:" + std::to_string(lineNo) + ": invalid boolean '" + val + "' for show_source_context";
+                        return std::nullopt;
+                    }
+                    cfg.showSourceContext = *b;
                 } else if (key == "runtime_path") {
                     if (!val.empty()) cfg.runtimePath = val;
                 } else if (key == "include_path") {
@@ -254,11 +264,49 @@ std::optional<IniConfig> IniConfig::parseString(std::string_view content, std::s
                     }
                     cfg.memoryLimitBytes = *lim;
                 } else if (key == "thread_safety") {
-                    if (auto b = parseBool(val)) cfg.threadSafety = *b;
+                    auto b = parseBool(val);
+                    if (!b) {
+                        if (outError) *outError = "sph.ini:" + std::to_string(lineNo) + ": invalid boolean '" + val + "' for thread_safety";
+                        return std::nullopt;
+                    }
+                    cfg.threadSafety = *b;
                 } else if (key == "debug_symbols") {
-                    if (auto b = parseBool(val)) cfg.debugSymbols = *b;
+                    auto b = parseBool(val);
+                    if (!b) {
+                        if (outError) *outError = "sph.ini:" + std::to_string(lineNo) + ": invalid boolean '" + val + "' for debug_symbols";
+                        return std::nullopt;
+                    }
+                    cfg.debugSymbols = *b;
                 } else if (key == "verbose_codegen") {
-                    if (auto b = parseBool(val)) cfg.verboseCodegen = *b;
+                    auto b = parseBool(val);
+                    if (!b) {
+                        if (outError) *outError = "sph.ini:" + std::to_string(lineNo) + ": invalid boolean '" + val + "' for verbose_codegen";
+                        return std::nullopt;
+                    }
+                    cfg.verboseCodegen = *b;
+                } else if (key == "allow_url_fopen") {
+                    auto b = parseBool(val);
+                    if (!b) {
+                        if (outError) *outError = "sph.ini:" + std::to_string(lineNo) + ": invalid boolean '" + val + "' for allow_url_fopen";
+                        return std::nullopt;
+                    }
+                    cfg.allowUrlFopen = *b;
+                } else if (key == "runtime_source") {
+                    cfg.runtimeSource = val;
+                } else if (key == "winhttp_enabled") {
+                    auto b = parseBool(val);
+                    if (!b) {
+                        if (outError) *outError = "sph.ini:" + std::to_string(lineNo) + ": invalid boolean '" + val + "' for winhttp_enabled";
+                        return std::nullopt;
+                    }
+                    cfg.winhttpEnabled = *b;
+                } else if (key == "winsqlite3_enabled") {
+                    auto b = parseBool(val);
+                    if (!b) {
+                        if (outError) *outError = "sph.ini:" + std::to_string(lineNo) + ": invalid boolean '" + val + "' for winsqlite3_enabled";
+                        return std::nullopt;
+                    }
+                    cfg.winsqlite3Enabled = *b;
                 }
                 (void)section;
             }
@@ -314,6 +362,9 @@ std::optional<std::filesystem::path> IniConfig::discoverDefaultPath(const std::f
             candidates.push_back(std::filesystem::path(sphHome) / "sph.ini");
         }
     }
+#if !defined(_WIN32)
+    candidates.emplace_back("/etc/santientphp/sph.ini");
+#endif
 
     for (const auto& cand : candidates) {
         if (!cand.empty() && std::filesystem::exists(cand, ec) && std::filesystem::is_regular_file(cand, ec)) {

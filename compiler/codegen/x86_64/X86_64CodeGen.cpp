@@ -527,6 +527,8 @@ std::string X86_64CodeGen::getLabel(const IRBasicBlock& bb, const IRFunction& fn
 void X86_64CodeGen::generate(const IRModule& module) {
     m_out << ".intel_syntax noprefix\n";
     m_emittedAnyLoc = false;
+    m_condEdgeCounter = 0;
+    m_castLabelCounter = 0;
     m_debugFunctions.clear();
     m_lastEmittedLoc = SourceLocation{};
 
@@ -1396,19 +1398,15 @@ void X86_64CodeGen::generateBasicBlock(const IRBasicBlock& bb, const IRFunction&
                     const auto& binInst = static_cast<const BinaryInst&>(*insts[i]);
 
                     if (binInst.getLhs()->getType()->isFloatingPoint()) {
-                        loadValueToReg(*binInst.getLhs(), "rax");
-                        loadValueToReg(*binInst.getRhs(), "rcx");
+                        loadFloatToXmm(*binInst.getLhs(), "xmm0");
+                        loadFloatToXmm(*binInst.getRhs(), "xmm1");
                         if (binInst.getLhs()->getType()->isF32()) {
-                            *m_pOut << "  movd xmm0, eax\n";
-                            *m_pOut << "  movd xmm1, ecx\n";
                             if (op == IROpcode::Less || op == IROpcode::LessEqual) {
                                 *m_pOut << "  ucomiss xmm1, xmm0\n";
                             } else {
                                 *m_pOut << "  ucomiss xmm0, xmm1\n";
                             }
                         } else {
-                            *m_pOut << "  movq xmm0, rax\n";
-                            *m_pOut << "  movq xmm1, rcx\n";
                             if (op == IROpcode::Less || op == IROpcode::LessEqual) {
                                 *m_pOut << "  ucomisd xmm1, xmm0\n";
                             } else {
@@ -1449,7 +1447,8 @@ void X86_64CodeGen::generateBasicBlock(const IRBasicBlock& bb, const IRFunction&
                         }
 
                         const auto& lhsTy = lhs->getType();
-                        bool cmp32 = (lhsTy->isI32() || lhsTy->isU32() || lhsTy->isEnum() ||
+                        bool isUnsignedCmp = lhsTy && (lhsTy->isUnsignedInteger() || lhsTy->isPointer() || lhsTy->isBoolean());
+                        bool cmp32 = lhsTy && (lhsTy->isI32() || lhsTy->isU32() || lhsTy->isEnum() ||
                                       lhsTy->isU8() || lhsTy->isU16() || lhsTy->isBoolean());
                         if (cmp32) {
                             if (lhsTy->isU8() || lhsTy->isBoolean() || lhsTy->isU16()) {
@@ -1481,7 +1480,18 @@ void X86_64CodeGen::generateBasicBlock(const IRBasicBlock& bb, const IRFunction&
                             }
                         }
 
-                        auto invertCc = [](IROpcode c) {
+                        auto invertCc = [isUnsignedCmp](IROpcode c) {
+                            if (isUnsignedCmp) {
+                                switch (c) {
+                                    case IROpcode::Equal:        return "jne";
+                                    case IROpcode::NotEqual:     return "je";
+                                    case IROpcode::Less:         return "jae";
+                                    case IROpcode::LessEqual:    return "ja";
+                                    case IROpcode::Greater:      return "jbe";
+                                    case IROpcode::GreaterEqual: return "jb";
+                                    default:                     return "je";
+                                }
+                            }
                             switch (c) {
                                 case IROpcode::Equal:        return "jne";
                                 case IROpcode::NotEqual:     return "je";
@@ -1492,7 +1502,18 @@ void X86_64CodeGen::generateBasicBlock(const IRBasicBlock& bb, const IRFunction&
                                 default:                     return "je";
                             }
                         };
-                        auto directCc = [](IROpcode c) {
+                        auto directCc = [isUnsignedCmp](IROpcode c) {
+                            if (isUnsignedCmp) {
+                                switch (c) {
+                                    case IROpcode::Equal:        return "je";
+                                    case IROpcode::NotEqual:     return "jne";
+                                    case IROpcode::Less:         return "jb";
+                                    case IROpcode::LessEqual:    return "jbe";
+                                    case IROpcode::Greater:      return "ja";
+                                    case IROpcode::GreaterEqual: return "jae";
+                                    default:                     return "jne";
+                                }
+                            }
                             switch (c) {
                                 case IROpcode::Equal:        return "je";
                                 case IROpcode::NotEqual:     return "jne";
@@ -2308,14 +2329,35 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                     m_out << "  imul rax, rcx\n";
                     break;
                 case IROpcode::Div:
-                    m_out << "  cqo\n";
-                    m_out << "  idiv rcx\n";
+                case IROpcode::Mod: {
+                    const auto& divTy = binInst.getType();
+                    bool isUnsignedDiv = divTy && divTy->isUnsignedInteger();
+                    if (isUnsignedDiv) {
+                        if (divTy->isU8()) {
+                            m_out << "  and eax, 255\n";
+                            m_out << "  and ecx, 255\n";
+                        } else if (divTy->isU16()) {
+                            m_out << "  and eax, 65535\n";
+                            m_out << "  and ecx, 65535\n";
+                        } else if (divTy->isU32()) {
+                            m_out << "  mov eax, eax\n";
+                            m_out << "  mov ecx, ecx\n";
+                        }
+                        m_out << "  xor edx, edx\n";
+                        m_out << "  div rcx\n";
+                    } else {
+                        if (divTy && (divTy->isI32() || divTy->isEnum())) {
+                            m_out << "  movsxd rax, eax\n";
+                            m_out << "  movsxd rcx, ecx\n";
+                        }
+                        m_out << "  cqo\n";
+                        m_out << "  idiv rcx\n";
+                    }
+                    if (binInst.getOpcode() == IROpcode::Mod) {
+                        m_out << "  mov rax, rdx\n";
+                    }
                     break;
-                case IROpcode::Mod:
-                    m_out << "  cqo\n";
-                    m_out << "  idiv rcx\n";
-                    m_out << "  mov rax, rdx\n";
-                    break;
+                }
                 default:
                     break;
             }
@@ -2411,15 +2453,28 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                         m_out << "  cmp " << lhsOp << ", rcx\n";
                     }
                 }
+                bool isUnsignedCmp = lhsTy && (lhsTy->isUnsignedInteger() || lhsTy->isPointer() || lhsTy->isBoolean());
                 std::string setInst;
-                switch (binInst.getOpcode()) {
-                    case IROpcode::Equal:        setInst = "sete"; break;
-                    case IROpcode::NotEqual:     setInst = "setne"; break;
-                    case IROpcode::Less:         setInst = "setl"; break;
-                    case IROpcode::LessEqual:    setInst = "setle"; break;
-                    case IROpcode::Greater:      setInst = "setg"; break;
-                    case IROpcode::GreaterEqual: setInst = "setge"; break;
-                    default:                     setInst = "sete"; break;
+                if (isUnsignedCmp) {
+                    switch (binInst.getOpcode()) {
+                        case IROpcode::Equal:        setInst = "sete"; break;
+                        case IROpcode::NotEqual:     setInst = "setne"; break;
+                        case IROpcode::Less:         setInst = "setb"; break;
+                        case IROpcode::LessEqual:    setInst = "setbe"; break;
+                        case IROpcode::Greater:      setInst = "seta"; break;
+                        case IROpcode::GreaterEqual: setInst = "setae"; break;
+                        default:                     setInst = "sete"; break;
+                    }
+                } else {
+                    switch (binInst.getOpcode()) {
+                        case IROpcode::Equal:        setInst = "sete"; break;
+                        case IROpcode::NotEqual:     setInst = "setne"; break;
+                        case IROpcode::Less:         setInst = "setl"; break;
+                        case IROpcode::LessEqual:    setInst = "setle"; break;
+                        case IROpcode::Greater:      setInst = "setg"; break;
+                        case IROpcode::GreaterEqual: setInst = "setge"; break;
+                        default:                     setInst = "sete"; break;
+                    }
                 }
                 m_out << "  " << setInst << " al\n";
             }
@@ -2455,7 +2510,7 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
         case IROpcode::ShiftRight: {
             const auto& binInst = static_cast<const BinaryInst&>(inst);
             const auto& ty = binInst.getType();
-            bool isUnsigned = ty && (ty->isU8() || ty->isU16() || ty->isU32() || ty->isU64() || ty->isBoolean());
+            bool isUnsigned = ty && (ty->isUnsignedInteger() || ty->isBoolean());
             bool isSub32 = ty && (ty->isU8() || ty->isU16() || ty->isU32());
             int64_t shiftImm = 0;
             if (isImm32Value(binInst.getRhs().get(), shiftImm) && shiftImm >= 0 && shiftImm < 64) {
@@ -2545,31 +2600,111 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                 m_out << "  cvtss2sd xmm0, xmm0\n";
                 m_out << "  movq rax, xmm0\n";
             } else if (srcTy->isInteger() && dstTy->isF32()) {
-                if (srcTy->isU8() || srcTy->isU16()) {
-                    m_out << (srcTy->isU8() ? "  movzx eax, al\n" : "  movzx eax, ax\n");
+                if (srcTy->isU8()) {
+                    m_out << "  movzx eax, al\n";
+                    m_out << "  cvtsi2ss xmm0, rax\n";
+                } else if (srcTy->isU16()) {
+                    m_out << "  movzx eax, ax\n";
+                    m_out << "  cvtsi2ss xmm0, rax\n";
+                } else if (srcTy->isU32()) {
+                    m_out << "  mov eax, eax\n";
+                    m_out << "  cvtsi2ss xmm0, rax\n";
+                } else if (srcTy->isI32()) {
+                    m_out << "  movsxd rax, eax\n";
+                    m_out << "  cvtsi2ss xmm0, rax\n";
+                } else if (srcTy->isU64() || srcTy->isUsize()) {
+                    std::string tag = std::to_string(m_castLabelCounter++);
+                    m_out << "  test rax, rax\n";
+                    m_out << "  js .Lcast_u64_hi_" << tag << "\n";
+                    m_out << "  cvtsi2ss xmm0, rax\n";
+                    m_out << "  jmp .Lcast_u64_done_" << tag << "\n";
+                    m_out << ".Lcast_u64_hi_" << tag << ":\n";
+                    m_out << "  mov rdx, rax\n";
+                    m_out << "  shr rdx, 1\n";
+                    m_out << "  and eax, 1\n";
+                    m_out << "  or rdx, rax\n";
+                    m_out << "  cvtsi2ss xmm0, rdx\n";
+                    m_out << "  addss xmm0, xmm0\n";
+                    m_out << ".Lcast_u64_done_" << tag << ":\n";
+                } else {
+                    m_out << "  cvtsi2ss xmm0, rax\n";
                 }
-                m_out << "  cvtsi2ss xmm0, eax\n";
                 m_out << "  movd eax, xmm0\n";
             } else if (srcTy->isInteger() && dstTy->isF64()) {
-                if (srcTy->isI32()) m_out << "  movsxd rax, eax\n";
-                else if (srcTy->isU32()) m_out << "  mov eax, eax\n";
-                else if (srcTy->isU16()) m_out << "  movzx rax, ax\n";
-                else if (srcTy->isU8()) m_out << "  movzx rax, al\n";
-                m_out << "  cvtsi2sd xmm0, rax\n";
+                if (srcTy->isI32()) {
+                    m_out << "  movsxd rax, eax\n";
+                    m_out << "  cvtsi2sd xmm0, rax\n";
+                } else if (srcTy->isU32()) {
+                    m_out << "  mov eax, eax\n";
+                    m_out << "  cvtsi2sd xmm0, rax\n";
+                } else if (srcTy->isU16()) {
+                    m_out << "  movzx rax, ax\n";
+                    m_out << "  cvtsi2sd xmm0, rax\n";
+                } else if (srcTy->isU8()) {
+                    m_out << "  movzx rax, al\n";
+                    m_out << "  cvtsi2sd xmm0, rax\n";
+                } else if (srcTy->isU64() || srcTy->isUsize()) {
+                    std::string tag = std::to_string(m_castLabelCounter++);
+                    m_out << "  test rax, rax\n";
+                    m_out << "  js .Lcast_u64_hi_" << tag << "\n";
+                    m_out << "  cvtsi2sd xmm0, rax\n";
+                    m_out << "  jmp .Lcast_u64_done_" << tag << "\n";
+                    m_out << ".Lcast_u64_hi_" << tag << ":\n";
+                    m_out << "  mov rdx, rax\n";
+                    m_out << "  shr rdx, 1\n";
+                    m_out << "  and eax, 1\n";
+                    m_out << "  or rdx, rax\n";
+                    m_out << "  cvtsi2sd xmm0, rdx\n";
+                    m_out << "  addsd xmm0, xmm0\n";
+                    m_out << ".Lcast_u64_done_" << tag << ":\n";
+                } else {
+                    m_out << "  cvtsi2sd xmm0, rax\n";
+                }
                 m_out << "  movq rax, xmm0\n";
             } else if (srcTy->isF32() && dstTy->isInteger()) {
                 m_out << "  movd xmm0, eax\n";
-                m_out << "  cvttss2si eax, xmm0\n";
-                if (dstTy->isU8()) m_out << "  movzx rax, al\n";
-                else if (dstTy->isU16()) m_out << "  movzx rax, ax\n";
-                else if (dstTy->isI32()) m_out << "  movsxd rax, eax\n";
+                if (dstTy->isU64() || dstTy->isUsize()) {
+                    std::string tag = std::to_string(m_castLabelCounter++);
+                    m_out << "  mov rcx, 0x5F000000\n"; // 2^63 as IEEE754 float32
+                    m_out << "  movd xmm1, ecx\n";
+                    m_out << "  ucomiss xmm0, xmm1\n";
+                    m_out << "  jae .Lcast_f32_hi_" << tag << "\n";
+                    m_out << "  cvttss2si rax, xmm0\n";
+                    m_out << "  jmp .Lcast_f32_done_" << tag << "\n";
+                    m_out << ".Lcast_f32_hi_" << tag << ":\n";
+                    m_out << "  subss xmm0, xmm1\n";
+                    m_out << "  cvttss2si rax, xmm0\n";
+                    m_out << "  bts rax, 63\n";
+                    m_out << ".Lcast_f32_done_" << tag << ":\n";
+                } else {
+                    m_out << "  cvttss2si rax, xmm0\n";
+                    if (dstTy->isU8()) m_out << "  movzx rax, al\n";
+                    else if (dstTy->isU16()) m_out << "  movzx rax, ax\n";
+                    else if (dstTy->isU32()) m_out << "  mov eax, eax\n";
+                    else if (dstTy->isI32()) m_out << "  movsxd rax, eax\n";
+                }
             } else if (srcTy->isF64() && dstTy->isInteger()) {
                 m_out << "  movq xmm0, rax\n";
-                m_out << "  cvttsd2si rax, xmm0\n";
-                if (dstTy->isU8()) m_out << "  movzx rax, al\n";
-                else if (dstTy->isU16()) m_out << "  movzx rax, ax\n";
-                else if (dstTy->isI32()) m_out << "  movsxd rax, eax\n";
-                else if (dstTy->isU32()) m_out << "  mov eax, eax\n";
+                if (dstTy->isU64() || dstTy->isUsize()) {
+                    std::string tag = std::to_string(m_castLabelCounter++);
+                    m_out << "  mov rcx, 0x43E0000000000000\n"; // 2^63 as IEEE754 float64
+                    m_out << "  movq xmm1, rcx\n";
+                    m_out << "  ucomisd xmm0, xmm1\n";
+                    m_out << "  jae .Lcast_f64_hi_" << tag << "\n";
+                    m_out << "  cvttsd2si rax, xmm0\n";
+                    m_out << "  jmp .Lcast_f64_done_" << tag << "\n";
+                    m_out << ".Lcast_f64_hi_" << tag << ":\n";
+                    m_out << "  subsd xmm0, xmm1\n";
+                    m_out << "  cvttsd2si rax, xmm0\n";
+                    m_out << "  bts rax, 63\n";
+                    m_out << ".Lcast_f64_done_" << tag << ":\n";
+                } else {
+                    m_out << "  cvttsd2si rax, xmm0\n";
+                    if (dstTy->isU8()) m_out << "  movzx rax, al\n";
+                    else if (dstTy->isU16()) m_out << "  movzx rax, ax\n";
+                    else if (dstTy->isI32()) m_out << "  movsxd rax, eax\n";
+                    else if (dstTy->isU32()) m_out << "  mov eax, eax\n";
+                }
             } else if (dstTy->isU8()) {
                 m_out << "  movzx rax, al\n";
             } else if (dstTy->isU16()) {
@@ -2579,6 +2714,11 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
             } else if (dstTy->isI32()) {
                 m_out << "  movsxd rax, eax\n";
             } else if (dstTy->isBoolean() && !srcTy->isBoolean()) {
+                if (srcTy->isF32()) {
+                    m_out << "  shl eax, 1\n";
+                } else if (srcTy->isF64()) {
+                    m_out << "  shl rax, 1\n";
+                }
                 m_out << "  test rax, rax\n";
                 m_out << "  setne al\n";
                 m_out << "  movzx rax, al\n";
@@ -2650,8 +2790,7 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                     }
                 }
             } else {
-                static size_t condEdgeCounter = 0;
-                std::string falseEdge = ".L_edge_f_" + std::to_string(condEdgeCounter++);
+                std::string falseEdge = ".L_edge_f_" + std::to_string(m_condEdgeCounter++);
                 m_out << "  je " << falseEdge << "\n";
                 if (condBr.getTrueTarget()) {
                     emitParallelPhiCopies(*condBr.getTrueTarget(), *inst.getParent());
@@ -2756,7 +2895,7 @@ void X86_64CodeGen::generateInstruction(const IRInstruction& inst, const IRFunct
                     else if (argType->isI32x4()) callee = "sph_println_i32x4";
                     else if (argType->isF64x2()) callee = "sph_println_f64x2";
                     else if (argType->isI64x2()) callee = "sph_println_i64x2";
-                    else if (argType->isI64()) callee = "sph_println_i64";
+                    else if (argType->isI64() || argType->isU64() || argType->isUsize()) callee = "sph_println_i64";
                     else if (argType->isF32()) callee = "sph_println_f32";
                     else if (argType->isFloatingPoint()) callee = "sph_println_f64";
                     else if (argType->isBoolean()) callee = "sph_println_bool";
@@ -3000,27 +3139,52 @@ bool X86_64CodeGen::tryEmitShrinkWrappedEntry(const IRFunction& fn,
         else m_out << "  cmp " << lhsReg << ", " << rhsImm << "\n";
     }
 
+    bool isUnsignedCmp = lhsTy && (lhsTy->isUnsignedInteger() || lhsTy->isPointer() || lhsTy->isBoolean());
     // Jump to slow prologue if condition does NOT select earlyBb
     std::string jumpToSlow;
     if (earlyOnTrue) {
-        switch (cmpOp) {
-            case IROpcode::Equal:        jumpToSlow = "jne"; break;
-            case IROpcode::NotEqual:     jumpToSlow = "je"; break;
-            case IROpcode::Less:         jumpToSlow = "jge"; break;
-            case IROpcode::LessEqual:    jumpToSlow = "jg"; break;
-            case IROpcode::Greater:      jumpToSlow = "jle"; break;
-            case IROpcode::GreaterEqual: jumpToSlow = "jl"; break;
-            default:                     jumpToSlow = "jne"; break;
+        if (isUnsignedCmp) {
+            switch (cmpOp) {
+                case IROpcode::Equal:        jumpToSlow = "jne"; break;
+                case IROpcode::NotEqual:     jumpToSlow = "je"; break;
+                case IROpcode::Less:         jumpToSlow = "jae"; break;
+                case IROpcode::LessEqual:    jumpToSlow = "ja"; break;
+                case IROpcode::Greater:      jumpToSlow = "jbe"; break;
+                case IROpcode::GreaterEqual: jumpToSlow = "jb"; break;
+                default:                     jumpToSlow = "jne"; break;
+            }
+        } else {
+            switch (cmpOp) {
+                case IROpcode::Equal:        jumpToSlow = "jne"; break;
+                case IROpcode::NotEqual:     jumpToSlow = "je"; break;
+                case IROpcode::Less:         jumpToSlow = "jge"; break;
+                case IROpcode::LessEqual:    jumpToSlow = "jg"; break;
+                case IROpcode::Greater:      jumpToSlow = "jle"; break;
+                case IROpcode::GreaterEqual: jumpToSlow = "jl"; break;
+                default:                     jumpToSlow = "jne"; break;
+            }
         }
     } else {
-        switch (cmpOp) {
-            case IROpcode::Equal:        jumpToSlow = "je"; break;
-            case IROpcode::NotEqual:     jumpToSlow = "jne"; break;
-            case IROpcode::Less:         jumpToSlow = "jl"; break;
-            case IROpcode::LessEqual:    jumpToSlow = "jle"; break;
-            case IROpcode::Greater:      jumpToSlow = "jg"; break;
-            case IROpcode::GreaterEqual: jumpToSlow = "jge"; break;
-            default:                     jumpToSlow = "je"; break;
+        if (isUnsignedCmp) {
+            switch (cmpOp) {
+                case IROpcode::Equal:        jumpToSlow = "je"; break;
+                case IROpcode::NotEqual:     jumpToSlow = "jne"; break;
+                case IROpcode::Less:         jumpToSlow = "jb"; break;
+                case IROpcode::LessEqual:    jumpToSlow = "jbe"; break;
+                case IROpcode::Greater:      jumpToSlow = "ja"; break;
+                case IROpcode::GreaterEqual: jumpToSlow = "jae"; break;
+                default:                     jumpToSlow = "je"; break;
+            }
+        } else {
+            switch (cmpOp) {
+                case IROpcode::Equal:        jumpToSlow = "je"; break;
+                case IROpcode::NotEqual:     jumpToSlow = "jne"; break;
+                case IROpcode::Less:         jumpToSlow = "jl"; break;
+                case IROpcode::LessEqual:    jumpToSlow = "jle"; break;
+                case IROpcode::Greater:      jumpToSlow = "jg"; break;
+                case IROpcode::GreaterEqual: jumpToSlow = "jge"; break;
+                default:                     jumpToSlow = "je"; break;
+            }
         }
     }
 

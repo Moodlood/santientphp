@@ -21,6 +21,7 @@ private:
     bool inlineFunctionCall(IRFunction& caller, size_t blockIdx, size_t instIdx, const IRFunction& callee);
 
     size_t m_maxInstructions;
+    size_t m_inlineCounter = 0;
 };
 
 } // namespace sph

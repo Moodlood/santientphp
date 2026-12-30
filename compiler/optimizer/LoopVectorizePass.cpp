@@ -198,8 +198,7 @@ bool LoopVectorizePass::runOnFunction(IRFunction& fn) {
                 !hasUsesOutsideLoop(addAccPtr, fn, loop) &&
                 !hasUsesOutsideLoop(addIvPtr, fn, loop) &&
                 (!mulInstPtr || !hasUsesOutsideLoop(mulInstPtr, fn, loop))) {
-                static size_t s_afId = 0;
-                const std::string afTag = ".af" + std::to_string(s_afId++);
+                const std::string afTag = ".af" + std::to_string(m_afId++);
                 auto intTy = ivPhi->getType();
                 auto zeroC = ConstantInt::get(0, intTy);
                 auto oneC = ConstantInt::get(1, intTy);
@@ -318,8 +317,7 @@ bool LoopVectorizePass::runOnFunction(IRFunction& fn) {
         // Avoid re-vectorizing already processed loops
         if (loop.header->isLoopUnrolled()) continue;
 
-        static size_t s_vecId = 0;
-        const std::string tag = ".v" + std::to_string(s_vecId++);
+        const std::string tag = ".v" + std::to_string(m_vecId++);
 
         // Overflow-safe SIMD vector pre-loop:
         //   preheader guards `limit >= lanes` -> vecSetup computes `vecBound = limit - lanes` -> vecHdr checks `vecIv <= vecBound`.

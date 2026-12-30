@@ -101,7 +101,7 @@ jobs:
           cp -r stdlib/* "dist/${DIST_NAME}/stdlib/"
           cp -r examples/* "dist/${DIST_NAME}/examples/"
           cp -r docs/* "dist/${DIST_NAME}/docs/"
-          cp sph.ini sph.ini-development sph.ini-production sph.toml LICENSE README.md "dist/${DIST_NAME}/"
+          cp VERSION sph.ini sph.ini-development sph.ini-production sph.toml LICENSE README.md "dist/${DIST_NAME}/"
           readelf -l "dist/${DIST_NAME}/bin/sphc" | grep -q "GNU_RELRO"
           ! readelf -l "dist/${DIST_NAME}/bin/sphc" | grep -A1 "GNU_STACK" | grep -q "RWE"
           tar -czvf "dist/${DIST_NAME}.tar.gz" -C dist "${DIST_NAME}"

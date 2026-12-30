@@ -1,5 +1,7 @@
 #include "websocket.h"
 #include "../pal.h"
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +36,9 @@ struct sph_ws_client {
     int32_t is_open;
     char* last_text;
     sph_byte_buffer* last_binary;
+    uint8_t* leftover;
+    size_t leftover_len;
+    size_t leftover_off;
 };
 
 // ============================================================================
@@ -182,30 +187,58 @@ static void sph_ws_ensure_wsa(void) {}
 
 static int sph_ws_send_all(SOCKET s, const uint8_t* buf, int64_t len) {
     int64_t total = 0;
+#if !defined(_WIN32) && defined(MSG_NOSIGNAL)
+    int flags = MSG_NOSIGNAL;
+#else
+    int flags = 0;
+#endif
     while (total < len) {
-        int sent = send(s, (const char*)(buf + total), (int)(len - total), 0);
+        int sent = send(s, (const char*)(buf + total), (int)(len - total), flags);
         if (sent <= 0) return -1;
         total += sent;
     }
     return 0;
 }
 
-static int sph_ws_recv_exact_timeout(SOCKET s, uint8_t* buf, int64_t len, int32_t timeout_ms) {
+static int sph_ws_poll_in(SOCKET s, int32_t timeout_ms) {
+#if defined(_WIN32)
+    WSAPOLLFD pfd;
+    pfd.fd = s;
+    pfd.events = POLLRDNORM;
+    pfd.revents = 0;
+    return WSAPoll(&pfd, 1, timeout_ms);
+#else
+    struct pollfd pfd;
+    pfd.fd = s;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    return poll(&pfd, 1, timeout_ms);
+#endif
+}
+
+static int sph_ws_recv_exact_timeout(sph_ws_client* ws, uint8_t* buf, int64_t len, int32_t timeout_ms) {
     int64_t total = 0;
+    if (ws->leftover && ws->leftover_off < ws->leftover_len) {
+        size_t avail = ws->leftover_len - ws->leftover_off;
+        size_t take = ((size_t)len < avail) ? (size_t)len : avail;
+        memcpy(buf, ws->leftover + ws->leftover_off, take);
+        ws->leftover_off += take;
+        total += (int64_t)take;
+        if (ws->leftover_off >= ws->leftover_len) {
+            free(ws->leftover);
+            ws->leftover = NULL;
+            ws->leftover_len = 0;
+            ws->leftover_off = 0;
+        }
+    }
     int32_t effective_timeout = (timeout_ms > 0) ? timeout_ms : 5000;
     int64_t deadline = sph_time_millis() + (int64_t)effective_timeout;
     while (total < len) {
         int64_t rem = deadline - sph_time_millis();
         if (rem <= 0) return -1;
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(s, &rfds);
-        struct timeval tv;
-        tv.tv_sec = (long)(rem / 1000);
-        tv.tv_usec = (long)((rem % 1000) * 1000);
-        int ready = select((int)(s + 1), &rfds, NULL, NULL, &tv);
+        int ready = sph_ws_poll_in(ws->fd, (int32_t)rem);
         if (ready <= 0) return -1;
-        int r = recv(s, (char*)(buf + total), (int)(len - total), 0);
+        int r = recv(ws->fd, (char*)(buf + total), (int)(len - total), 0);
         if (r <= 0) return -1;
         total += r;
     }
@@ -294,32 +327,84 @@ static int sph_ws_header_safe(const char* s) {
 
 #define SPH_WS_MAX_FRAME_BYTES (16 * 1024 * 1024)
 
+static int sph_ws_strncasecmp(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ca = (unsigned char)tolower((unsigned char)a[i]);
+        unsigned char cb = (unsigned char)tolower((unsigned char)b[i]);
+        if (ca != cb) return (int)ca - (int)cb;
+        if (ca == '\0') return 0;
+    }
+    return 0;
+}
+
+static int sph_ws_validate_utf8(const uint8_t* data, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t c = data[i];
+        if (c <= 0x7F) {
+            i++;
+        } else if ((c & 0xE0) == 0xC0) {
+            if (i + 1 >= len || c < 0xC2 || (data[i + 1] & 0xC0) != 0x80) return 0;
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            if (i + 2 >= len) return 0;
+            uint8_t c1 = data[i + 1], c2 = data[i + 2];
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) return 0;
+            if (c == 0xE0 && c1 < 0xA0) return 0;
+            if (c == 0xED && c1 >= 0xA0) return 0;
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            if (i + 3 >= len || c > 0xF4) return 0;
+            uint8_t c1 = data[i + 1], c2 = data[i + 2], c3 = data[i + 3];
+            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return 0;
+            if (c == 0xF0 && c1 < 0x90) return 0;
+            if (c == 0xF4 && c1 > 0x8F) return 0;
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 sph_ws_client* sph_ws_connect(const char* host, int32_t port, const char* path) {
     if (!host || port <= 0 || port > 65535) return NULL;
     if (!sph_ws_header_safe(host) || !sph_ws_header_safe(path)) return NULL;
     sph_ws_ensure_wsa();
 
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", (int)port);
+
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+        return NULL;
+    }
+
+    SOCKET s = INVALID_SOCKET;
+    for (struct addrinfo* ai = res; ai != NULL; ai = ai->ai_next) {
+        SOCKET cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (cand == INVALID_SOCKET) continue;
+#if !defined(_WIN32)
+        int fflags = fcntl(cand, F_GETFD);
+        if (fflags >= 0) (void)fcntl(cand, F_SETFD, fflags | FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        setsockopt(cand, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+#endif
+        if (connect(cand, ai->ai_addr, (socklen_t)ai->ai_addrlen) != SOCKET_ERROR) {
+            s = cand;
+            break;
+        }
+        closesocket(cand);
+    }
+    freeaddrinfo(res);
     if (s == INVALID_SOCKET) return NULL;
 
-    struct hostent* he = gethostbyname(host);
-    if (!he) {
-        closesocket(s);
-        return NULL;
-    }
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    memcpy(&addr.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
-
-    if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
-        closesocket(s);
-        return NULL;
-    }
-
-    // Generate cryptographically random 16-byte nonce key
     uint8_t random_bytes[16];
     for (int i = 0; i < 4; ++i) {
         uint32_t r = sph_random_u32();
@@ -329,7 +414,7 @@ sph_ws_client* sph_ws_connect(const char* host, int32_t port, const char* path) 
     sph_base64_encode(random_bytes, 16, ws_key);
 
     const char* req_path = (path && *path) ? path : "/";
-    char req[512];
+    char req[1024];
     int req_len = snprintf(req, sizeof(req),
         "GET %s HTTP/1.1\r\n"
         "Host: %s:%d\r\n"
@@ -337,25 +422,53 @@ sph_ws_client* sph_ws_connect(const char* host, int32_t port, const char* path) 
         "Connection: Upgrade\r\n"
         "Sec-WebSocket-Key: %s\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n",
-        req_path, host, port, ws_key);
+        req_path, host, (int)port, ws_key);
+    if (req_len <= 0 || req_len >= (int)sizeof(req)) {
+        closesocket(s);
+        return NULL;
+    }
 
     if (sph_ws_send_all(s, (const uint8_t*)req, req_len) != 0) {
         closesocket(s);
         return NULL;
     }
 
-    // Read Handshake Response
-    char resp[1024];
+    char resp[2048];
     int total_read = 0;
+    const char* hdr_end = NULL;
     while (total_read < (int)sizeof(resp) - 1) {
         int r = recv(s, resp + total_read, (int)(sizeof(resp) - 1 - total_read), 0);
         if (r <= 0) break;
         total_read += r;
         resp[total_read] = '\0';
-        if (strstr(resp, "\r\n\r\n")) break;
+        hdr_end = strstr(resp, "\r\n\r\n");
+        if (hdr_end) break;
     }
 
-    if (!strstr(resp, "101 Switching Protocols")) {
+    if (!hdr_end || strncmp(resp, "HTTP/1.1 101", 12) != 0) {
+        closesocket(s);
+        return NULL;
+    }
+
+    char expected_accept[64];
+    sph_compute_ws_accept(ws_key, expected_accept);
+    int accept_ok = 0;
+    for (const char* p = resp; p < hdr_end; ++p) {
+        if ((p == resp || p[-1] == '\n') && (size_t)(hdr_end - p) >= 21 &&
+            sph_ws_strncasecmp(p, "sec-websocket-accept:", 21) == 0) {
+            const char* val = p + 21;
+            while (val < hdr_end && (*val == ' ' || *val == '\t')) val++;
+            const char* line_end = strstr(val, "\r\n");
+            if (!line_end || line_end > hdr_end) line_end = hdr_end;
+            while (line_end > val && (line_end[-1] == ' ' || line_end[-1] == '\t')) line_end--;
+            size_t vlen = (size_t)(line_end - val);
+            if (vlen == strlen(expected_accept) && memcmp(val, expected_accept, vlen) == 0) {
+                accept_ok = 1;
+            }
+            break;
+        }
+    }
+    if (!accept_ok) {
         closesocket(s);
         return NULL;
     }
@@ -368,6 +481,16 @@ sph_ws_client* sph_ws_connect(const char* host, int32_t port, const char* path) 
     client->fd = s;
     client->is_server = 0;
     client->is_open = 1;
+    const char* after_hdr = hdr_end + 4;
+    size_t extra_len = (size_t)(resp + total_read - after_hdr);
+    if (extra_len > 0) {
+        client->leftover = (uint8_t*)malloc(extra_len);
+        if (client->leftover) {
+            memcpy(client->leftover, after_hdr, extra_len);
+            client->leftover_len = extra_len;
+            client->leftover_off = 0;
+        }
+    }
     return client;
 }
 
@@ -393,6 +516,10 @@ void sph_ws_close(sph_ws_client* ws) {
         sph_buffer_free(ws->last_binary);
         ws->last_binary = NULL;
     }
+    if (ws->leftover) {
+        free(ws->leftover);
+        ws->leftover = NULL;
+    }
     free(ws);
 }
 
@@ -402,7 +529,7 @@ int32_t sph_ws_send_text(sph_ws_client* ws, const char* text) {
 }
 
 int32_t sph_ws_send_binary(sph_ws_client* ws, const uint8_t* data, int64_t len) {
-    if (!ws || !data) return -1;
+    if (!ws || !data || len < 0) return -1;
     return sph_ws_send_frame(ws, 0x2, !ws->is_server, data, len);
 }
 
@@ -429,6 +556,7 @@ int32_t sph_ws_validate_frame_header(uint8_t b0, uint8_t b1, int64_t payload_len
         if (payload_len > 125) return -1; // Control frames <= 125 bytes
     }
     if (is_server && !is_masked) return -1; // RFC 6455 §5.1: client->server frames MUST be masked
+    if (!is_server && is_masked) return -1; // RFC 6455 §5.1: server->client frames MUST NOT be masked
     if (payload_len < 0 || payload_len > SPH_WS_MAX_FRAME_BYTES) return -1;
     return 0;
 }
@@ -436,100 +564,185 @@ int32_t sph_ws_validate_frame_header(uint8_t b0, uint8_t b1, int64_t payload_len
 int32_t sph_ws_recv(sph_ws_client* ws, int32_t timeout_ms) {
     if (!ws || !ws->is_open || ws->fd == INVALID_SOCKET) return -1;
 
-    fd_set read_fds;
-    FD_ZERO(&read_fds);
-    FD_SET(ws->fd, &read_fds);
+    uint8_t* frag_buf = NULL;
+    size_t frag_len = 0;
+    int frag_opcode = -1;
 
-    struct timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-
-    int ready = select((int)(ws->fd + 1), &read_fds, NULL, NULL, (timeout_ms >= 0) ? &tv : NULL);
-    if (ready <= 0) return 0; // 0 = no data / timeout
-
-    uint8_t header[2];
-    if (sph_ws_recv_exact_timeout(ws->fd, header, 2, timeout_ms) != 0) {
-        ws->is_open = 0;
-        return -1;
-    }
-
-    int opcode = header[0] & 0x0F;
-    int is_masked = (header[1] & 0x80) != 0;
-    int64_t payload_len = header[1] & 0x7F;
-
-    if (sph_ws_validate_frame_header(header[0], header[1], payload_len, ws->is_server) != 0) {
-        ws->is_open = 0;
-        return -1;
-    }
-
-    if (payload_len == 126) {
-        uint8_t ext[2];
-        if (sph_ws_recv_exact_timeout(ws->fd, ext, 2, timeout_ms) != 0) { ws->is_open = 0; return -1; }
-        payload_len = ((int64_t)ext[0] << 8) | ext[1];
-        if (payload_len < 126) { ws->is_open = 0; return -1; } // Non-minimal length
-    } else if (payload_len == 127) {
-        uint8_t ext[8];
-        if (sph_ws_recv_exact_timeout(ws->fd, ext, 8, timeout_ms) != 0) { ws->is_open = 0; return -1; }
-        if ((ext[0] & 0x80) != 0) { ws->is_open = 0; return -1; } // MSB must be 0 per RFC 6455
-        payload_len = 0;
-        for (int i = 0; i < 8; ++i) {
-            payload_len = (payload_len << 8) | ext[i];
+    for (int iter = 0; iter < 64; ++iter) {
+        if (!(ws->leftover && ws->leftover_off < ws->leftover_len)) {
+            int ready = sph_ws_poll_in(ws->fd, timeout_ms);
+            if (ready <= 0) {
+                free(frag_buf);
+                return (frag_opcode < 0) ? 0 : -1;
+            }
         }
-        if (payload_len < 65536) { ws->is_open = 0; return -1; } // Non-minimal length
-    }
 
-    if (sph_ws_validate_frame_header(header[0], header[1], payload_len, ws->is_server) != 0) {
-        ws->is_open = 0;
-        return -1;
-    }
-
-    uint8_t mask_key[4] = { 0 };
-    if (is_masked) {
-        if (sph_ws_recv_exact_timeout(ws->fd, mask_key, 4, timeout_ms) != 0) { ws->is_open = 0; return -1; }
-    }
-
-    uint8_t* payload = NULL;
-    if (payload_len > 0) {
-        payload = (uint8_t*)malloc((size_t)payload_len + 1);
-        if (!payload) return -1;
-        if (sph_ws_recv_exact_timeout(ws->fd, payload, payload_len, timeout_ms) != 0) {
-            free(payload);
+        uint8_t header[2];
+        if (sph_ws_recv_exact_timeout(ws, header, 2, timeout_ms) != 0) {
+            free(frag_buf);
             ws->is_open = 0;
             return -1;
         }
-        if (is_masked) {
-            for (int64_t i = 0; i < payload_len; ++i) {
-                payload[i] ^= mask_key[i % 4];
+
+        int fin = (header[0] & 0x80) != 0;
+        int opcode = header[0] & 0x0F;
+        int is_masked = (header[1] & 0x80) != 0;
+        int64_t payload_len = header[1] & 0x7F;
+
+        if (sph_ws_validate_frame_header(header[0], header[1], payload_len, ws->is_server) != 0) {
+            free(frag_buf);
+            ws->is_open = 0;
+            return -1;
+        }
+
+        if (payload_len == 126) {
+            uint8_t ext[2];
+            if (sph_ws_recv_exact_timeout(ws, ext, 2, timeout_ms) != 0) {
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
+            }
+            payload_len = ((int64_t)ext[0] << 8) | ext[1];
+            if (payload_len < 126) {
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
+            }
+        } else if (payload_len == 127) {
+            uint8_t ext[8];
+            if (sph_ws_recv_exact_timeout(ws, ext, 8, timeout_ms) != 0) {
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
+            }
+            if ((ext[0] & 0x80) != 0) {
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
+            }
+            payload_len = 0;
+            for (int i = 0; i < 8; ++i) {
+                payload_len = (payload_len << 8) | ext[i];
+            }
+            if (payload_len < 65536) {
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
             }
         }
-        payload[payload_len] = '\0';
+
+        if (sph_ws_validate_frame_header(header[0], header[1], payload_len, ws->is_server) != 0) {
+            free(frag_buf);
+            ws->is_open = 0;
+            return -1;
+        }
+
+        uint8_t mask_key[4] = { 0 };
+        if (is_masked) {
+            if (sph_ws_recv_exact_timeout(ws, mask_key, 4, timeout_ms) != 0) {
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
+            }
+        }
+
+        uint8_t* payload = NULL;
+        if (payload_len > 0) {
+            payload = (uint8_t*)malloc((size_t)payload_len + 1);
+            if (!payload) {
+                free(frag_buf);
+                return -1;
+            }
+            if (sph_ws_recv_exact_timeout(ws, payload, payload_len, timeout_ms) != 0) {
+                free(payload);
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
+            }
+            if (is_masked) {
+                for (int64_t i = 0; i < payload_len; ++i) {
+                    payload[i] ^= mask_key[i % 4];
+                }
+            }
+            payload[payload_len] = '\0';
+        }
+
+        if (opcode == 0x8) {
+            free(payload);
+            free(frag_buf);
+            ws->is_open = 0;
+            return 8;
+        } else if (opcode == 0x9) {
+            sph_ws_send_pong(ws, payload, payload_len);
+            free(payload);
+            continue;
+        } else if (opcode == 0xA) {
+            free(payload);
+            if (frag_opcode < 0) return 0;
+            continue;
+        } else if (opcode == 0x0) {
+            if (frag_opcode < 0) {
+                free(payload);
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
+            }
+        } else if (opcode == 0x1 || opcode == 0x2) {
+            if (frag_opcode >= 0) {
+                free(payload);
+                free(frag_buf);
+                ws->is_open = 0;
+                return -1;
+            }
+            frag_opcode = opcode;
+        } else {
+            free(payload);
+            free(frag_buf);
+            return opcode;
+        }
+
+        if (frag_len + (size_t)payload_len > SPH_WS_MAX_FRAME_BYTES) {
+            free(payload);
+            free(frag_buf);
+            ws->is_open = 0;
+            return -1;
+        }
+        uint8_t* grown = (uint8_t*)realloc(frag_buf, frag_len + (size_t)payload_len + 1);
+        if (!grown) {
+            free(payload);
+            free(frag_buf);
+            return -1;
+        }
+        frag_buf = grown;
+        if (payload_len > 0 && payload) {
+            memcpy(frag_buf + frag_len, payload, (size_t)payload_len);
+            frag_len += (size_t)payload_len;
+        }
+        frag_buf[frag_len] = '\0';
+        free(payload);
+
+        if (fin) {
+            if (frag_opcode == 0x1) {
+                if (!sph_ws_validate_utf8(frag_buf, frag_len)) {
+                    free(frag_buf);
+                    ws->is_open = 0;
+                    return -1;
+                }
+                if (ws->last_text) free(ws->last_text);
+                ws->last_text = (char*)frag_buf;
+                return 1;
+            } else {
+                if (ws->last_binary) sph_buffer_free(ws->last_binary);
+                ws->last_binary = sph_buffer_from_raw(frag_buf, (int64_t)frag_len);
+                free(frag_buf);
+                return 2;
+            }
+        }
     }
 
-    // Handle Opcodes
-    if (opcode == 0x8) { // Close
-        if (payload) free(payload);
-        ws->is_open = 0;
-        return 8;
-    } else if (opcode == 0x9) { // Ping -> Auto Pong
-        sph_ws_send_pong(ws, payload, payload_len);
-        if (payload) free(payload);
-        return sph_ws_recv(ws, timeout_ms); // continue receiving next user frame
-    } else if (opcode == 0xA) { // Pong
-        if (payload) free(payload);
-        return 0;
-    } else if (opcode == 0x1) { // Text
-        if (ws->last_text) free(ws->last_text);
-        ws->last_text = (char*)payload;
-        return 1;
-    } else if (opcode == 0x2) { // Binary
-        if (ws->last_binary) sph_buffer_free(ws->last_binary);
-        ws->last_binary = sph_buffer_from_raw(payload, payload_len);
-        if (payload) free(payload);
-        return 2;
-    }
-
-    if (payload) free(payload);
-    return opcode;
+    free(frag_buf);
+    ws->is_open = 0;
+    return -1;
 }
 
 const char* sph_ws_get_message(const sph_ws_client* ws) {

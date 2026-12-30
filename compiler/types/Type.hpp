@@ -64,11 +64,16 @@ public:
     [[nodiscard]] bool isUsize() const noexcept { return m_kind == TypeKind::Usize; }
     [[nodiscard]] bool isF32() const noexcept { return m_kind == TypeKind::F32; }
     [[nodiscard]] bool isF64() const noexcept { return m_kind == TypeKind::F64; }
-    [[nodiscard]] bool isInteger() const noexcept {
-        return m_kind == TypeKind::I32 || m_kind == TypeKind::I64 ||
-               m_kind == TypeKind::U8 || m_kind == TypeKind::U16 ||
+    [[nodiscard]] bool isSignedInteger() const noexcept {
+        return m_kind == TypeKind::I32 || m_kind == TypeKind::I64;
+    }
+    [[nodiscard]] bool isUnsignedInteger() const noexcept {
+        return m_kind == TypeKind::U8 || m_kind == TypeKind::U16 ||
                m_kind == TypeKind::U32 || m_kind == TypeKind::U64 ||
                m_kind == TypeKind::Usize;
+    }
+    [[nodiscard]] bool isInteger() const noexcept {
+        return isSignedInteger() || isUnsignedInteger();
     }
     [[nodiscard]] bool isFloatingPoint() const noexcept { return m_kind == TypeKind::F32 || m_kind == TypeKind::F64; }
     [[nodiscard]] bool isNumeric() const noexcept { return isInteger() || isFloatingPoint(); }

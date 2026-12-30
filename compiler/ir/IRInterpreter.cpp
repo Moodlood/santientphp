@@ -860,7 +860,7 @@ private:
             else if (argType->isI32x4()) callee = "sph_println_i32x4";
             else if (argType->isF64x2()) callee = "sph_println_f64x2";
             else if (argType->isI64x2()) callee = "sph_println_i64x2";
-            else if (argType->isI64()) callee = "sph_println_i64";
+            else if (argType->isI64() || argType->isU64() || argType->isUsize()) callee = "sph_println_i64";
             else if (argType->isF32()) callee = "sph_println_f32";
             else if (argType->isFloatingPoint()) callee = "sph_println_f64";
             else if (argType->isBoolean()) callee = "sph_println_bool";

@@ -27,6 +27,7 @@ std::vector<NaturalLoop> findNaturalLoops(const IRFunction& fn, const DominatorT
 // Self-verifying thread-local CFG dominance & natural loop cache across non-CFG-mutating passes
 const DominatorTree& getCachedDominatorTree(const IRFunction& fn);
 const std::vector<NaturalLoop>& getCachedNaturalLoops(const IRFunction& fn);
+void invalidateCachedDominanceFor(const IRFunction& fn) noexcept;
 void clearCachedDominance() noexcept;
 
 class DominatorTree {

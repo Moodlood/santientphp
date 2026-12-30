@@ -832,6 +832,7 @@ void IRGenerator::emitBoundsCheck(std::shared_ptr<IRValue> idxVal, std::shared_p
 
 std::unique_ptr<IRModule> IRGenerator::generate(ProgramAST& program, const std::string& moduleName, const SourceManager* sm) {
     m_module = std::make_unique<IRModule>(moduleName);
+    m_thunkCounter = 0;
     m_sourceFilenames.clear();
     if (sm) {
         for (uint32_t i = 1; i <= sm->getFileCount(); ++i) {
@@ -1117,6 +1118,8 @@ void IRGenerator::visit(FunctionDecl& node) {
             auto tmp = std::make_shared<AllocaInst>(returnType, nextTemp());
             emitInst(tmp);
             emitInst(std::make_shared<RetInst>(tmp));
+        } else if (returnType->isFloatingPoint()) {
+            emitInst(std::make_shared<RetInst>(ConstantFloat::get(0.0, returnType)));
         } else {
             emitInst(std::make_shared<RetInst>(ConstantInt::get(0, returnType)));
         }
@@ -1310,8 +1313,7 @@ std::shared_ptr<IRValue> IRGenerator::coerceToClosure(std::shared_ptr<IRValue> f
     if (!fnVal || !closureType || !closureType->getFunctionType()) return fnVal;
     if (fnVal->getType()->isClosure()) return fnVal;
 
-    static size_t thunkCounter = 0;
-    std::string thunkName = "__closure_thunk_" + std::to_string(thunkCounter++);
+    std::string thunkName = "__closure_thunk_" + std::to_string(m_thunkCounter++);
     const auto& fnTy = closureType->getFunctionType();
     auto retType = fnTy->getReturnType() ? fnTy->getReturnType() : Type::getVoid();
 
@@ -2478,9 +2480,9 @@ void IRGenerator::visit(ThrowStmt& node) {
 
 void IRGenerator::visit(TryStmt& node) {
     LocGuard locGuard(*this, node.getSpan().start);
-    // 1. Allocate frame on stack (size 320 to comfortably hold 272-byte sph_exception_frame with alignment)
+    // 1. Allocate frame on stack (352 bytes >= 336-byte sph_exception_frame across x86_64 and AArch64)
     std::vector<StructMember> frameMembers;
-    frameMembers.push_back(StructMember{"raw", std::make_shared<ArrayType>(Type::getI64(), 40), 0});
+    frameMembers.push_back(StructMember{"raw", std::make_shared<ArrayType>(Type::getI64(), 44), 0});
     auto frameType = StructType::get("sph_exception_frame", std::move(frameMembers), false, 16);
     auto frameSlot = std::make_shared<AllocaInst>(frameType, nextTemp());
     emitInst(frameSlot);
@@ -2599,7 +2601,9 @@ void IRGenerator::visit(TryStmt& node) {
 }
 
 void IRGenerator::visit(IntegerLiteralExpr& node) {
-    m_lastValue = ConstantInt::get(node.getValue(), Type::getI32());
+    int64_t val = node.getValue();
+    auto ty = (val < -2147483648LL || val > 2147483647LL) ? Type::getI64() : Type::getI32();
+    m_lastValue = ConstantInt::get(val, ty);
 }
 
 void IRGenerator::visit(FloatLiteralExpr& node) {
@@ -5420,6 +5424,12 @@ void IRGenerator::visit(ClassDecl& node) {
             emitFunctionReturnCleanups("");
             if (returnType->isVoid()) {
                 emitInst(std::make_shared<RetInst>());
+            } else if (isValueAggregate(returnType) || returnType->isClass()) {
+                auto tmp = std::make_shared<AllocaInst>(returnType, nextTemp());
+                emitInst(tmp);
+                emitInst(std::make_shared<RetInst>(tmp));
+            } else if (returnType->isFloatingPoint()) {
+                emitInst(std::make_shared<RetInst>(ConstantFloat::get(0.0, returnType)));
             } else {
                 emitInst(std::make_shared<RetInst>(ConstantInt::get(0, returnType)));
             }

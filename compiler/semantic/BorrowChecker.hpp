@@ -55,6 +55,7 @@ private:
         SourceSpan span;
         bool isReturn = false;
         bool isLocalRefReturn = false;
+        bool inUnsafe = false;
     };
 
     struct CFGBlock {
@@ -71,10 +72,12 @@ private:
     void checkFunction(FunctionDecl& fn);
     void buildCFG(StmtAST& stmt, size_t& currentBlockId, std::vector<CFGBlock>& blocks,
                   std::unordered_map<std::string, LocalVarInfo>& locals,
-                  std::vector<BorrowRecord>& allBorrows, size_t& nextBorrowId);
+                  std::vector<BorrowRecord>& allBorrows, size_t& nextBorrowId,
+                  std::unordered_map<std::string, std::string>& refSources, bool inUnsafe);
     void extractExpressions(ExprAST& expr, CFGPoint& pt,
                             std::unordered_map<std::string, LocalVarInfo>& locals,
                             std::vector<BorrowRecord>& allBorrows, size_t& nextBorrowId,
+                            std::unordered_map<std::string, std::string>& refSources,
                             const std::string& boundRefVar = "");
 
     void computeLiveness(std::vector<CFGBlock>& blocks);

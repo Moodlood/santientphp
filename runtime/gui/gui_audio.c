@@ -122,12 +122,20 @@ static HANDLE g_hAudioEvent = NULL;
 static HANDLE g_hAudioThread = NULL;
 static volatile int g_audio_running = 0;
 static CRITICAL_SECTION g_audio_cs;
-static int g_audio_cs_init = 0;
+static volatile int g_audio_cs_state = 0;
 
 static void ensure_audio_cs(void) {
-    if (!g_audio_cs_init) {
-        InitializeCriticalSection(&g_audio_cs);
-        g_audio_cs_init = 1;
+    if (__atomic_load_n(&g_audio_cs_state, __ATOMIC_ACQUIRE) != 2) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_audio_cs_state, &expected, 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            InitializeCriticalSection(&g_audio_cs);
+            __atomic_store_n(&g_audio_cs_state, 2, __ATOMIC_RELEASE);
+        } else {
+            while (__atomic_load_n(&g_audio_cs_state, __ATOMIC_ACQUIRE) != 2) {
+                Sleep(0);
+            }
+        }
     }
 }
 
@@ -246,15 +254,17 @@ int32_t sph_audio_push_samples(const int16_t* samples, int32_t frame_count) {
 
 void sph_audio_close(void) {
     if (!g_audio_running) return;
-    g_audio_running = 0;
+    __atomic_store_n(&g_audio_running, 0, __ATOMIC_RELEASE);
+    if (g_hWaveOut) {
+        waveOutReset(g_hWaveOut);
+    }
     if (g_hAudioEvent) SetEvent(g_hAudioEvent);
     if (g_hAudioThread) {
-        WaitForSingleObject(g_hAudioThread, 500);
+        WaitForSingleObject(g_hAudioThread, 5000);
         CloseHandle(g_hAudioThread);
         g_hAudioThread = NULL;
     }
     if (g_hWaveOut) {
-        waveOutReset(g_hWaveOut);
         waveOutClose(g_hWaveOut);
         g_hWaveOut = NULL;
     }

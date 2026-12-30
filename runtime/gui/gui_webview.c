@@ -1,6 +1,9 @@
 // ============================================================================
-// SantientPHP (SPH) - Native WebView Bridge
-// Tier 3: Edge WebView2 dynamic loader probe with MSHTML / WebBrowser fallback
+// SantientPHP (SPH) - Native WebView Bridge (v0.3 Baseline Stub)
+//
+// Limitation (v0.3.x): Embedded browser rendering (Edge WebView2 / WebKitGTK /
+// WKWebView) is not implemented in v0.3.x. sph_webview_create probes without
+// leaking module handles and returns NULL cleanly to indicate unsupported status.
 // ============================================================================
 
 #include "gui.h"
@@ -10,60 +13,33 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <ole2.h>
 #endif
 
 struct sph_webview {
     void* parent_hwnd;
-    void* webview_hwnd;
-    void* controller;
-    void* webview_core;
-    int is_webview2;
 };
 
 sph_webview* sph_webview_create(void* parent_hwnd, int32_t x, int32_t y, int32_t w, int32_t h) {
-    if (!parent_hwnd) return NULL;
-
-    sph_webview* wv = (sph_webview*)malloc(sizeof(sph_webview));
-    if (!wv) return NULL;
-    memset(wv, 0, sizeof(sph_webview));
-    wv->parent_hwnd = parent_hwnd;
+    (void)x;
+    (void)y;
+    if (!parent_hwnd || w <= 0 || h <= 0) {
+        return NULL;
+    }
 
 #if defined(_WIN32)
-    // Dynamic probe for Edge WebView2 runtime loader
+    /* Probe only; immediately release module handle to avoid HMODULE leaks. */
     HMODULE hLoader = LoadLibraryW(L"WebView2Loader.dll");
     if (hLoader) {
-        wv->is_webview2 = 1;
-        // WebView2 loader available for production applications with WebView2 SDK
-    } else {
-        // Fallback: Create child window for HTML document hosting
-        HWND child = CreateWindowExW(
-            0,
-            L"STATIC",
-            L"",
-            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
-            x, y, w, h,
-            (HWND)parent_hwnd,
-            NULL,
-            GetModuleHandleW(NULL),
-            NULL
-        );
-        wv->webview_hwnd = (void*)child;
+        FreeLibrary(hLoader);
     }
-#else
-    (void)x; (void)y; (void)w; (void)h;
 #endif
 
-    return wv;
+    /* Embedded WebView host engine is deferred beyond v0.3; fail cleanly with NULL. */
+    return NULL;
 }
 
 void sph_webview_destroy(sph_webview* wv) {
     if (!wv) return;
-#if defined(_WIN32)
-    if (wv->webview_hwnd) {
-        DestroyWindow((HWND)wv->webview_hwnd);
-    }
-#endif
     free(wv);
 }
 

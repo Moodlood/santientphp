@@ -1,31 +1,60 @@
 #include "Parser.hpp"
+#include "compiler/source/ImportResolver.hpp"
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
 #include <stdexcept>
 
 namespace sph {
 
 namespace {
 
-int64_t parseInteger(const std::string& text) {
+bool parseIntegerChecked(const std::string& text, int64_t& outVal) {
+    if (text.empty()) return false;
     if (text.size() > 2 && text[0] == '0' && (text[1] == 'b' || text[1] == 'B')) {
-        int64_t val = 0;
+        uint64_t val = 0;
         for (size_t i = 2; i < text.size(); ++i) {
-            val = (val << 1) | (text[i] - '0');
+            char c = text[i];
+            if (c == '_') continue;
+            if (c != '0' && c != '1') return false;
+            if (val > (std::numeric_limits<uint64_t>::max() >> 1)) return false;
+            val = (val << 1) | static_cast<uint64_t>(c - '0');
         }
-        return val;
+        outVal = static_cast<int64_t>(val);
+        return true;
     }
-    return std::stoll(text, nullptr, 0);
+    try {
+        size_t idx = 0;
+        uint64_t uval = std::stoull(text, &idx, 0);
+        if (idx != text.size()) return false;
+        outVal = static_cast<int64_t>(uval);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
-double parseFloat(const std::string& text) {
-    return std::stod(text);
+bool parseFloatChecked(const std::string& text, double& outVal) {
+    if (text.empty()) return false;
+    try {
+        size_t idx = 0;
+        double v = std::stod(text, &idx);
+        if (idx != text.size()) return false;
+        outVal = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace
 
 Parser::Parser(uint32_t fileId, SourceManager& sourceManager, DiagnosticEmitter* diagnostics,
-               std::shared_ptr<std::unordered_set<std::string>> visitedFiles)
+               std::shared_ptr<std::unordered_set<std::string>> visitedFiles,
+               std::vector<std::filesystem::path> extraIncludePaths)
     : m_fileId(fileId), m_sourceManager(sourceManager), m_diagnostics(diagnostics),
-      m_visitedFiles(std::move(visitedFiles)) {
+      m_visitedFiles(std::move(visitedFiles)),
+      m_extraIncludePaths(std::move(extraIncludePaths)) {
     if (!m_visitedFiles) {
         m_visitedFiles = std::make_shared<std::unordered_set<std::string>>();
     }
@@ -171,50 +200,11 @@ std::unique_ptr<ProgramAST> Parser::parseProgram() {
 
                 std::string canonicalKey;
                 if (!targetFileId) {
-                    std::filesystem::path resolvedPath = importPath;
-                    if (!currentFilename.empty()) {
-                        std::filesystem::path currentPath(currentFilename);
-                        resolvedPath = currentPath.parent_path() / importPath;
-                    }
-                    if (std::filesystem::exists(resolvedPath)) {
-                        targetFileId = m_sourceManager.loadFile(resolvedPath);
-                        canonicalKey = std::filesystem::weakly_canonical(resolvedPath).string();
-                    } else if (std::filesystem::exists(importPath)) {
-                        targetFileId = m_sourceManager.loadFile(importPath);
-                        canonicalKey = std::filesystem::weakly_canonical(importPath).string();
-                    } else {
-                        // Search in standard library locations: prefer local workspace stdlib first
-                        std::vector<std::filesystem::path> candidateRoots;
-                        candidateRoots.push_back(std::filesystem::current_path() / "stdlib");
-                        if (!currentFilename.empty()) {
-                            candidateRoots.push_back(std::filesystem::path(currentFilename).parent_path() / "stdlib");
-                            candidateRoots.push_back(std::filesystem::path(currentFilename).parent_path().parent_path() / "stdlib");
-                        }
-                        if (const char* envHome = std::getenv("SPH_HOME")) {
-                            candidateRoots.push_back(std::filesystem::path(envHome) / "stdlib");
-                        }
-
-                        std::string subPath = importPath;
-                        if (subPath.rfind("std/", 0) == 0) {
-                            subPath = subPath.substr(4);
-                        } else if (subPath.rfind("stdlib/", 0) == 0) {
-                            subPath = subPath.substr(7);
-                        }
-
-                        for (const auto& root : candidateRoots) {
-                            auto cand1 = root / importPath;
-                            auto cand2 = root / subPath;
-                            if (std::filesystem::exists(cand1)) {
-                                targetFileId = m_sourceManager.loadFile(cand1);
-                                canonicalKey = std::filesystem::weakly_canonical(cand1).string();
-                                break;
-                            }
-                            if (std::filesystem::exists(cand2)) {
-                                targetFileId = m_sourceManager.loadFile(cand2);
-                                canonicalKey = std::filesystem::weakly_canonical(cand2).string();
-                                break;
-                            }
-                        }
+                    if (auto resolved = ImportResolver::resolveImportPath(importPath, currentFilename, m_extraIncludePaths)) {
+                        targetFileId = m_sourceManager.loadFile(*resolved);
+                        std::error_code ec;
+                        canonicalKey = std::filesystem::weakly_canonical(*resolved, ec).string();
+                        if (canonicalKey.empty()) canonicalKey = resolved->string();
                     }
                 } else {
                     canonicalKey = importPath;
@@ -224,7 +214,7 @@ std::unique_ptr<ProgramAST> Parser::parseProgram() {
                     error(previous().span, "could not open imported file '" + importPath + "'");
                 } else if (!m_visitedFiles->count(canonicalKey)) {
                     m_visitedFiles->insert(canonicalKey);
-                    Parser subParser(*targetFileId, m_sourceManager, m_diagnostics, m_visitedFiles);
+                    Parser subParser(*targetFileId, m_sourceManager, m_diagnostics, m_visitedFiles, m_extraIncludePaths);
                     auto importedProg = subParser.parseProgram();
                     if (importedProg) {
                         for (auto& s : importedProg->getStructs()) structs.push_back(std::move(s));
@@ -1661,7 +1651,11 @@ std::unique_ptr<ExprAST> Parser::parsePrimary() {
                 if (!first) return nullptr;
                 if (elements.empty() && match(TokenKind::Semicolon)) {
                     const Token* countTok = expect(TokenKind::IntLiteral, "expected integer repeat count after ';' in array literal");
-                    size_t repeatCount = countTok ? static_cast<size_t>(parseInteger(countTok->text)) : 0;
+                    int64_t parsedCount = 0;
+                    if (countTok && !parseIntegerChecked(countTok->text, parsedCount)) {
+                        error(countTok->span, "integer literal '" + countTok->text + "' is out of 64-bit range");
+                    }
+                    size_t repeatCount = (countTok && parsedCount > 0) ? static_cast<size_t>(parsedCount) : 0;
                     const Token* rbracket = expect(TokenKind::RBracket, "expected ']' after array repeat count");
                     SourceLocation endLoc = rbracket ? rbracket->span.end : previous().span.end;
                     return std::make_unique<ArrayLiteralExpr>(std::move(first), repeatCount, SourceSpan(startLoc, endLoc));
@@ -1683,13 +1677,19 @@ std::unique_ptr<ExprAST> Parser::parsePrimary() {
 
     if (match(TokenKind::IntLiteral)) {
         const Token& tok = previous();
-        int64_t val = parseInteger(tok.text);
+        int64_t val = 0;
+        if (!parseIntegerChecked(tok.text, val)) {
+            error(tok.span, "integer literal '" + tok.text + "' is out of 64-bit range");
+        }
         return std::make_unique<IntegerLiteralExpr>(val, tok.text, tok.span);
     }
 
     if (match(TokenKind::FloatLiteral)) {
         const Token& tok = previous();
-        double val = parseFloat(tok.text);
+        double val = 0.0;
+        if (!parseFloatChecked(tok.text, val)) {
+            error(tok.span, "float literal '" + tok.text + "' is out of 64-bit IEEE-754 range");
+        }
         return std::make_unique<FloatLiteralExpr>(val, tok.text, tok.span);
     }
 

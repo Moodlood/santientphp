@@ -1,10 +1,24 @@
 #include "IRFunction.hpp"
+#include "compiler/optimizer/Dominance.hpp"
+#include <atomic>
 
 namespace sph {
 
+namespace {
+std::atomic<uint64_t> g_nextIRFunctionInstanceId{1};
+} // namespace
+
 const std::vector<IRInstruction*> IRFunction::s_emptyUsers;
 
+IRFunction::IRFunction(std::string name, std::shared_ptr<Type> returnType,
+                       std::vector<std::shared_ptr<IRParameter>> params)
+    : m_name(std::move(name)),
+      m_returnType(std::move(returnType)),
+      m_parameters(std::move(params)),
+      m_instanceId(g_nextIRFunctionInstanceId.fetch_add(1, std::memory_order_relaxed)) {}
+
 IRFunction::~IRFunction() {
+    invalidateCachedDominanceFor(*this);
     for (auto& wphi : m_trackedPhis) {
         if (auto phi = wphi.lock()) {
             phi->clearIncoming();

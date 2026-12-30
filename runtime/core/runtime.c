@@ -3,6 +3,15 @@
 // Aggregates Core, Async/Concurrency, and PHP Compatibility modules
 // ============================================================================
 
+#if !defined(_WIN32)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 600
+#endif
+#endif
+
 #define WIN32_LEAN_AND_MEAN
 #include "core.c"
 #include "../async/async.c"

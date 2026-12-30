@@ -58,4 +58,3 @@ fn path_is_within_root(root: string, target: string): bool {
 fn path_resolve_within_root(root: string, target: string): bool {
     return sph_path_resolve_within_root(root, target) != 0;
 }
-

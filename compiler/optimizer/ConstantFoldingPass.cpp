@@ -8,10 +8,24 @@ namespace sph {
 namespace {
 
 int64_t wrapIntResult(uint64_t raw, const std::shared_ptr<Type>& ty) {
-    if (ty && ty->isI32()) {
-        return static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(raw)));
+    if (ty) {
+        if (ty->isU8()) return static_cast<int64_t>(static_cast<uint8_t>(raw));
+        if (ty->isU16()) return static_cast<int64_t>(static_cast<uint16_t>(raw));
+        if (ty->isU32()) return static_cast<int64_t>(static_cast<uint32_t>(raw));
+        if (ty->isI32() || ty->isEnum()) {
+            return static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(raw)));
+        }
     }
     return static_cast<int64_t>(raw);
+}
+
+uint64_t maskUnsignedOperand(uint64_t raw, const std::shared_ptr<Type>& ty) {
+    if (ty) {
+        if (ty->isU8()) return raw & 0xFFULL;
+        if (ty->isU16()) return raw & 0xFFFFULL;
+        if (ty->isU32()) return raw & 0xFFFFFFFFULL;
+    }
+    return raw;
 }
 
 } // namespace
@@ -29,12 +43,21 @@ std::shared_ptr<IRValue> ConstantFoldingPass::foldBinary(const BinaryInst& bin) 
             uint64_t ua = static_cast<uint64_t>(a);
             uint64_t ub = static_cast<uint64_t>(b);
             const auto& resTy = bin.getType();
+            const auto& lhsTy = lhs->getType();
+            bool isUnsignedOp = (lhsTy && lhsTy->isUnsignedInteger()) ||
+                                (resTy && resTy->isUnsignedInteger());
+            uint64_t uMaskedA = maskUnsignedOperand(ua, lhsTy ? lhsTy : resTy);
+            uint64_t uMaskedB = maskUnsignedOperand(ub, lhsTy ? lhsTy : resTy);
 
             switch (bin.getOpcode()) {
                 case IROpcode::Add: return ConstantInt::get(wrapIntResult(ua + ub, resTy), resTy);
                 case IROpcode::Sub: return ConstantInt::get(wrapIntResult(ua - ub, resTy), resTy);
                 case IROpcode::Mul: return ConstantInt::get(wrapIntResult(ua * ub, resTy), resTy);
                 case IROpcode::Div:
+                    if (isUnsignedOp) {
+                        if (uMaskedB == 0) break;
+                        return ConstantInt::get(wrapIntResult(uMaskedA / uMaskedB, resTy), resTy);
+                    }
                     if (b == 0) break;
                     if (resTy && resTy->isI32()) {
                         int32_t a32 = static_cast<int32_t>(a);
@@ -45,6 +68,10 @@ std::shared_ptr<IRValue> ConstantFoldingPass::foldBinary(const BinaryInst& bin) 
                     if (a == std::numeric_limits<int64_t>::min() && b == -1) break;
                     return ConstantInt::get(a / b, resTy);
                 case IROpcode::Mod:
+                    if (isUnsignedOp) {
+                        if (uMaskedB == 0) break;
+                        return ConstantInt::get(wrapIntResult(uMaskedA % uMaskedB, resTy), resTy);
+                    }
                     if (b == 0) break;
                     if (resTy && resTy->isI32()) {
                         int32_t a32 = static_cast<int32_t>(a);
@@ -58,10 +85,16 @@ std::shared_ptr<IRValue> ConstantFoldingPass::foldBinary(const BinaryInst& bin) 
                 case IROpcode::BitwiseOr:  return ConstantInt::get(wrapIntResult(ua | ub, resTy), resTy);
                 case IROpcode::BitwiseXor: return ConstantInt::get(wrapIntResult(ua ^ ub, resTy), resTy);
                 case IROpcode::ShiftLeft: {
-                    unsigned sh = (resTy && resTy->isI32()) ? (static_cast<unsigned>(b) & 31U) : (static_cast<unsigned>(b) & 63U);
+                    unsigned sh = (resTy && (resTy->isI32() || resTy->isU32() || resTy->isU16() || resTy->isU8()))
+                        ? (static_cast<unsigned>(b) & 31U) : (static_cast<unsigned>(b) & 63U);
                     return ConstantInt::get(wrapIntResult(ua << sh, resTy), resTy);
                 }
                 case IROpcode::ShiftRight: {
+                    if (isUnsignedOp) {
+                        unsigned sh = (resTy && (resTy->isU32() || resTy->isU16() || resTy->isU8()))
+                            ? (static_cast<unsigned>(b) & 31U) : (static_cast<unsigned>(b) & 63U);
+                        return ConstantInt::get(wrapIntResult(uMaskedA >> sh, resTy), resTy);
+                    }
                     if (resTy && resTy->isI32()) {
                         unsigned sh = static_cast<unsigned>(b) & 31U;
                         return ConstantInt::get(static_cast<int64_t>(static_cast<int32_t>(a) >> sh), resTy);
@@ -69,12 +102,30 @@ std::shared_ptr<IRValue> ConstantFoldingPass::foldBinary(const BinaryInst& bin) 
                     return ConstantInt::get(a >> (b & 63), resTy);
                 }
 
-                case IROpcode::Equal:        return ConstantBool::get(a == b);
-                case IROpcode::NotEqual:     return ConstantBool::get(a != b);
-                case IROpcode::Less:         return ConstantBool::get(a < b);
-                case IROpcode::LessEqual:    return ConstantBool::get(a <= b);
-                case IROpcode::Greater:      return ConstantBool::get(a > b);
-                case IROpcode::GreaterEqual: return ConstantBool::get(a >= b);
+                case IROpcode::Equal:
+                    if (lhsTy && lhsTy->isUnsignedInteger()) return ConstantBool::get(uMaskedA == uMaskedB);
+                    if (lhsTy && (lhsTy->isI32() || lhsTy->isEnum())) return ConstantBool::get(static_cast<int32_t>(a) == static_cast<int32_t>(b));
+                    return ConstantBool::get(a == b);
+                case IROpcode::NotEqual:
+                    if (lhsTy && lhsTy->isUnsignedInteger()) return ConstantBool::get(uMaskedA != uMaskedB);
+                    if (lhsTy && (lhsTy->isI32() || lhsTy->isEnum())) return ConstantBool::get(static_cast<int32_t>(a) != static_cast<int32_t>(b));
+                    return ConstantBool::get(a != b);
+                case IROpcode::Less:
+                    if (lhsTy && lhsTy->isUnsignedInteger()) return ConstantBool::get(uMaskedA < uMaskedB);
+                    if (lhsTy && (lhsTy->isI32() || lhsTy->isEnum())) return ConstantBool::get(static_cast<int32_t>(a) < static_cast<int32_t>(b));
+                    return ConstantBool::get(a < b);
+                case IROpcode::LessEqual:
+                    if (lhsTy && lhsTy->isUnsignedInteger()) return ConstantBool::get(uMaskedA <= uMaskedB);
+                    if (lhsTy && (lhsTy->isI32() || lhsTy->isEnum())) return ConstantBool::get(static_cast<int32_t>(a) <= static_cast<int32_t>(b));
+                    return ConstantBool::get(a <= b);
+                case IROpcode::Greater:
+                    if (lhsTy && lhsTy->isUnsignedInteger()) return ConstantBool::get(uMaskedA > uMaskedB);
+                    if (lhsTy && (lhsTy->isI32() || lhsTy->isEnum())) return ConstantBool::get(static_cast<int32_t>(a) > static_cast<int32_t>(b));
+                    return ConstantBool::get(a > b);
+                case IROpcode::GreaterEqual:
+                    if (lhsTy && lhsTy->isUnsignedInteger()) return ConstantBool::get(uMaskedA >= uMaskedB);
+                    if (lhsTy && (lhsTy->isI32() || lhsTy->isEnum())) return ConstantBool::get(static_cast<int32_t>(a) >= static_cast<int32_t>(b));
+                    return ConstantBool::get(a >= b);
 
                 case IROpcode::LogicalAnd:   return ConstantBool::get((a != 0) && (b != 0));
                 case IROpcode::LogicalOr:    return ConstantBool::get((a != 0) || (b != 0));
@@ -168,9 +219,13 @@ std::shared_ptr<IRValue> ConstantFoldingPass::foldCast(const CastInst& cast) {
     if (auto cInt = dynamic_cast<const ConstantInt*>(op.get())) {
         int64_t val = cInt->getValue();
         if (cast.getType()->isInteger()) {
-            return ConstantInt::get(val, cast.getType());
+            return ConstantInt::get(wrapIntResult(static_cast<uint64_t>(val), cast.getType()), cast.getType());
         }
         if (cast.getType()->isFloatingPoint()) {
+            if (op->getType() && op->getType()->isUnsignedInteger()) {
+                uint64_t uval = maskUnsignedOperand(static_cast<uint64_t>(val), op->getType());
+                return ConstantFloat::get(static_cast<double>(uval), cast.getType());
+            }
             return ConstantFloat::get(static_cast<double>(val), cast.getType());
         }
         if (cast.getType()->isBoolean()) {
@@ -180,8 +235,12 @@ std::shared_ptr<IRValue> ConstantFoldingPass::foldCast(const CastInst& cast) {
         double val = cFloat->getValue();
         if (cast.getType()->isInteger()) {
             if (!std::isfinite(val)) return nullptr;
+            if (cast.getType()->isUnsignedInteger()) {
+                if (val < 0.0 || val >= 18446744073709551616.0) return nullptr;
+                return ConstantInt::get(wrapIntResult(static_cast<uint64_t>(val), cast.getType()), cast.getType());
+            }
             if (val < -9223372036854775808.0 || val >= 9223372036854775808.0) return nullptr;
-            return ConstantInt::get(static_cast<int64_t>(val), cast.getType());
+            return ConstantInt::get(wrapIntResult(static_cast<uint64_t>(static_cast<int64_t>(val)), cast.getType()), cast.getType());
         }
         if (cast.getType()->isFloatingPoint()) {
             return ConstantFloat::get(val, cast.getType());

@@ -55,6 +55,10 @@ struct ActiveRuntimeDefaults {
     bool showSourceContext = true;
     int64_t memoryLimitBytes = 0;
     int64_t arenaInitialBytes = 0;
+    bool allowUrlFopen = false;
+    bool verboseCodegen = false;
+    std::string runtimePath;
+    std::vector<std::filesystem::path> includePaths;
 };
 
 static ActiveRuntimeDefaults g_runtimeDefaults;
@@ -65,7 +69,9 @@ static void applyEmitterDefaults(sph::DiagnosticEmitter& emitter) {
 }
 
 static void injectRuntimeLimits(sph::IRModule& module) {
-    if (g_runtimeDefaults.memoryLimitBytes <= 0 && g_runtimeDefaults.arenaInitialBytes <= 0) {
+    if (g_runtimeDefaults.memoryLimitBytes <= 0 &&
+        g_runtimeDefaults.arenaInitialBytes <= 0 &&
+        !g_runtimeDefaults.allowUrlFopen) {
         return;
     }
     sph::IRFunction* mainFn = module.getFunction("main");
@@ -81,16 +87,29 @@ static void injectRuntimeLimits(sph::IRModule& module) {
            entryInsts[insertPos]->getOpcode() == sph::IROpcode::Alloca) {
         ++insertPos;
     }
-    auto cfgCall = std::make_shared<sph::CallInst>(
-        "sph_runtime_configure_limits",
-        std::vector<std::shared_ptr<sph::IRValue>>{
-            sph::ConstantInt::get(g_runtimeDefaults.memoryLimitBytes, sph::Type::getI64()),
-            sph::ConstantInt::get(g_runtimeDefaults.arenaInitialBytes, sph::Type::getI64())
-        },
-        sph::Type::getVoid(),
-        "");
-    cfgCall->setParent(entryBb.get());
-    entryBb->insertInstruction(insertPos, cfgCall);
+    if (g_runtimeDefaults.memoryLimitBytes > 0 || g_runtimeDefaults.arenaInitialBytes > 0) {
+        auto cfgCall = std::make_shared<sph::CallInst>(
+            "sph_runtime_configure_limits",
+            std::vector<std::shared_ptr<sph::IRValue>>{
+                sph::ConstantInt::get(g_runtimeDefaults.memoryLimitBytes, sph::Type::getI64()),
+                sph::ConstantInt::get(g_runtimeDefaults.arenaInitialBytes, sph::Type::getI64())
+            },
+            sph::Type::getVoid(),
+            "");
+        cfgCall->setParent(entryBb.get());
+        entryBb->insertInstruction(insertPos++, cfgCall);
+    }
+    if (g_runtimeDefaults.allowUrlFopen) {
+        auto fopenCall = std::make_shared<sph::CallInst>(
+            "sph_runtime_set_allow_url_fopen",
+            std::vector<std::shared_ptr<sph::IRValue>>{
+                sph::ConstantInt::get(1, sph::Type::getI32())
+            },
+            sph::Type::getVoid(),
+            "");
+        fopenCall->setParent(entryBb.get());
+        entryBb->insertInstruction(insertPos++, fopenCall);
+    }
     mainFn->invalidateDefUse();
 }
 
@@ -256,7 +275,12 @@ int cmdFmt(const std::string& path, bool checkOnly, bool toStdout) {
 /// Locates a named SantientPHP runtime archive across build, install, and env directories.
 std::filesystem::path findArchiveByName(const std::string& archiveName) {
     std::vector<std::filesystem::path> candidates;
-
+    if (!g_runtimeDefaults.runtimePath.empty()) {
+        std::filesystem::path rtBase(g_runtimeDefaults.runtimePath);
+        candidates.push_back(rtBase / archiveName);
+        candidates.push_back(rtBase / "lib" / archiveName);
+        candidates.push_back(rtBase / "build" / "lib" / archiveName);
+    }
     std::filesystem::path exeDir = getExecutableDir();
     candidates.push_back(exeDir / archiveName);
     candidates.push_back(exeDir / "lib" / archiveName);
@@ -377,7 +401,7 @@ std::unique_ptr<sph::IRModule> compileToIR(const std::string& path, sph::SourceM
     }
 
     uint32_t fileId = *fileIdOpt;
-    sph::Parser parser(fileId, sourceManager, &emitter);
+    sph::Parser parser(fileId, sourceManager, &emitter, nullptr, g_runtimeDefaults.includePaths);
 
     auto program = parser.parseProgram();
     if (emitter.hasErrors() || !program) {
@@ -547,6 +571,7 @@ static RuntimeDeps analyzeModuleRuntimeDeps(const sph::IRModule& module) {
                    sym.rfind("sph_mutex_", 0) == 0 ||
                    sym.rfind("sph_atomic_", 0) == 0 ||
                    sym.rfind("sph_promise_", 0) == 0 ||
+                   sym.rfind("sph_cancel_token_", 0) == 0 ||
                    sym.rfind("sph_event_loop_", 0) == 0 ||
                    sym.rfind("sph_sleep", 0) == 0 ||
                    sym.rfind("sph_fiber_", 0) == 0 ||
@@ -604,7 +629,7 @@ static std::vector<std::filesystem::path> resolveModularRuntimeLibs(const Runtim
         auto compatLib = findArchiveByName("libsph_compat.a");
         if (std::filesystem::exists(compatLib, ec)) libs.push_back(compatLib);
     }
-    if (deps.needsNet) {
+    if (deps.needsNet || deps.needsCompat) {
         auto netLib = findArchiveByName("libsph_net.a");
         if (std::filesystem::exists(netLib, ec)) libs.push_back(netLib);
     }
@@ -613,7 +638,7 @@ static std::vector<std::filesystem::path> resolveModularRuntimeLibs(const Runtim
         if (std::filesystem::exists(asyncLib, ec)) libs.push_back(asyncLib);
     }
     libs.push_back(coreLib);
-    outLinkNetwork = deps.needsNet;
+    outLinkNetwork = deps.needsNet || deps.needsCompat;
     return libs;
 }
 
@@ -772,6 +797,7 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
         std::ostringstream oss;
         oss << "abi-" << SPH_VERSION_STRING;
         std::error_code ec;
+        std::vector<std::filesystem::path> candidates;
         std::filesystem::path exeDir = getExecutableDir();
         for (const char* cand : {"sphc.exe", "sphc"}) {
             std::filesystem::path p = exeDir / cand;
@@ -783,13 +809,17 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
                 break;
             }
         }
-        std::filesystem::path coreLib = findArchiveByName("libsph_core.a");
-        if (!coreLib.empty() && std::filesystem::exists(coreLib, ec)) {
-            auto sz = std::filesystem::file_size(coreLib, ec);
-            auto mt = static_cast<long long>(
-                std::filesystem::last_write_time(coreLib, ec).time_since_epoch().count());
-            oss << ":core=" << sz << "@" << mt;
+        for (const char* libName : {"libsph_core.a", "libsph_runtime.a", "libsph_async.a",
+                                    "libsph_compat.a", "libsph_net.a", "libsph_gui.a"}) {
+            std::filesystem::path libPath = findArchiveByName(libName);
+            if (!libPath.empty() && std::filesystem::exists(libPath, ec)) {
+                auto sz = std::filesystem::file_size(libPath, ec);
+                auto mt = static_cast<long long>(
+                    std::filesystem::last_write_time(libPath, ec).time_since_epoch().count());
+                oss << ":" << libName << "=" << sz << "@" << mt;
+            }
         }
+        oss << ":url_fopen=" << (g_runtimeDefaults.allowUrlFopen ? 1 : 0);
         return oss.str();
     };
 
@@ -828,6 +858,11 @@ int cmdBuild(const std::string& path, std::string outExe, bool forceDynamic = fa
         }
     }
 
+    if (!srcPath.empty() && g_runtimeDefaults.verboseCodegen) {
+        std::cerr << "[sphc] verbose_codegen: target=" << target.getCanonicalTriple()
+                  << " backend=" << (effectiveLlvm ? "llvm" : "native")
+                  << " opt=" << sph::optimizationLevelToString(optLevel) << "\n";
+    }
     std::string irTextForCache;
     if (linkInputPath.empty()) {
         int emitRes = effectiveLlvm
@@ -961,7 +996,7 @@ static int runSphTestFile(const std::string& filePath, const std::string& filter
         return 1;
     }
 
-    sph::Parser parser(*fileIdOpt, sourceManager, &emitter);
+    sph::Parser parser(*fileIdOpt, sourceManager, &emitter, nullptr, g_runtimeDefaults.includePaths);
     auto program = parser.parseProgram();
     if (emitter.hasErrors() || !program) {
         std::cerr << emitter.getErrorCount() << " syntax error(s) in " << filePath << "\n";
@@ -985,7 +1020,8 @@ static int runSphTestFile(const std::string& filePath, const std::string& filter
             return 0;
         }
         std::cout << "Running test script: " << filePath << "\n";
-        return cmdRun(filePath, false, optLevel, debugInfo, target, false, "", {}, {}, true, checkBounds, sanitizeFlags);
+        return cmdRun(filePath, false, optLevel, debugInfo, target, false, "", {}, {}, true, checkBounds, sanitizeFlags,
+                      false, false, false, verifyEachPass);
     }
 
     sph::SemanticAnalyzer analyzer(emitter);
@@ -1197,6 +1233,7 @@ int cmdTest(const std::string& path, sph::OptimizationLevel optLevel = sph::Opti
         return cmdTest("tests", optLevel, debugInfo, target, filter, checkBounds, sanitizeFlags, verifyEachPass);
     }
 
+    std::vector<std::filesystem::path> candidates;
     std::filesystem::path exeDir = getExecutableDir();
     std::vector<std::filesystem::path> testBins = {
         exeDir / "sph_tests.exe",
@@ -1298,7 +1335,7 @@ int cmdDoc(const std::string& inputPath, const std::string& outputPath, std::str
         }
 
         sph::DiagnosticEmitter emitter(sourceManager);
-        sph::Parser parser(*fileIdOpt, sourceManager, &emitter);
+        sph::Parser parser(*fileIdOpt, sourceManager, &emitter, nullptr, g_runtimeDefaults.includePaths);
         auto program = parser.parseProgram();
         if (!program || emitter.hasErrors()) {
             std::cerr << "warning: errors parsing " << p.string() << ", documentation may be partial\n";
@@ -1419,6 +1456,9 @@ int cmdPkg(int argc, char* argv[]) {
             } else if (arg.rfind("--git=", 0) == 0) {
                 loc = std::string(arg.substr(6));
                 isGit = true;
+            } else {
+                std::cerr << "error: unknown option '" << arg << "' for 'pkg add'\n";
+                return 1;
             }
         }
 
@@ -1451,6 +1491,9 @@ int cmdPkg(int argc, char* argv[]) {
             std::string_view arg = argv[i];
             if (arg.rfind("--pubkey=", 0) == 0) {
                 pubkeyHex = std::string(arg.substr(9));
+            } else {
+                std::cerr << "error: unknown option '" << arg << "' for 'pkg verify'\n";
+                return 1;
             }
         }
         if (!sph::PackageManager::verifyLockfile(".", err, pubkeyHex)) {
@@ -1714,11 +1757,6 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    if (arg1 == "doctor") {
-        sph::Doctor doctor;
-        return doctor.report(std::cout);
-    }
-
     if (arg1 == "bench" || arg1 == "benchmark") {
         auto res = sph::Process::run("python", {"tools/benchmarks/run_benchmarks.py"});
         return res.started ? res.exitCode : 1;
@@ -1962,8 +2000,16 @@ int main(int argc, char* argv[]) {
         } else if (a == "--mode=strict") {
             forceDynamic = false;
             modeExplicit = true;
-        } else if (!a.empty() && a[0] != '-' && srcFile.empty()) {
+        } else if (a == "--verbose") {
+            g_runtimeDefaults.verboseCodegen = true;
+        } else if (!a.empty() && a[0] == '-') {
+            std::cerr << "error: unknown option '" << a << "'\n";
+            return 1;
+        } else if (!a.empty() && srcFile.empty()) {
             srcFile = std::string(a);
+        } else {
+            std::cerr << "error: unexpected positional argument '" << a << "'\n";
+            return 1;
         }
     }
 
@@ -1992,6 +2038,25 @@ int main(int argc, char* argv[]) {
         if (iniCfg->arenaInitialBytes) {
             g_runtimeDefaults.arenaInitialBytes = *iniCfg->arenaInitialBytes;
         }
+        if (iniCfg->allowUrlFopen) {
+            g_runtimeDefaults.allowUrlFopen = *iniCfg->allowUrlFopen;
+        }
+        if (iniCfg->verboseCodegen) {
+            g_runtimeDefaults.verboseCodegen = *iniCfg->verboseCodegen;
+        }
+        if (iniCfg->runtimePath) {
+            g_runtimeDefaults.runtimePath = *iniCfg->runtimePath;
+        }
+        for (const auto& ip : iniCfg->includePaths) {
+            g_runtimeDefaults.includePaths.emplace_back(ip);
+        }
+    }
+
+    if (arg1 == "doctor") {
+        sph::Doctor doctor;
+        std::optional<std::filesystem::path> explicitDocCfg;
+        if (configExplicit) explicitDocCfg = std::filesystem::path(configPath);
+        return doctor.report(std::cout, explicitDocCfg);
     }
     if (noColorExplicit) {
         g_runtimeDefaults.colorDiagnostics = false;

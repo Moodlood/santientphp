@@ -1,12 +1,36 @@
 #include "LLVMEmitter.hpp"
+#include "compiler/Version.hpp"
 #include "compiler/ir/IRBasicBlock.hpp"
 #include "compiler/ir/IRFunction.hpp"
 #include "compiler/ir/IRInstruction.hpp"
+#include <algorithm>
 #include <functional>
 #include <iostream>
 #include <unordered_set>
 
 namespace sph {
+
+bool LLVMEmitter::isAggregateType(const Type& type) noexcept {
+    TypeKind k = type.getKind();
+    return k == TypeKind::Struct || k == TypeKind::Class || k == TypeKind::Union ||
+           k == TypeKind::Array || k == TypeKind::Slice || k == TypeKind::Interface ||
+           k == TypeKind::Option || k == TypeKind::Result || k == TypeKind::Closure ||
+           k == TypeKind::String || k == TypeKind::StringBuf || k == TypeKind::FmtBuf;
+}
+
+size_t LLVMEmitter::getAggregateByteSize(const Type& type) noexcept {
+    if (type.isSlice() || type.isInterface()) {
+        return std::max<size_t>(16, type.getSize());
+    }
+    return type.getSize();
+}
+
+std::string LLVMEmitter::mapValueType(const Type& type) {
+    if (isAggregateType(type)) {
+        return "ptr";
+    }
+    return mapType(type);
+}
 
 std::string LLVMEmitter::mapType(const Type& type) {
     switch (type.getKind()) {
@@ -63,8 +87,26 @@ std::string LLVMEmitter::formatValue(const IRValue& val) const {
             }
             return "null";
         }
-        if (val.getType()->isBoolean()) {
+        const auto& ty = val.getType();
+        if (ty && ty->isBoolean()) {
             return (val.getName() == "true") ? "1" : "0";
+        }
+        if (ty && ty->isFloatingPoint()) {
+            std::string s = val.getName();
+            if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+                s.find('E') == std::string::npos && s.rfind("0x", 0) != 0) {
+                s += ".0";
+            }
+            return s;
+        }
+        if (ty && (ty->isPointer() || ty->isRc() || ty->isArc() || ty->isBox() ||
+                   ty->isArena() || ty->isVector() || ty->isDynamic() ||
+                   ty->isFunction() || isAggregateType(*ty))) {
+            if (const auto* ci = dynamic_cast<const ConstantInt*>(&val)) {
+                if (ci->getValue() == 0) return "null";
+                return "inttoptr (i64 " + std::to_string(ci->getValue()) + " to ptr)";
+            }
+            if (val.getName() == "0" || val.getName() == "null") return "null";
         }
         return val.getName();
     }
@@ -180,6 +222,7 @@ void LLVMEmitter::emit(const IRModule& module) {
     }
 
     // Runtime declarations
+    m_out << "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg)\n";
     m_out << "declare void @sph_println_i32(i32)\n";
     m_out << "declare void @sph_println_i64(i64)\n";
     m_out << "declare void @sph_println_f32(float)\n";
@@ -380,7 +423,7 @@ void LLVMEmitter::emit(const IRModule& module) {
     m_out << "declare void @sph_exception_pop_frame()\n";
     m_out << "declare void @sph_exception_throw(ptr)\n";
     m_out << "declare ptr @sph_exception_get_current()\n";
-    m_out << "declare i32 @sph_setjmp(ptr)\n";
+    m_out << "declare i32 @sph_setjmp(ptr) #0\n";
     m_out << "declare ptr @sph_pdo_open(ptr, ptr, ptr)\n";
     m_out << "declare void @sph_pdo_close(ptr)\n";
     m_out << "declare i64 @sph_pdo_exec(ptr, ptr)\n";
@@ -473,11 +516,46 @@ void LLVMEmitter::emit(const IRModule& module) {
         "sph_file_read", "sph_file_write", "sph_file_append", "sph_file_exists", "sph_file_delete",
         "sph_process_exit", "sph_env_get", "sph_env_set", "sph_string_len", "sph_string_concat",
         "sph_string_append", "sph_string_eq", "sph_string_slice",
-        "sph_vec_create", "sph_vec_push", "sph_http_get",
+        "sph_vec_create", "sph_vec_push", "sph_vec_pop", "sph_vec_get", "sph_vec_set",
+        "sph_vec_len", "sph_vec_cap", "sph_vec_destroy",
+        "sph_panic", "sph_print_backtrace", "sph_trap_bounds", "sph_trap_null",
+        "sph_install_crash_handler", "sph_test_exec", "sph_test_last_panic", "sph_test_summary",
+        "sph_result_create_ok", "sph_result_create_err", "sph_result_is_ok",
+        "sph_result_is_err", "sph_result_unwrap", "sph_result_destroy",
+        "sph_value_create_null", "sph_value_create_bool", "sph_value_create_int",
+        "sph_value_create_float", "sph_value_create_string", "sph_value_create_array",
+        "sph_value_destroy", "sph_value_get_type", "sph_value_to_bool",
+        "sph_value_to_int", "sph_value_to_float", "sph_value_to_string",
+        "sph_dynamic_add", "sph_dynamic_sub", "sph_dynamic_mul", "sph_dynamic_div",
+        "sph_dynamic_mod", "sph_dynamic_concat", "sph_dynamic_eq", "sph_dynamic_ne",
+        "sph_dynamic_lt", "sph_dynamic_le", "sph_dynamic_gt", "sph_dynamic_ge",
+        "sph_echo_value", "sph_echo_string", "sph_echo_i32", "sph_echo_i64",
+        "sph_echo_f64", "sph_echo_bool", "sph_var_dump",
+        "sph_value_create_array_empty", "sph_array_create", "sph_array_get",
+        "sph_array_set", "sph_array_append", "sph_array_count", "sph_array_destroy",
+        "sph_exception_push_frame", "sph_exception_pop_frame", "sph_exception_throw",
+        "sph_exception_get_current", "sph_setjmp",
+        "sph_pdo_open", "sph_pdo_close", "sph_pdo_exec", "sph_pdo_query",
+        "sph_pdo_prepare", "sph_pdo_last_insert_id",
+        "sph_pdostatement_execute", "sph_pdostatement_fetch", "sph_pdostatement_fetch_all",
+        "sph_pdostatement_row_count", "sph_pdostatement_column_count", "sph_pdostatement_close",
+        "sph_curl_init", "sph_curl_setopt", "sph_curl_exec", "sph_curl_getinfo", "sph_curl_close",
+        "sph_http_get",
+        "sph_atomic_load_i32", "sph_atomic_store_i32", "sph_atomic_fetch_add_i32",
+        "sph_atomic_fetch_sub_i32", "sph_atomic_exchange_i32", "sph_atomic_compare_exchange_i32",
+        "sph_atomic_load_i64", "sph_atomic_store_i64", "sph_atomic_fetch_add_i64",
+        "sph_atomic_fetch_sub_i64", "sph_atomic_exchange_i64", "sph_atomic_compare_exchange_i64",
+        "sph_atomic_load_bool", "sph_atomic_store_bool", "sph_atomic_exchange_bool",
+        "sph_atomic_compare_exchange_bool",
+        "sph_thread_spawn", "sph_thread_join", "sph_thread_sleep_ms",
+        "sph_promise_create", "sph_promise_resolve", "sph_promise_reject",
+        "sph_promise_is_ready", "sph_promise_get_value", "sph_promise_await",
+        "sph_event_loop_init", "sph_event_loop_spawn", "sph_event_loop_yield", "sph_event_loop_run",
         "sph_crypto_zero", "sph_crypto_sha256", "sph_crypto_timingsafe_eq",
         "sph_crypto_hmac_sha256", "sph_crypto_hmac_sha256_verify"
     };
 
+    m_castTmpCounter = 0;
     for (const auto& fn : module.getFunctions()) {
         if (fn->isDeclaration() && kPredeclaredRuntimeSymbols.count(fn->getName()) > 0) {
             continue;
@@ -485,6 +563,8 @@ void LLVMEmitter::emit(const IRModule& module) {
         emitFunction(*fn);
         m_out << "\n";
     }
+
+    m_out << "attributes #0 = { returns_twice }\n\n";
 
     if (m_debugInfo) {
         m_out << "; Debug metadata\n";
@@ -500,46 +580,92 @@ void LLVMEmitter::emit(const IRModule& module) {
             if (c == '\\') c = '/';
         }
 
-        m_out << "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: \"sphc 0.1\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n";
+        m_out << "!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: \"sphc " << SPH_VERSION_STRING << "\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n";
         m_out << "!1 = !DIFile(filename: \"" << mainFile << "\", directory: \".\")\n";
         m_out << "!2 = !{i32 7, !\"Dwarf Version\", i32 4}\n";
         m_out << "!3 = !{i32 2, !\"Debug Info Version\", i32 3}\n";
-        m_out << "!4 = !{!\"sphc 0.1\"}\n";
+        m_out << "!4 = !{!\"sphc " << SPH_VERSION_STRING << "\"}\n";
     }
 }
 
 void LLVMEmitter::emitFunction(const IRFunction& fn) {
     if (fn.isDeclaration()) {
-        auto declMap = [&](const Type& t) {
-            return t.isString() ? std::string("ptr") : mapType(t);
-        };
-        m_out << "declare " << declMap(*fn.getReturnType()) << " @" << fn.getName() << "(";
+        bool isSretDecl = fn.getName().rfind("sph_", 0) != 0 &&
+                          fn.getReturnType() && isAggregateType(*fn.getReturnType()) &&
+                          getAggregateByteSize(*fn.getReturnType()) > 0;
+        if (isSretDecl) {
+            m_out << "declare void @" << fn.getName() << "(ptr";
+            const auto& params = fn.getParameters();
+            for (const auto& p : params) {
+                m_out << ", " << mapValueType(*p->getType());
+            }
+            m_out << ")\n";
+            return;
+        }
+        m_out << "declare " << mapValueType(*fn.getReturnType()) << " @" << fn.getName() << "(";
         const auto& params = fn.getParameters();
         for (size_t i = 0; i < params.size(); ++i) {
             if (i > 0) m_out << ", ";
-            m_out << declMap(*params[i]->getType());
+            m_out << mapValueType(*params[i]->getType());
         }
         m_out << ")\n";
         return;
     }
 
-    m_out << "define " << mapType(*fn.getReturnType()) << " @" << fn.getName() << "(";
-    const auto& params = fn.getParameters();
-    for (size_t i = 0; i < params.size(); ++i) {
-        if (i > 0) m_out << ", ";
-        m_out << mapType(*params[i]->getType()) << " " << formatValue(*params[i]);
-    }
-    m_out << ") {\n";
+    m_currentFnSret = fn.getReturnType() && isAggregateType(*fn.getReturnType()) &&
+                      getAggregateByteSize(*fn.getReturnType()) > 0;
+    m_currentFnSretSize = m_currentFnSret ? getAggregateByteSize(*fn.getReturnType()) : 0;
 
+    // Collect sret temporary allocas for aggregate-returning calls so loop calls never grow stack
+    std::vector<std::string> entryPreallocas;
     for (const auto& bb : fn.getBlocks()) {
-        emitBasicBlock(*bb);
+        if (!bb) continue;
+        for (const auto& inst : bb->getInstructions()) {
+            if (!inst || inst->getOpcode() != IROpcode::Call) continue;
+            const auto& c = static_cast<const CallInst&>(*inst);
+            bool isSretCall = (c.isIndirect() || c.getCallee().rfind("sph_", 0) != 0) &&
+                              c.getType() && isAggregateType(*c.getType()) &&
+                              getAggregateByteSize(*c.getType()) > 0;
+            if (isSretCall) {
+                entryPreallocas.push_back(formatValue(c) + " = alloca " + mapType(*c.getType()));
+            }
+        }
+    }
+
+    if (m_currentFnSret) {
+        m_out << "define void @" << fn.getName() << "(ptr %__sret";
+        const auto& params = fn.getParameters();
+        for (const auto& p : params) {
+            m_out << ", " << mapValueType(*p->getType()) << " " << formatValue(*p);
+        }
+        m_out << ") {\n";
+    } else {
+        m_out << "define " << mapValueType(*fn.getReturnType()) << " @" << fn.getName() << "(";
+        const auto& params = fn.getParameters();
+        for (size_t i = 0; i < params.size(); ++i) {
+            if (i > 0) m_out << ", ";
+            m_out << mapValueType(*params[i]->getType()) << " " << formatValue(*params[i]);
+        }
+        m_out << ") {\n";
+    }
+
+    const auto& blocks = fn.getBlocks();
+    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        emitBasicBlock(*blocks[bi], (bi == 0) ? &entryPreallocas : nullptr);
     }
 
     m_out << "}\n";
+    m_currentFnSret = false;
+    m_currentFnSretSize = 0;
 }
 
-void LLVMEmitter::emitBasicBlock(const IRBasicBlock& bb) {
+void LLVMEmitter::emitBasicBlock(const IRBasicBlock& bb, const std::vector<std::string>* entryPreallocas) {
     m_out << bb.getName() << ":\n";
+    if (entryPreallocas) {
+        for (const auto& line : *entryPreallocas) {
+            m_out << "  " << line << "\n";
+        }
+    }
     for (const auto& inst : bb.getInstructions()) {
         m_out << "  ";
         emitInstruction(*inst);
@@ -559,13 +685,43 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         }
         case IROpcode::Load: {
             const auto& loadInst = static_cast<const LoadInst&>(inst);
-            m_out << formatValue(loadInst) << " = load " << mapType(*loadInst.getType())
-                  << ", ptr " << formatValue(*loadInst.getPointer());
+            if (loadInst.getType() && isAggregateType(*loadInst.getType()) &&
+                getAggregateByteSize(*loadInst.getType()) > 0) {
+                m_out << formatValue(loadInst) << " = getelementptr i8, ptr "
+                      << formatValue(*loadInst.getPointer()) << ", i32 0";
+            } else {
+                m_out << formatValue(loadInst) << " = load " << mapValueType(*loadInst.getType())
+                      << ", ptr " << formatValue(*loadInst.getPointer());
+            }
             break;
         }
         case IROpcode::Store: {
             const auto& storeInst = static_cast<const StoreInst&>(inst);
-            m_out << "store " << mapType(*storeInst.getValue()->getType()) << " "
+            const auto& valTy = storeInst.getValue()->getType();
+            std::shared_ptr<Type> dstElemTy = nullptr;
+            if (storeInst.getPointer()->isInstruction()) {
+                const auto* ptrInst = static_cast<const IRInstruction*>(storeInst.getPointer().get());
+                if (ptrInst->getOpcode() == IROpcode::Alloca) {
+                    dstElemTy = static_cast<const AllocaInst*>(ptrInst)->getAllocatedType();
+                } else if (ptrInst->getOpcode() == IROpcode::GetFieldPtr ||
+                           ptrInst->getOpcode() == IROpcode::GetElementPtr) {
+                    dstElemTy = ptrInst->getType();
+                }
+            }
+            if (!dstElemTy && storeInst.getPointer()->getType() && storeInst.getPointer()->getType()->isPointer()) {
+                dstElemTy = std::static_pointer_cast<PointerType>(storeInst.getPointer()->getType())->getPointeeType();
+            }
+            if (valTy && dstElemTy && isAggregateType(*valTy) && isAggregateType(*dstElemTy)) {
+                size_t aggSize = getAggregateByteSize(*valTy);
+                if (aggSize > 0) {
+                    m_out << "call void @llvm.memcpy.p0.p0.i64(ptr "
+                          << formatValue(*storeInst.getPointer()) << ", ptr "
+                          << formatValue(*storeInst.getValue()) << ", i64 "
+                          << aggSize << ", i1 false)";
+                    break;
+                }
+            }
+            m_out << "store " << mapValueType(*valTy) << " "
                   << formatValue(*storeInst.getValue()) << ", ptr "
                   << formatValue(*storeInst.getPointer());
             break;
@@ -587,7 +743,7 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
             std::string elemType = mapType(*gep.getType());
             m_out << formatValue(gep) << " = getelementptr inbounds " << elemType
                   << ", ptr " << formatValue(*gep.getBasePtr()) << ", "
-                  << mapType(*gep.getIndex()->getType()) << " " << formatValue(*gep.getIndex());
+                  << mapValueType(*gep.getIndex()->getType()) << " " << formatValue(*gep.getIndex());
             break;
         }
         case IROpcode::AddressOf: {
@@ -598,7 +754,7 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         }
         case IROpcode::Phi: {
             const auto& phi = static_cast<const PhiInst&>(inst);
-            m_out << formatValue(phi) << " = phi " << mapType(*phi.getType()) << " ";
+            m_out << formatValue(phi) << " = phi " << mapValueType(*phi.getType()) << " ";
             const auto& incoming = phi.getIncoming();
             for (size_t i = 0; i < incoming.size(); ++i) {
                 if (i > 0) m_out << ", ";
@@ -625,17 +781,18 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
                     default:            opStr = "fadd"; break;
                 }
             } else {
+                bool isUnsigned = binInst.getType()->isUnsignedInteger();
                 switch (binInst.getOpcode()) {
                     case IROpcode::Add: opStr = "add"; break;
                     case IROpcode::Sub: opStr = "sub"; break;
                     case IROpcode::Mul: opStr = "mul"; break;
-                    case IROpcode::Div: opStr = "sdiv"; break;
-                    case IROpcode::Mod: opStr = "srem"; break;
+                    case IROpcode::Div: opStr = isUnsigned ? "udiv" : "sdiv"; break;
+                    case IROpcode::Mod: opStr = isUnsigned ? "urem" : "srem"; break;
                     default:            opStr = "add"; break;
                 }
             }
             m_out << formatValue(binInst) << " = " << opStr << " "
-                  << mapType(*binInst.getLhs()->getType()) << " "
+                  << mapValueType(*binInst.getLhs()->getType()) << " "
                   << formatValue(*binInst.getLhs()) << ", " << formatValue(*binInst.getRhs());
             break;
         }
@@ -646,7 +803,8 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         case IROpcode::Greater:
         case IROpcode::GreaterEqual: {
             const auto& binInst = static_cast<const BinaryInst&>(inst);
-            if (binInst.getLhs()->getType()->isFloatingPoint()) {
+            const auto& lhsTy = binInst.getLhs()->getType();
+            if (lhsTy->isFloatingPoint()) {
                 std::string cmpPred;
                 switch (binInst.getOpcode()) {
                     case IROpcode::Equal:        cmpPred = "oeq"; break;
@@ -658,21 +816,24 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
                     default:                     cmpPred = "oeq"; break;
                 }
                 m_out << formatValue(binInst) << " = fcmp " << cmpPred << " "
-                      << mapType(*binInst.getLhs()->getType()) << " "
+                      << mapValueType(*lhsTy) << " "
                       << formatValue(*binInst.getLhs()) << ", " << formatValue(*binInst.getRhs());
             } else {
+                bool isUnsigned = lhsTy->isUnsignedInteger() || lhsTy->isPointer() ||
+                                  lhsTy->isBoolean() || lhsTy->isRc() || lhsTy->isArc() ||
+                                  lhsTy->isBox() || lhsTy->isDynamic() || lhsTy->isFunction();
                 std::string cmpPred;
                 switch (binInst.getOpcode()) {
                     case IROpcode::Equal:        cmpPred = "eq"; break;
                     case IROpcode::NotEqual:     cmpPred = "ne"; break;
-                    case IROpcode::Less:         cmpPred = "slt"; break;
-                    case IROpcode::LessEqual:    cmpPred = "sle"; break;
-                    case IROpcode::Greater:      cmpPred = "sgt"; break;
-                    case IROpcode::GreaterEqual: cmpPred = "sge"; break;
+                    case IROpcode::Less:         cmpPred = isUnsigned ? "ult" : "slt"; break;
+                    case IROpcode::LessEqual:    cmpPred = isUnsigned ? "ule" : "sle"; break;
+                    case IROpcode::Greater:      cmpPred = isUnsigned ? "ugt" : "sgt"; break;
+                    case IROpcode::GreaterEqual: cmpPred = isUnsigned ? "uge" : "sge"; break;
                     default:                     cmpPred = "eq"; break;
                 }
                 m_out << formatValue(binInst) << " = icmp " << cmpPred << " "
-                      << mapType(*binInst.getLhs()->getType()) << " "
+                      << mapValueType(*lhsTy) << " "
                       << formatValue(*binInst.getLhs()) << ", " << formatValue(*binInst.getRhs());
             }
             break;
@@ -691,27 +852,28 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         case IROpcode::ShiftLeft:
         case IROpcode::ShiftRight: {
             const auto& binInst = static_cast<const BinaryInst&>(inst);
+            bool isUnsigned = binInst.getType() && (binInst.getType()->isUnsignedInteger() || binInst.getType()->isBoolean());
             std::string opStr;
             switch (binInst.getOpcode()) {
                 case IROpcode::BitwiseAnd: opStr = "and"; break;
                 case IROpcode::BitwiseOr:  opStr = "or"; break;
                 case IROpcode::BitwiseXor: opStr = "xor"; break;
                 case IROpcode::ShiftLeft:  opStr = "shl"; break;
-                case IROpcode::ShiftRight: opStr = "ashr"; break;
+                case IROpcode::ShiftRight: opStr = isUnsigned ? "lshr" : "ashr"; break;
                 default: break;
             }
             m_out << formatValue(binInst) << " = " << opStr << " "
-                  << mapType(*binInst.getLhs()->getType()) << " "
+                  << mapValueType(*binInst.getLhs()->getType()) << " "
                   << formatValue(*binInst.getLhs()) << ", " << formatValue(*binInst.getRhs());
             break;
         }
         case IROpcode::Negate: {
             const auto& unInst = static_cast<const UnaryInst&>(inst);
             if (unInst.getType()->isFloatingPoint()) {
-                m_out << formatValue(unInst) << " = fneg " << mapType(*unInst.getType()) << " "
+                m_out << formatValue(unInst) << " = fneg " << mapValueType(*unInst.getType()) << " "
                       << formatValue(*unInst.getOperand());
             } else {
-                m_out << formatValue(unInst) << " = sub " << mapType(*unInst.getType()) << " 0, "
+                m_out << formatValue(unInst) << " = sub " << mapValueType(*unInst.getType()) << " 0, "
                       << formatValue(*unInst.getOperand());
             }
             break;
@@ -723,7 +885,7 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         }
         case IROpcode::BitwiseNot: {
             const auto& unInst = static_cast<const UnaryInst&>(inst);
-            m_out << formatValue(unInst) << " = xor " << mapType(*unInst.getType()) << " "
+            m_out << formatValue(unInst) << " = xor " << mapValueType(*unInst.getType()) << " "
                   << formatValue(*unInst.getOperand()) << ", -1";
             break;
         }
@@ -731,38 +893,71 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
             const auto& castInst = static_cast<const CastInst&>(inst);
             auto srcType = castInst.getOperand()->getType();
             auto dstType = castInst.getType();
-            std::string castOp = "bitcast";
+            std::string srcLlvm = mapValueType(*srcType);
+            std::string dstLlvm = mapValueType(*dstType);
+            std::string srcVal = formatValue(*castInst.getOperand());
+            std::string dstVal = formatValue(castInst);
 
-            if (srcType->isPointer() && dstType->isInteger()) {
+            if (srcLlvm == "ptr" && dstLlvm == "ptr") {
+                m_out << dstVal << " = getelementptr i8, ptr " << srcVal << ", i32 0";
+                break;
+            }
+            if (dstType->isBoolean()) {
+                if (srcType->isBoolean()) {
+                    m_out << dstVal << " = xor i1 " << srcVal << ", false";
+                } else if (srcLlvm == "ptr") {
+                    m_out << dstVal << " = icmp ne ptr " << srcVal << ", null";
+                } else if (srcType->isFloatingPoint()) {
+                    m_out << dstVal << " = fcmp une " << srcLlvm << " " << srcVal << ", 0.0";
+                } else {
+                    m_out << dstVal << " = icmp ne " << srcLlvm << " " << srcVal << ", 0";
+                }
+                break;
+            }
+            if (srcType->isBoolean() && dstType->isInteger()) {
+                m_out << dstVal << " = zext i1 " << srcVal << " to " << dstLlvm;
+                break;
+            }
+            if (srcType->isBoolean() && dstType->isFloatingPoint()) {
+                m_out << dstVal << " = uitofp i1 " << srcVal << " to " << dstLlvm;
+                break;
+            }
+
+            std::string castOp = "bitcast";
+            if (srcLlvm == "ptr" && dstType->isInteger()) {
                 castOp = "ptrtoint";
-            } else if (srcType->isInteger() && dstType->isPointer()) {
+            } else if (srcType->isInteger() && dstLlvm == "ptr") {
                 castOp = "inttoptr";
             } else if (srcType->isInteger() && dstType->isInteger()) {
                 if (srcType->getSize() < dstType->getSize()) {
-                    bool isUnsigned = srcType->isU8() || srcType->isU16() || srcType->isU32() || srcType->isU64() || srcType->isUsize();
-                    castOp = isUnsigned ? "zext" : "sext";
+                    castOp = srcType->isUnsignedInteger() ? "zext" : "sext";
+                } else if (srcType->getSize() > dstType->getSize()) {
+                    castOp = "trunc";
+                } else {
+                    castOp = "bitcast";
                 }
-                else if (srcType->getSize() > dstType->getSize()) castOp = "trunc";
-                else castOp = "bitcast";
             } else if (srcType->isFloatingPoint() && dstType->isInteger()) {
-                castOp = "fptosi";
+                castOp = dstType->isUnsignedInteger() ? "fptoui" : "fptosi";
             } else if (srcType->isInteger() && dstType->isFloatingPoint()) {
-                castOp = "sitofp";
+                castOp = srcType->isUnsignedInteger() ? "uitofp" : "sitofp";
             } else if (srcType->isFloatingPoint() && dstType->isFloatingPoint()) {
                 if (srcType->getSize() < dstType->getSize()) castOp = "fpext";
                 else if (srcType->getSize() > dstType->getSize()) castOp = "fptrunc";
                 else castOp = "bitcast";
             }
 
-            m_out << formatValue(castInst) << " = " << castOp << " "
-                  << mapType(*srcType) << " " << formatValue(*castInst.getOperand())
-                  << " to " << mapType(*dstType);
+            m_out << dstVal << " = " << castOp << " "
+                  << srcLlvm << " " << srcVal << " to " << dstLlvm;
             break;
         }
         case IROpcode::Ret: {
             const auto& retInst = static_cast<const RetInst&>(inst);
-            if (retInst.hasValue()) {
-                m_out << "ret " << mapType(*retInst.getValue()->getType()) << " "
+            if (m_currentFnSret && retInst.hasValue()) {
+                m_out << "call void @llvm.memcpy.p0.p0.i64(ptr %__sret, ptr "
+                      << formatValue(*retInst.getValue()) << ", i64 "
+                      << m_currentFnSretSize << ", i1 false)\n  ret void";
+            } else if (retInst.hasValue()) {
+                m_out << "ret " << mapValueType(*retInst.getValue()->getType()) << " "
                       << formatValue(*retInst.getValue());
             } else {
                 m_out << "ret void";
@@ -783,13 +978,17 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         }
         case IROpcode::Call: {
             const auto& callInst = static_cast<const CallInst&>(inst);
+            bool isSretCall = (callInst.isIndirect() || callInst.getCallee().rfind("sph_", 0) != 0) &&
+                              callInst.getType() && isAggregateType(*callInst.getType()) &&
+                              getAggregateByteSize(*callInst.getType()) > 0;
 
-            if (!callInst.getType()->isVoid()) {
+            if (!isSretCall && !callInst.getType()->isVoid()) {
                 m_out << formatValue(callInst) << " = ";
             }
 
             if (callInst.isIndirect()) {
-                m_out << "call " << mapType(*callInst.getType()) << " " << formatValue(*callInst.getCalleeValue()) << "(";
+                m_out << "call " << (isSretCall ? std::string("void") : mapValueType(*callInst.getType()))
+                      << " " << formatValue(*callInst.getCalleeValue()) << "(";
             } else {
                 std::string calleeName = callInst.getCallee();
 
@@ -805,7 +1004,7 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
                     else if (argType->isI32x4()) calleeName = "sph_println_i32x4";
                     else if (argType->isF64x2()) calleeName = "sph_println_f64x2";
                     else if (argType->isI64x2()) calleeName = "sph_println_i64x2";
-                    else if (argType->isI64()) calleeName = "sph_println_i64";
+                    else if (argType->isI64() || argType->isU64() || argType->isUsize()) calleeName = "sph_println_i64";
                     else if (argType->isF32()) calleeName = "sph_println_f32";
                     else if (argType->isFloatingPoint()) calleeName = "sph_println_f64";
                     else if (argType->isBoolean()) calleeName = "sph_println_bool";
@@ -813,15 +1012,22 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
                     else calleeName = "sph_println_i32";
                 }
 
-                m_out << "call " << mapType(*callInst.getType()) << " @" << calleeName << "(";
+                m_out << "call " << (isSretCall ? std::string("void") : mapValueType(*callInst.getType()))
+                      << " @" << calleeName << "(";
             }
 
+            bool needComma = false;
+            if (isSretCall) {
+                m_out << "ptr " << formatValue(callInst);
+                needComma = true;
+            }
             const auto& args = callInst.getArgs();
             for (size_t i = 0; i < args.size(); ++i) {
-                if (i > 0) m_out << ", ";
+                if (needComma || i > 0) m_out << ", ";
+                needComma = true;
                 bool isAllocaPtr = args[i]->isInstruction() &&
                     static_cast<const IRInstruction*>(args[i].get())->getOpcode() == IROpcode::Alloca;
-                std::string argTy = isAllocaPtr ? std::string("ptr") : mapType(*args[i]->getType());
+                std::string argTy = isAllocaPtr ? std::string("ptr") : mapValueType(*args[i]->getType());
                 m_out << argTy << " " << formatValue(*args[i]);
             }
             m_out << ")";

@@ -3,6 +3,11 @@
 #include "compiler/formatter/Formatter.hpp"
 #include "compiler/lexer/Lexer.hpp"
 #include "compiler/lint/LintEngine.hpp"
+#include "compiler/manifest/Manifest.hpp"
+#include "compiler/parser/Parser.hpp"
+#include "compiler/semantic/SemanticAnalyzer.hpp"
+#include "compiler/source/ImportResolver.hpp"
+#include "compiler/source/SourceManager.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -215,6 +220,30 @@ void LspServer::handleDidOpen(const JsonValue& params, std::ostream* out) {
 
 namespace {
 
+std::string percentDecodeUri(std::string_view input) {
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size()) {
+            int hi = hexVal(input[i + 1]);
+            int lo = hexVal(input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
 std::filesystem::path uriToFilesystemPath(const std::string& uri) {
     std::string pathStr = uri;
     if (pathStr.rfind("file:///", 0) == 0) {
@@ -225,7 +254,7 @@ std::filesystem::path uriToFilesystemPath(const std::string& uri) {
     } else if (pathStr.rfind("file://", 0) == 0) {
         pathStr = pathStr.substr(7);
     }
-    return std::filesystem::path(pathStr);
+    return std::filesystem::path(percentDecodeUri(pathStr));
 }
 
 size_t lspPosToOffset(const std::string& text, int targetLine, int targetChar) {
@@ -408,6 +437,11 @@ void LspServer::publishDiagnostics(const std::string& uri, const std::string& te
 
     if (program) {
         SemanticAnalyzer analyzer(emitter);
+        std::filesystem::path srcFs(sourcePath);
+        auto manifestOpt = Manifest::findInPath(srcFs.has_parent_path() ? srcFs.parent_path().string() : ".");
+        if (manifestOpt && manifestOpt->isDynamicMode()) {
+            analyzer.setDynamicMode(true);
+        }
         analyzer.analyze(*program);
     }
 
@@ -745,7 +779,9 @@ JsonValue LspServer::handleCompletion(const JsonValue& /*id*/, const JsonValue& 
 
     // 2. Types (Kind 7: Class / Type)
     const std::vector<std::string> types = {
-        "i32", "i64", "u32", "u64", "f32", "f64", "bool", "string", "void", "dynamic",
+        "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize",
+        "f32", "f64", "bool", "string", "void", "dynamic",
+        "Option", "Result", "StringBuf", "FmtBuf",
         "f32x4", "i32x4", "f64x2", "i64x2",
         "AtomicI32", "AtomicI64", "AtomicBool",
         "Vec", "Rc", "Box", "Arena", "Promise",
@@ -877,30 +913,8 @@ std::vector<std::pair<std::string, std::string>> LspServer::collectWorkspaceDocu
             importRelPaths = scanImportPathsRecovery(docs[idx].first, docs[idx].second);
         }
 
-        std::filesystem::path baseDir = uriToFilesystemPath(docs[idx].first).parent_path();
+        std::filesystem::path fromFile = uriToFilesystemPath(docs[idx].first);
         for (const auto& rel : importRelPaths) {
-            std::vector<std::filesystem::path> candidates;
-            if (!baseDir.empty()) candidates.push_back(baseDir / rel);
-            candidates.push_back(std::filesystem::path("stdlib") / rel);
-            candidates.push_back(std::filesystem::path("stdlib/std") / rel);
-            {
-                std::filesystem::path cur = baseDir;
-                for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
-                    candidates.push_back(cur / "stdlib" / rel);
-                    candidates.push_back(cur / "stdlib/std" / rel);
-                    auto parent = cur.parent_path();
-                    if (parent == cur) break;
-                    cur = parent;
-                }
-            }
-            if (const char* sphHome = std::getenv("SPH_HOME")) {
-                if (*sphHome) {
-                    std::filesystem::path homePath(sphHome);
-                    candidates.push_back(homePath / "stdlib" / rel);
-                    candidates.push_back(homePath / "stdlib/std" / rel);
-                }
-            }
-
             // Also match open in-memory document ending with the imported filename
             for (const auto& [openUri, openState] : m_documents) {
                 if (openUri.size() >= rel.size() &&
@@ -909,17 +923,14 @@ std::vector<std::pair<std::string, std::string>> LspServer::collectWorkspaceDocu
                 }
             }
 
-            for (const auto& cand : candidates) {
-                if (std::filesystem::exists(cand, ec) && std::filesystem::is_regular_file(cand, ec)) {
-                    std::string resolvedUri = filesystemPathToUri(cand);
-                    if (m_documents.find(resolvedUri) == m_documents.end() && seen.find(resolvedUri) == seen.end()) {
-                        std::ifstream ifs(cand);
-                        if (ifs.is_open()) {
-                            std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                            pushDoc(resolvedUri, std::move(content));
-                        }
+            if (auto resolved = ImportResolver::resolveImportPath(rel, fromFile)) {
+                std::string resolvedUri = filesystemPathToUri(*resolved);
+                if (m_documents.find(resolvedUri) == m_documents.end() && seen.find(resolvedUri) == seen.end()) {
+                    std::ifstream ifs(*resolved);
+                    if (ifs.is_open()) {
+                        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                        pushDoc(resolvedUri, std::move(content));
                     }
-                    break;
                 }
             }
         }

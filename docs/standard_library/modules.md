@@ -381,6 +381,8 @@ class WebSocketClient {
 }
 ```
 
+> Note (`v0.3.5`): `http_get` and compat `curl_exec` distinguish transport failures (`false` / `http_code = 0`) from HTTP error status codes (such as `404` or `500`). Windows supports HTTP and HTTPS via WinHTTP; POSIX builds execute `http://` via `libsph_net` sockets and reject `https://` cleanly without plaintext downgrade. Remote URL reads in `std/fs` (`sph_file_read`) are disabled by default (`allow_url_fopen = Off` in `sph.ini`).
+
 ### Examples
 
 **HTTP GET:**
@@ -614,6 +616,8 @@ class WebApp {
 }
 ```
 
+> Note (`v0.3.5`): `http_get` and compat `curl_exec` distinguish transport failures (`false` / `http_code = 0`) from HTTP error status codes (such as `404` or `500`). Windows supports HTTP and HTTPS via WinHTTP; POSIX builds execute `http://` via `libsph_net` sockets and reject `https://` cleanly without plaintext downgrade. Remote URL reads in `std/fs` (`sph_file_read`) are disabled by default (`allow_url_fopen = Off` in `sph.ini`).
+
 ### Examples
 
 **Standalone Server Loop:**
@@ -696,4 +700,6 @@ fn main(): i32 {
     return 0;
 }
 ```
+
+> Note (`v0.3.5`): The optional `sph_webview_create` API is an unsupported stub in `v0.3.x`; it returns `NULL` cleanly without retaining a browser engine or leaking `WebView2Loader.dll` handles on Windows.
 

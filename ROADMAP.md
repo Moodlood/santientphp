@@ -6,7 +6,13 @@ This roadmap tracks major compiler, runtime, standard library, and ecosystem mil
 
 ---
 
-## v0.3.4 (Current Release) -- Configuration, Memory Telemetry, Optimizer Speed & Tooling
+## v0.3.5 (Current Release) -- Pre-v0.4 Completeness, Codegen Parity & Security Hardening
+
+- Compiler & Optimizer completeness: unsigned integer arithmetic/comparison/cast codegen and constant folding across `X86_64CodeGen`, `LLVMEmitter`, and `ConstantFoldingPass`; `LLVMEmitter` aggregate ABI (`sret`/by-value `memcpy`); `IRFunction` lifetime-safe dominance invalidation; thread-safe linker tool cache; complete `ImportResolver` stdlib discovery; checked integer/float literal parsing (`E0200`); extended `BorrowChecker` coverage for class methods, `try`/`foreach`/`defer`, and local reference return prevention (`E0597`)
+- Runtime, Async & Networking hardening: self-append UAF/realloc aliasing fixes in `sph_string_append*`; thread-exit hazard pin locking in slab validation; cross-thread `memory_limit` & live-byte accounting; default-off SSRF guard (`allow_url_fopen = Off` in `sph.ini` + `sph_file_read`); POSIX socket HTTP client integrated into `sph_curl_exec` (returning `false` and `http_code = 0` on transport errors without downgrading HTTPS); `async.c` TLS event-loop isolation and guarded POSIX fiber stacks; iterative `WSAPoll`/`poll` HTTP & WebSocket framing hardening; `Compat` handle provenance registry; `gui_webview.c` `HMODULE` leak fix returning `NULL` cleanly (WebView browser engine deferred beyond v0.3)
+- Stdlib, CLI & Packaging alignment: synced `stdlib/async.sph` and `stdlib/fs.sph` with `stdlib/std/`; wired `IniConfig` options cleanly into `sphc` & `sphc doctor --config=`; hardened `PackageManager::generateLockfile` / `verifyLockfile` and LSP URI percent-decoding
+
+## v0.3.4 -- Configuration, Memory Telemetry, Optimizer Speed & Tooling
 
 - Active `sph.ini` compiler/runtime configuration engine (`compiler/config/IniConfig`), CLI flags (`--config=`, `--memory-limit=`, `--no-color`), `sphc doctor` config validation, and runtime soft `memory_limit` enforcement via `sph_runtime_configure_limits` / `SPH_MEMORY_LIMIT`
 - Fixed `IRGenerator` canonical `ClassType` method resolution and `FunctionInliningPass` return-value substitution; added CFG-fingerprinted thread-local dominance/loop cache (`Dominance.hpp`), pre-inlining `GlobalDCEPass`, wrap-safe affine loop closed-form folding, and 2-wide `i64x2` SIMD auto-vectorization + x86-64/LLVM parity

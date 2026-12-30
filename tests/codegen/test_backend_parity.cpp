@@ -120,6 +120,54 @@ bool verifyBackendParity(const std::string& code, const std::vector<std::string>
         if (llvmIR.find("target triple") == std::string::npos) return false;
         if (llvmIR.find("define") == std::string::npos) return false;
 
+        // If clang is available on host PATH, also compile & execute LLVM IR and assert exact stdout parity
+        static int hasClangTool = []() -> int {
+            return (std::system("clang --version >nul 2>&1") == 0 ||
+                    std::system("clang --version >/dev/null 2>&1") == 0) ? 1 : 0;
+        }();
+        if (hasClangTool) {
+            std::filesystem::path tempLl = "test_parity_" + tag + "_llvm.ll";
+            std::filesystem::path tempLlExe = "test_parity_" + tag + "_llvm.exe";
+            std::filesystem::path runtimeLib = "build/lib/libsph_runtime.a";
+            if (!std::filesystem::exists(runtimeLib) && std::filesystem::exists("lib/libsph_runtime.a")) {
+                runtimeLib = "lib/libsph_runtime.a";
+            }
+            {
+                std::ofstream llOut(tempLl);
+                llOut << llvmIR;
+            }
+            std::string compileCmd = "clang -O0 " + tempLl.string() + " " + runtimeLib.string() +
+#if defined(_WIN32)
+                " -lws2_32 -lwinhttp -lole32 -lcomctl32 -lgdi32 -luser32 -lopengl32 -lwinmm -ldbghelp"
+#else
+                " -lm -lpthread -ldl"
+#endif
+                " -o " + tempLlExe.string() + " 2>&1";
+            int ccRes = std::system(compileCmd.c_str());
+            std::error_code ecLl;
+            std::filesystem::remove(tempLl, ecLl);
+            if (ccRes != 0 || !std::filesystem::exists(tempLlExe)) {
+                return false;
+            }
+            std::string llvmOutLog = "test_parity_" + tag + "_llvm_out.txt";
+            std::string llvmRunCmd = std::string(SPH_RUN_PREFIX) + tempLlExe.string() + " > " + llvmOutLog;
+            int llvmRunRes = std::system(llvmRunCmd.c_str());
+            std::vector<std::string> llvmLines;
+            {
+                std::ifstream lf(llvmOutLog);
+                std::string l;
+                while (std::getline(lf, l)) {
+                    if (!l.empty() && l.back() == '\r') l.pop_back();
+                    llvmLines.push_back(l);
+                }
+            }
+            std::filesystem::remove(tempLlExe, ecLl);
+            std::filesystem::remove(llvmOutLog, ecLl);
+            if (llvmRunRes != 0 || llvmLines != expectedOutput) {
+                return false;
+            }
+        }
+
         // Optimization consistency check: outputs across -O0..-O3 must be identical
         if (i == 0) {
             baselineLines = nativeLines;

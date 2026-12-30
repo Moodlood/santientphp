@@ -4,6 +4,7 @@
 // ============================================================================
 
 #include "gui.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,12 @@
 
 sph_canvas* sph_canvas_create(void* hwnd, int32_t width, int32_t height) {
     if (width <= 0 || height <= 0) return NULL;
+    size_t uw = (size_t)width;
+    size_t uh = (size_t)height;
+    if (uw > SIZE_MAX / uh) return NULL;
+    size_t total_pixels = uw * uh;
+    if (total_pixels > SIZE_MAX / sizeof(uint32_t)) return NULL;
+    size_t pixel_bytes = total_pixels * sizeof(uint32_t);
 
     sph_canvas* canvas = (sph_canvas*)malloc(sizeof(sph_canvas));
     if (!canvas) return NULL;
@@ -34,38 +41,50 @@ sph_canvas* sph_canvas_create(void* hwnd, int32_t width, int32_t height) {
 
 #if defined(_WIN32)
     HDC screen_dc = GetDC(NULL);
-    canvas->hdc_mem = CreateCompatibleDC(screen_dc);
-
-    BITMAPINFO bmi;
-    memset(&bmi, 0, sizeof(bmi));
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height; // Top-down DIB so (0,0) is top-left
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
+    canvas->hdc_mem = screen_dc ? CreateCompatibleDC(screen_dc) : NULL;
 
     void* bits = NULL;
-    canvas->hbitmap = CreateDIBSection((HDC)canvas->hdc_mem, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-    ReleaseDC(NULL, screen_dc);
+    if (canvas->hdc_mem) {
+        BITMAPINFO bmi;
+        memset(&bmi, 0, sizeof(bmi));
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height; // Top-down DIB so (0,0) is top-left
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        canvas->hbitmap = CreateDIBSection((HDC)canvas->hdc_mem, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    }
+    if (screen_dc) ReleaseDC(NULL, screen_dc);
 
     if (canvas->hbitmap && bits) {
         canvas->pixels = (uint32_t*)bits;
         canvas->old_bitmap = SelectObject((HDC)canvas->hdc_mem, (HBITMAP)canvas->hbitmap);
     } else {
-        canvas->pixels = (uint32_t*)malloc(width * height * sizeof(uint32_t));
+        if (canvas->hdc_mem) {
+            DeleteDC((HDC)canvas->hdc_mem);
+            canvas->hdc_mem = NULL;
+        }
+        canvas->pixels = (uint32_t*)malloc(pixel_bytes);
+    }
+
+    if (!canvas->pixels) {
+        free(canvas);
+        return NULL;
     }
 
     if (hwnd) {
         SetPropW((HWND)hwnd, L"SPH_CANVAS", (HANDLE)canvas);
     }
 #else
-    canvas->pixels = (uint32_t*)malloc(width * height * sizeof(uint32_t));
+    canvas->pixels = (uint32_t*)malloc(pixel_bytes);
+    if (!canvas->pixels) {
+        free(canvas);
+        return NULL;
+    }
 #endif
 
-    if (canvas->pixels) {
-        sph_canvas_clear(canvas, 0xFF000000); // Default black surface
-    }
+    sph_canvas_clear(canvas, 0xFF000000); // Default black surface
 
     return canvas;
 }
@@ -122,23 +141,28 @@ void sph_canvas_clear(sph_canvas* canvas, uint32_t color) {
 }
 
 void sph_canvas_fill_rect(sph_canvas* canvas, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
-    if (!canvas || !canvas->pixels || w <= 0 || h <= 0) return;
+    if (!canvas || !canvas->pixels || canvas->width <= 0 || canvas->height <= 0 || w <= 0 || h <= 0) return;
 
-    int32_t x0 = x < 0 ? 0 : x;
-    int32_t y0 = y < 0 ? 0 : y;
-    int32_t x1 = (x + w) > canvas->width ? canvas->width : (x + w);
-    int32_t y1 = (y + h) > canvas->height ? canvas->height : (y + h);
+    int64_t rx0 = (int64_t)x < 0 ? 0 : (int64_t)x;
+    int64_t ry0 = (int64_t)y < 0 ? 0 : (int64_t)y;
+    int64_t rx1 = (int64_t)x + (int64_t)w;
+    int64_t ry1 = (int64_t)y + (int64_t)h;
+    if (rx1 > (int64_t)canvas->width) rx1 = (int64_t)canvas->width;
+    if (ry1 > (int64_t)canvas->height) ry1 = (int64_t)canvas->height;
 
-    if (x0 >= x1 || y0 >= y1) return;
+    if (rx0 >= rx1 || ry0 >= ry1) return;
 
-    int32_t span = x1 - x0;
+    int32_t x0 = (int32_t)rx0;
+    int32_t y0 = (int32_t)ry0;
+    int32_t y1 = (int32_t)ry1;
+    int32_t span = (int32_t)(rx1 - rx0);
 
 #if defined(SPH_HAS_SSE2)
     __m128i color_vec = _mm_set1_epi32((int)color);
 #endif
 
     for (int32_t row = y0; row < y1; ++row) {
-        uint32_t* line = canvas->pixels + (row * canvas->width + x0);
+        uint32_t* line = canvas->pixels + ((size_t)row * (size_t)canvas->width + (size_t)x0);
         int32_t col = 0;
 
 #if defined(SPH_HAS_SSE2)
@@ -156,12 +180,18 @@ void sph_canvas_fill_rect(sph_canvas* canvas, int32_t x, int32_t y, int32_t w, i
 
 void sph_canvas_draw_rect(sph_canvas* canvas, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color) {
     if (!canvas || !canvas->pixels || w <= 0 || h <= 0) return;
+    int64_t y_bot = (int64_t)y + (int64_t)h - 1;
+    int64_t x_rgt = (int64_t)x + (int64_t)w - 1;
     // Top and bottom horizontal edges
     sph_canvas_fill_rect(canvas, x, y, w, 1, color);
-    sph_canvas_fill_rect(canvas, x, y + h - 1, w, 1, color);
+    if (y_bot >= INT32_MIN && y_bot <= INT32_MAX) {
+        sph_canvas_fill_rect(canvas, x, (int32_t)y_bot, w, 1, color);
+    }
     // Left and right vertical edges
     sph_canvas_fill_rect(canvas, x, y, 1, h, color);
-    sph_canvas_fill_rect(canvas, x + w - 1, y, 1, h, color);
+    if (x_rgt >= INT32_MIN && x_rgt <= INT32_MAX) {
+        sph_canvas_fill_rect(canvas, (int32_t)x_rgt, y, 1, h, color);
+    }
 }
 
 // Alpha blend pixel helper (scalar)
@@ -175,22 +205,23 @@ static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t a) {
 
 void sph_canvas_blend_simd(sph_canvas* canvas, const uint32_t* src_pixels, int32_t src_w, int32_t src_h,
                            int32_t dst_x, int32_t dst_y, float alpha) {
-    if (!canvas || !canvas->pixels || !src_pixels || src_w <= 0 || src_h <= 0) return;
+    if (!canvas || !canvas->pixels || !src_pixels || src_w <= 0 || src_h <= 0 ||
+        canvas->width <= 0 || canvas->height <= 0) return;
 
-    if (alpha <= 0.0f) return;
+    if (!isfinite(alpha) || alpha <= 0.0f) return;
     if (alpha > 1.0f) alpha = 1.0f;
     uint32_t a_val = (uint32_t)(alpha * 255.0f);
 
     for (int32_t sy = 0; sy < src_h; ++sy) {
-        int32_t dy = dst_y + sy;
-        if (dy < 0 || dy >= canvas->height) continue;
+        int64_t dy = (int64_t)dst_y + (int64_t)sy;
+        if (dy < 0 || dy >= (int64_t)canvas->height) continue;
 
         for (int32_t sx = 0; sx < src_w; ++sx) {
-            int32_t dx = dst_x + sx;
-            if (dx < 0 || dx >= canvas->width) continue;
+            int64_t dx = (int64_t)dst_x + (int64_t)sx;
+            if (dx < 0 || dx >= (int64_t)canvas->width) continue;
 
-            uint32_t src_col = src_pixels[sy * src_w + sx];
-            uint32_t* dst_ptr = &canvas->pixels[dy * canvas->width + dx];
+            uint32_t src_col = src_pixels[(size_t)sy * (size_t)src_w + (size_t)sx];
+            uint32_t* dst_ptr = &canvas->pixels[(size_t)dy * (size_t)canvas->width + (size_t)dx];
             *dst_ptr = blend_pixel(*dst_ptr, src_col, a_val);
         }
     }
@@ -200,86 +231,99 @@ void sph_canvas_blend_simd(sph_canvas* canvas, const uint32_t* src_pixels, int32
 void sph_canvas_apply_lighting_simd(sph_canvas* canvas, const sph_light_c* lights, int32_t light_count,
                                     float ambient_r, float ambient_g, float ambient_b) {
     if (!canvas || !canvas->pixels || canvas->width <= 0 || canvas->height <= 0) return;
+    if (light_count < 0 || (light_count > 0 && !lights)) return;
 
-    int total_pixels = canvas->width * canvas->height;
+    size_t uw = (size_t)canvas->width;
+    size_t uh = (size_t)canvas->height;
+    if (uw > SIZE_MAX / uh) return;
+    size_t total_pixels = uw * uh;
+    if (total_pixels > SIZE_MAX / (3 * sizeof(float))) return;
     uint32_t* p = canvas->pixels;
 
-    // Fast lightmap accumulator
-    static float* lightmap_r = NULL;
-    static float* lightmap_g = NULL;
-    static float* lightmap_b = NULL;
-    static int lm_size = 0;
+    float* lightmap = (float*)malloc(total_pixels * 3 * sizeof(float));
+    if (!lightmap) return;
+    float* lightmap_r = lightmap;
+    float* lightmap_g = lightmap + total_pixels;
+    float* lightmap_b = lightmap + total_pixels * 2;
 
-    if (lm_size != total_pixels) {
-        if (lightmap_r) free(lightmap_r);
-        if (lightmap_g) free(lightmap_g);
-        if (lightmap_b) free(lightmap_b);
-        lightmap_r = (float*)malloc(total_pixels * sizeof(float));
-        lightmap_g = (float*)malloc(total_pixels * sizeof(float));
-        lightmap_b = (float*)malloc(total_pixels * sizeof(float));
-        lm_size = total_pixels;
+    float ar = (isfinite(ambient_r) && ambient_r > 0.0f) ? ambient_r : 0.0f;
+    float ag = (isfinite(ambient_g) && ambient_g > 0.0f) ? ambient_g : 0.0f;
+    float ab = (isfinite(ambient_b) && ambient_b > 0.0f) ? ambient_b : 0.0f;
+
+    for (size_t i = 0; i < total_pixels; ++i) {
+        lightmap_r[i] = ar;
+        lightmap_g[i] = ag;
+        lightmap_b[i] = ab;
     }
 
-    // Initialize with ambient
-    for (int i = 0; i < total_pixels; ++i) {
-        lightmap_r[i] = ambient_r;
-        lightmap_g[i] = ambient_g;
-        lightmap_b[i] = ambient_b;
-    }
-
-    // Accumulate each light source
-    for (int l = 0; l < light_count; ++l) {
+    for (int32_t l = 0; l < light_count; ++l) {
         const sph_light_c* light = &lights[l];
         float rad = light->radius;
-        if (rad <= 0.0f) continue;
+        if (!isfinite(rad) || rad <= 0.0f) continue;
+        if (!isfinite(light->x) || !isfinite(light->y) || !isfinite(light->intensity)) continue;
+        float lr_val = (isfinite(light->r) && light->r > 0.0f) ? light->r : 0.0f;
+        float lg_val = (isfinite(light->g) && light->g > 0.0f) ? light->g : 0.0f;
+        float lb_val = (isfinite(light->b) && light->b > 0.0f) ? light->b : 0.0f;
+        if (light->intensity <= 0.0f) continue;
+
         float rad_sq = rad * rad;
+        if (!isfinite(rad_sq) || rad_sq <= 0.0f) continue;
         float inv_rad_sq = 1.0f / rad_sq;
 
-        int min_x = (int)(light->x - rad);
-        int max_x = (int)(light->x + rad + 1.0f);
-        int min_y = (int)(light->y - rad);
-        int max_y = (int)(light->y + rad + 1.0f);
+        float fx0 = light->x - rad;
+        float fx1 = light->x + rad + 1.0f;
+        float fy0 = light->y - rad;
+        float fy1 = light->y + rad + 1.0f;
 
-        if (min_x < 0) min_x = 0;
-        if (max_x > canvas->width) max_x = canvas->width;
-        if (min_y < 0) min_y = 0;
-        if (max_y > canvas->height) max_y = canvas->height;
+        int32_t min_x = (fx0 <= 0.0f) ? 0 : ((fx0 >= (float)canvas->width) ? canvas->width : (int32_t)fx0);
+        int32_t max_x = (fx1 <= 0.0f) ? 0 : ((fx1 >= (float)canvas->width) ? canvas->width : (int32_t)fx1);
+        int32_t min_y = (fy0 <= 0.0f) ? 0 : ((fy0 >= (float)canvas->height) ? canvas->height : (int32_t)fy0);
+        int32_t max_y = (fy1 <= 0.0f) ? 0 : ((fy1 >= (float)canvas->height) ? canvas->height : (int32_t)fy1);
 
-        for (int y = min_y; y < max_y; ++y) {
+        for (int32_t y = min_y; y < max_y; ++y) {
             float dy = (float)y - light->y;
             float dy_sq = dy * dy;
-            int row_idx = y * canvas->width;
+            size_t row_idx = (size_t)y * uw;
 
-            for (int x = min_x; x < max_x; ++x) {
+            for (int32_t x = min_x; x < max_x; ++x) {
                 float dx = (float)x - light->x;
                 float d_sq = dx * dx + dy_sq;
                 if (d_sq < rad_sq) {
                     float att = (1.0f - d_sq * inv_rad_sq) * light->intensity;
-                    int idx = row_idx + x;
-                    lightmap_r[idx] += light->r * att;
-                    lightmap_g[idx] += light->g * att;
-                    lightmap_b[idx] += light->b * att;
+                    if (att > 0.0f) {
+                        size_t idx = row_idx + (size_t)x;
+                        lightmap_r[idx] += lr_val * att;
+                        lightmap_g[idx] += lg_val * att;
+                        lightmap_b[idx] += lb_val * att;
+                    }
                 }
             }
         }
     }
 
-    // Apply lighting modulation to canvas pixels (SIMD/unrolled)
-    for (int i = 0; i < total_pixels; ++i) {
+    for (size_t i = 0; i < total_pixels; ++i) {
         uint32_t px = p[i];
         float lr = lightmap_r[i];
         float lg = lightmap_g[i];
         float lb = lightmap_b[i];
-        if (lr > 1.0f) lr = 1.0f;
-        if (lg > 1.0f) lg = 1.0f;
-        if (lb > 1.0f) lb = 1.0f;
+        if (!isfinite(lr) || lr < 0.0f) lr = 0.0f;
+        else if (lr > 1.0f) lr = 1.0f;
+        if (!isfinite(lg) || lg < 0.0f) lg = 0.0f;
+        else if (lg > 1.0f) lg = 1.0f;
+        if (!isfinite(lb) || lb < 0.0f) lb = 0.0f;
+        else if (lb > 1.0f) lb = 1.0f;
 
-        uint32_t r = (uint32_t)((px >> 16 & 0xFF) * lr);
-        uint32_t g = (uint32_t)((px >> 8 & 0xFF) * lg);
-        uint32_t b = (uint32_t)((px & 0xFF) * lb);
+        uint32_t r = (uint32_t)((float)((px >> 16) & 0xFF) * lr);
+        uint32_t g = (uint32_t)((float)((px >> 8) & 0xFF) * lg);
+        uint32_t b = (uint32_t)((float)(px & 0xFF) * lb);
+        if (r > 255U) r = 255U;
+        if (g > 255U) g = 255U;
+        if (b > 255U) b = 255U;
 
         p[i] = (px & 0xFF000000) | (r << 16) | (g << 8) | b;
     }
+
+    free(lightmap);
 }
 
 void sph_canvas_present(sph_canvas* canvas) {

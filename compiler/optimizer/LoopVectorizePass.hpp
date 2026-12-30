@@ -13,6 +13,10 @@ public:
     }
 
     bool runOnFunction(IRFunction& fn) override;
+
+private:
+    size_t m_afId = 0;
+    size_t m_vecId = 0;
 };
 
 } // namespace sph

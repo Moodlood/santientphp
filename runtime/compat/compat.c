@@ -7,6 +7,10 @@
 #include <string.h>
 #include <errno.h>
 #include <math.h>
+#include <ctype.h>
+
+_Static_assert(sizeof(((sph_exception_frame*)0)->env) >= sizeof(jmp_buf),
+               "sph_exception_frame.env must fit platform jmp_buf");
 
 // PHP Compatibility Subsystem: Dynamic Values (sph_value)
 
@@ -201,6 +205,152 @@ static inline int64_t sph_safe_float_to_i64(double d) {
     if (d >= 9223372036854775808.0) return INT64_MAX;
     if (d < -9223372036854775808.0) return INT64_MIN;
     return (int64_t)d;
+}
+
+typedef enum {
+    SPH_HND_NONE = 0,
+    SPH_HND_ARRAY = 1,
+    SPH_HND_OBJECT = 2,
+    SPH_HND_PDO = 3,
+    SPH_HND_STMT = 4,
+    SPH_HND_CURL = 5
+} sph_handle_kind;
+
+typedef struct {
+    uintptr_t key;
+    uint32_t kind;
+} sph_handle_slot;
+
+typedef struct {
+    sph_handle_slot* slots;
+    size_t cap;
+    size_t count;
+    size_t used;
+    volatile int lock;
+} sph_handle_shard;
+
+static sph_handle_shard g_sph_handle_shards[SPH_VAL_SHARDS];
+
+static void sph_handle_shard_lock(sph_handle_shard* sh) {
+    while (__atomic_exchange_n(&sh->lock, 1, __ATOMIC_ACQUIRE) != 0) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+
+static void sph_handle_shard_unlock(sph_handle_shard* sh) {
+    __atomic_store_n(&sh->lock, 0, __ATOMIC_RELEASE);
+}
+
+static void sph_handle_shard_rehash(sph_handle_shard* sh, size_t new_cap) {
+    sph_handle_slot* next = (sph_handle_slot*)calloc(new_cap, sizeof(sph_handle_slot));
+    if (!next) sph_panic("out of memory growing compat handle registry");
+    size_t mask = new_cap - 1;
+    if (sh->slots) {
+        for (size_t i = 0; i < sh->cap; ++i) {
+            uintptr_t cur = sh->slots[i].key;
+            if (cur > SPH_VAL_TOMBSTONE) {
+                size_t idx = sph_val_hash(cur, mask);
+                while (next[idx].key != SPH_VAL_EMPTY) idx = (idx + 1) & mask;
+                next[idx] = sh->slots[i];
+            }
+        }
+        free(sh->slots);
+    }
+    sh->slots = next;
+    sh->cap = new_cap;
+    sh->used = sh->count;
+}
+
+static void sph_handle_registry_add(const void* ptr, sph_handle_kind kind) {
+    uintptr_t key = (uintptr_t)ptr;
+    if (key <= SPH_VAL_TOMBSTONE) return;
+    sph_handle_shard* sh = &g_sph_handle_shards[sph_val_shard_index(key)];
+    sph_handle_shard_lock(sh);
+    if (!sh->slots) sph_handle_shard_rehash(sh, 64);
+    else if ((sh->used + 1) * 2 >= sh->cap) {
+        size_t next_cap = (sh->count * 4 >= sh->cap) ? (sh->cap * 2) : sh->cap;
+        sph_handle_shard_rehash(sh, next_cap);
+    }
+    size_t mask = sh->cap - 1;
+    size_t idx = sph_val_hash(key, mask);
+    size_t first_tomb = (size_t)-1;
+    for (size_t step = 0; step < sh->cap; ++step) {
+        uintptr_t cur = sh->slots[idx].key;
+        if (cur == key) {
+            sh->slots[idx].kind = (uint32_t)kind;
+            sph_handle_shard_unlock(sh);
+            return;
+        }
+        if (cur == SPH_VAL_TOMBSTONE && first_tomb == (size_t)-1) first_tomb = idx;
+        else if (cur == SPH_VAL_EMPTY) {
+            size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;
+            if (sh->slots[dst].key == SPH_VAL_EMPTY) sh->used++;
+            sh->slots[dst].key = key;
+            sh->slots[dst].kind = (uint32_t)kind;
+            sh->count++;
+            sph_handle_shard_unlock(sh);
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+    sph_handle_shard_unlock(sh);
+}
+
+static int sph_handle_registry_has(const void* ptr, sph_handle_kind kind) {
+    uintptr_t key = (uintptr_t)ptr;
+    if (key < 4096u || (key & 3u) != 0u) return 0;
+#if SPH_HAS_TAGGED_VALUES
+    if (((uint64_t)key & UINT64_C(0x8000000000000000)) != 0) return 0;
+#endif
+    sph_handle_shard* sh = &g_sph_handle_shards[sph_val_shard_index(key)];
+    sph_handle_shard_lock(sh);
+    int found = 0;
+    if (sh->slots && sh->cap > 0) {
+        size_t mask = sh->cap - 1;
+        size_t idx = sph_val_hash(key, mask);
+        for (size_t step = 0; step < sh->cap; ++step) {
+            uintptr_t cur = sh->slots[idx].key;
+            if (cur == key) {
+                found = (sh->slots[idx].kind == (uint32_t)kind);
+                break;
+            }
+            if (cur == SPH_VAL_EMPTY) break;
+            idx = (idx + 1) & mask;
+        }
+    }
+    sph_handle_shard_unlock(sh);
+    return found;
+}
+
+static int sph_handle_registry_remove(const void* ptr, sph_handle_kind kind) {
+    uintptr_t key = (uintptr_t)ptr;
+    if (key < 4096u || (key & 3u) != 0u) return 0;
+#if SPH_HAS_TAGGED_VALUES
+    if (((uint64_t)key & UINT64_C(0x8000000000000000)) != 0) return 0;
+#endif
+    sph_handle_shard* sh = &g_sph_handle_shards[sph_val_shard_index(key)];
+    sph_handle_shard_lock(sh);
+    int removed = 0;
+    if (sh->slots && sh->cap > 0) {
+        size_t mask = sh->cap - 1;
+        size_t idx = sph_val_hash(key, mask);
+        for (size_t step = 0; step < sh->cap; ++step) {
+            uintptr_t cur = sh->slots[idx].key;
+            if (cur == key && sh->slots[idx].kind == (uint32_t)kind) {
+                sh->slots[idx].key = SPH_VAL_TOMBSTONE;
+                sh->slots[idx].kind = SPH_HND_NONE;
+                if (sh->count > 0) sh->count--;
+                removed = 1;
+                break;
+            }
+            if (cur == SPH_VAL_EMPTY) break;
+            idx = (idx + 1) & mask;
+        }
+    }
+    sph_handle_shard_unlock(sh);
+    return removed;
 }
 
 static inline sph_value* sph_as_heap_value(const void* ptr) {
@@ -414,6 +564,7 @@ void* sph_array_create(void) {
     arr->tail = NULL;
     arr->buckets = (sph_array_entry**)calloc(arr->capacity, sizeof(sph_array_entry*));
     if (!arr->buckets) sph_panic("out of memory creating array buckets");
+    sph_handle_registry_add(arr, SPH_HND_ARRAY);
     return (void*)arr;
 }
 
@@ -431,7 +582,7 @@ void* sph_value_create_array_empty(void) {
 static sph_array* sph_get_or_vivify_array(void* arr_or_val, int vivify) {
     if (!arr_or_val) return NULL;
 #if SPH_HAS_TAGGED_VALUES
-    if (((uintptr_t)arr_or_val & SPH_TAG_TOP_MASK) != 0) return NULL;
+    if (((uint64_t)(uintptr_t)arr_or_val & UINT64_C(0x8000000000000000)) != 0) return NULL;
 #endif
     sph_value* v = sph_as_value(arr_or_val);
     if (v) {
@@ -439,7 +590,7 @@ static sph_array* sph_get_or_vivify_array(void* arr_or_val, int vivify) {
             if (!v->data.a && vivify) {
                 v->data.a = sph_array_create();
             }
-            return (sph_array*)v->data.a;
+            return sph_handle_registry_has(v->data.a, SPH_HND_ARRAY) ? (sph_array*)v->data.a : NULL;
         }
         if (v->type == SPH_TYPE_NULL && vivify) {
             v->type = SPH_TYPE_ARRAY;
@@ -448,7 +599,7 @@ static sph_array* sph_get_or_vivify_array(void* arr_or_val, int vivify) {
         }
         return NULL;
     }
-    return (sph_array*)arr_or_val;
+    return sph_handle_registry_has(arr_or_val, SPH_HND_ARRAY) ? (sph_array*)arr_or_val : NULL;
 }
 
 static void sph_extract_key(void* key_val_ptr, int* out_is_str, int64_t* out_int, const char** out_str) {
@@ -521,6 +672,7 @@ static sph_array_entry* sph_array_find(sph_array* arr, int is_str, int64_t int_k
 }
 
 static void sph_array_resize(sph_array* arr) {
+    if (!arr || arr->capacity > SIZE_MAX / (2 * sizeof(sph_array_entry*))) return;
     size_t new_cap = arr->capacity * 2;
     sph_array_entry** new_buckets = (sph_array_entry**)calloc(new_cap, sizeof(sph_array_entry*));
     if (!new_buckets) return;
@@ -632,6 +784,7 @@ int64_t sph_array_count(void* arr_or_val) {
 
 void sph_array_destroy(void* arr_ptr) {
     if (!arr_ptr) return;
+    if (!sph_handle_registry_remove(arr_ptr, SPH_HND_ARRAY)) return;
     sph_array* arr = (sph_array*)arr_ptr;
     sph_array_entry* cur = arr->head;
     while (cur) {
@@ -663,24 +816,21 @@ void* sph_object_create(const char* class_name, void* native_instance) {
     obj->class_name = class_name ? strdup(class_name) : strdup("stdClass");
     obj->native_instance = native_instance;
     obj->properties = (sph_array*)sph_array_create();
+    sph_handle_registry_add(obj, SPH_HND_OBJECT);
     return (void*)obj;
-}
-
-void sph_object_destroy(void* obj_ptr) {
-    if (!obj_ptr) return;
-    sph_object* obj = (sph_object*)obj_ptr;
-    if (obj->class_name) free(obj->class_name);
-    if (obj->properties) sph_array_destroy(obj->properties);
-    free(obj);
 }
 
 static sph_object* sph_unwrap_object(void* obj_or_val) {
     if (!obj_or_val) return NULL;
+#if SPH_HAS_TAGGED_VALUES
+    if (((uint64_t)(uintptr_t)obj_or_val & UINT64_C(0x8000000000000000)) != 0) return NULL;
+#endif
     sph_value* v = sph_as_value(obj_or_val);
     if (v) {
-        return (v->type == SPH_TYPE_OBJECT) ? (sph_object*)v->data.a : NULL;
+        if (v->type != SPH_TYPE_OBJECT) return NULL;
+        return sph_handle_registry_has(v->data.a, SPH_HND_OBJECT) ? (sph_object*)v->data.a : NULL;
     }
-    return (sph_object*)obj_or_val;
+    return sph_handle_registry_has(obj_or_val, SPH_HND_OBJECT) ? (sph_object*)obj_or_val : NULL;
 }
 
 void* sph_object_get_property(void* obj_or_val, const char* name) {
@@ -916,8 +1066,27 @@ static void* sph_value_clone_for_copy(void* val_ptr, int depth) {
             }
             return copy_arr;
         }
+        case SPH_TYPE_OBJECT: {
+            sph_object* obj = sph_handle_registry_has(v->data.a, SPH_HND_OBJECT)
+                                  ? (sph_object*)v->data.a
+                                  : NULL;
+            if (!obj) return sph_value_create_null();
+            void* cloned_obj = sph_value_create_object(obj->class_name ? obj->class_name : "stdClass", NULL);
+            sph_object* dst_obj = sph_unwrap_object(cloned_obj);
+            if (dst_obj && obj->properties) {
+                for (sph_array_entry* c = obj->properties->head; c != NULL; c = c->next) {
+                    void* cloned_prop = sph_value_clone_for_copy(c->val, depth + 1);
+                    if (c->is_string_key) {
+                        sph_array_set_kv(dst_obj->properties, 1, 0, c->str_key, cloned_prop);
+                    } else {
+                        sph_array_set_kv(dst_obj->properties, 0, c->int_key, "", cloned_prop);
+                    }
+                }
+            }
+            return cloned_obj;
+        }
         default:
-            return val_ptr;
+            return sph_value_create_null();
     }
 }
 
@@ -1078,29 +1247,50 @@ char* sph_php_implode(void* glue_val, void* arr_val) {
     while (cur) {
         char* s = sph_value_to_string(cur->val);
         if (s) {
-            total_len += strlen(s);
+            size_t slen = strlen(s);
             free(s);
+            if (slen > SIZE_MAX - 1 - total_len) {
+                free(glue);
+                sph_panic("sph_php_implode: length overflow");
+            }
+            total_len += slen;
         }
-        if (cur->next) total_len += glue_len;
+        if (cur->next) {
+            if (glue_len > SIZE_MAX - 1 - total_len) {
+                free(glue);
+                sph_panic("sph_php_implode: length overflow");
+            }
+            total_len += glue_len;
+        }
         cur = cur->next;
     }
 
     char* res = (char*)malloc(total_len + 1);
     if (!res) {
         free(glue);
-        return "";
+        char* empty = (char*)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
     }
-    res[0] = '\0';
+    size_t pos = 0;
     cur = arr->head;
     while (cur) {
         char* s = sph_value_to_string(cur->val);
         if (s) {
-            strcat(res, s);
+            size_t slen = strlen(s);
+            if (slen > 0 && pos + slen <= total_len) {
+                memcpy(res + pos, s, slen);
+                pos += slen;
+            }
             free(s);
         }
-        if (cur->next) strcat(res, glue);
+        if (cur->next && glue_len > 0 && pos + glue_len <= total_len) {
+            memcpy(res + pos, glue, glue_len);
+            pos += glue_len;
+        }
         cur = cur->next;
     }
+    res[pos] = '\0';
 
     free(glue);
     return res;
@@ -1481,10 +1671,13 @@ void sph_echo_bool(int32_t val) {
     }
 }
 
-void sph_var_dump(void* val_ptr) {
+static void sph_var_dump_depth(void* val_ptr, int depth) {
     if (!val_ptr) {
         printf("NULL\n");
-        fflush(stdout);
+        return;
+    }
+    if (depth > 32) {
+        printf("*RECURSION / MAX DEPTH*\n");
         return;
     }
     sph_value tmp;
@@ -1492,7 +1685,6 @@ void sph_var_dump(void* val_ptr) {
     if (!v) {
         const char* raw = (const char*)val_ptr;
         printf("string(%zu) \"%s\"\n", strlen(raw), raw);
-        fflush(stdout);
         return;
     }
     switch (v->type) {
@@ -1526,7 +1718,7 @@ void sph_var_dump(void* val_ptr) {
                     } else {
                         printf("  [%lld]=>\n  ", (long long)cur->int_key);
                     }
-                    sph_var_dump(cur->val);
+                    sph_var_dump_depth(cur->val, depth + 1);
                     cur = cur->next;
                 }
                 printf("}\n");
@@ -1534,7 +1726,7 @@ void sph_var_dump(void* val_ptr) {
             break;
         }
         case SPH_TYPE_OBJECT: {
-            sph_object* obj = (sph_object*)v->data.a;
+            sph_object* obj = sph_handle_registry_has(v->data.a, SPH_HND_OBJECT) ? (sph_object*)v->data.a : NULL;
             if (!obj) {
                 printf("object(unknown)#0 (0) {}\n");
             } else {
@@ -1549,7 +1741,7 @@ void sph_var_dump(void* val_ptr) {
                         } else {
                             printf("  [%lld]=>\n  ", (long long)cur->int_key);
                         }
-                        sph_var_dump(cur->val);
+                        sph_var_dump_depth(cur->val, depth + 1);
                         cur = cur->next;
                     }
                 }
@@ -1561,6 +1753,10 @@ void sph_var_dump(void* val_ptr) {
             printf("unknown\n");
             break;
     }
+}
+
+void sph_var_dump(void* val_ptr) {
+    sph_var_dump_depth(val_ptr, 0);
     fflush(stdout);
 }
 
@@ -1612,6 +1808,8 @@ __attribute__((naked)) int sph_setjmp(__attribute__((unused)) void* env) {
         "movdqu %xmm13, 176(%rcx)\n\t"
         "movdqu %xmm14, 192(%rcx)\n\t"
         "movdqu %xmm15, 208(%rcx)\n\t"
+        "movq %rdi, 224(%rcx)\n\t"
+        "movq %rsi, 232(%rcx)\n\t"
         "xorl %eax, %eax\n\t"
         "ret\n\t"
     );
@@ -1642,6 +1840,8 @@ __attribute__((naked)) void sph_longjmp(__attribute__((unused)) void* env, __att
         "movdqu 176(%rcx), %xmm13\n\t"
         "movdqu 192(%rcx), %xmm14\n\t"
         "movdqu 208(%rcx), %xmm15\n\t"
+        "movq 224(%rcx), %rdi\n\t"
+        "movq 232(%rcx), %rsi\n\t"
         "jmp *%r8\n\t"
     );
 }
@@ -1753,9 +1953,10 @@ typedef int (*pfn_sqlite3_bind_double)(void *pStmt, int, double);
 typedef int (*pfn_sqlite3_bind_null)(void *pStmt, int);
 typedef int (*pfn_sqlite3_bind_parameter_index)(void *pStmt, const char *zName);
 typedef const char* (*pfn_sqlite3_errmsg)(void *pDb);
+typedef void (*pfn_sqlite3_free)(void *ptr);
 
 static sph_lib_handle g_sph_sqlite_dll = NULL;
-static int g_sph_sqlite_initialized = 0;
+static volatile int g_sph_sqlite_state = 0;
 
 static pfn_sqlite3_open fn_sqlite3_open = NULL;
 static pfn_sqlite3_close fn_sqlite3_close = NULL;
@@ -1779,6 +1980,7 @@ static pfn_sqlite3_bind_double fn_sqlite3_bind_double = NULL;
 static pfn_sqlite3_bind_null fn_sqlite3_bind_null = NULL;
 static pfn_sqlite3_bind_parameter_index fn_sqlite3_bind_parameter_index = NULL;
 static pfn_sqlite3_errmsg fn_sqlite3_errmsg = NULL;
+static pfn_sqlite3_free fn_sqlite3_free = NULL;
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
@@ -1787,10 +1989,20 @@ static pfn_sqlite3_errmsg fn_sqlite3_errmsg = NULL;
 #endif
 
 static int sph_sqlite_ensure_loaded(void) {
-    if (g_sph_sqlite_initialized) {
+    int st = __atomic_load_n(&g_sph_sqlite_state, __ATOMIC_ACQUIRE);
+    if (st == 2) {
         return (g_sph_sqlite_dll != NULL);
     }
-    g_sph_sqlite_initialized = 1;
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_sph_sqlite_state, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&g_sph_sqlite_state, __ATOMIC_ACQUIRE) != 2) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+        }
+        return (g_sph_sqlite_dll != NULL);
+    }
 #if defined(_WIN32)
     g_sph_sqlite_dll = SPH_LIB_OPEN("winsqlite3.dll");
     if (!g_sph_sqlite_dll) {
@@ -1805,6 +2017,7 @@ static int sph_sqlite_ensure_loaded(void) {
     if (!g_sph_sqlite_dll) g_sph_sqlite_dll = SPH_LIB_OPEN("libsqlite3.dylib");
 #endif
     if (!g_sph_sqlite_dll) {
+        __atomic_store_n(&g_sph_sqlite_state, 2, __ATOMIC_RELEASE);
         return 0;
     }
 
@@ -1830,8 +2043,16 @@ static int sph_sqlite_ensure_loaded(void) {
     fn_sqlite3_bind_null = (pfn_sqlite3_bind_null)SPH_LIB_SYM(g_sph_sqlite_dll, "sqlite3_bind_null");
     fn_sqlite3_bind_parameter_index = (pfn_sqlite3_bind_parameter_index)SPH_LIB_SYM(g_sph_sqlite_dll, "sqlite3_bind_parameter_index");
     fn_sqlite3_errmsg = (pfn_sqlite3_errmsg)SPH_LIB_SYM(g_sph_sqlite_dll, "sqlite3_errmsg");
+    fn_sqlite3_free = (pfn_sqlite3_free)SPH_LIB_SYM(g_sph_sqlite_dll, "sqlite3_free");
 
-    return (fn_sqlite3_open && fn_sqlite3_prepare_v2 && fn_sqlite3_step && fn_sqlite3_finalize);
+    if (!(fn_sqlite3_open && fn_sqlite3_prepare_v2 && fn_sqlite3_step && fn_sqlite3_finalize)) {
+        SPH_LIB_CLOSE(g_sph_sqlite_dll);
+        g_sph_sqlite_dll = NULL;
+        __atomic_store_n(&g_sph_sqlite_state, 2, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&g_sph_sqlite_state, 2, __ATOMIC_RELEASE);
+    return 1;
 }
 
 struct sph_pdo {
@@ -1848,6 +2069,26 @@ struct sph_pdo_statement {
     int done;
     int64_t row_count;
 };
+
+static sph_pdo* sph_unwrap_pdo(void* pdo_ptr) {
+    sph_object* obj = sph_unwrap_object(pdo_ptr);
+    if (obj) {
+        return sph_handle_registry_has(obj->native_instance, SPH_HND_PDO)
+                   ? (sph_pdo*)obj->native_instance
+                   : NULL;
+    }
+    return sph_handle_registry_has(pdo_ptr, SPH_HND_PDO) ? (sph_pdo*)pdo_ptr : NULL;
+}
+
+static sph_pdo_statement* sph_unwrap_stmt(void* stmt_ptr) {
+    sph_object* obj = sph_unwrap_object(stmt_ptr);
+    if (obj) {
+        return sph_handle_registry_has(obj->native_instance, SPH_HND_STMT)
+                   ? (sph_pdo_statement*)obj->native_instance
+                   : NULL;
+    }
+    return sph_handle_registry_has(stmt_ptr, SPH_HND_STMT) ? (sph_pdo_statement*)stmt_ptr : NULL;
+}
 
 void* sph_pdo_open(const char* dsn, const char* username, const char* password) {
     (void)username; (void)password;
@@ -1871,17 +2112,20 @@ void* sph_pdo_open(const char* dsn, const char* username, const char* password) 
     int rc = fn_sqlite3_open(path, &pdo->db);
     free(raw_dsn);
     if (rc != SQLITE_OK) {
-        const char* err = fn_sqlite3_errmsg ? fn_sqlite3_errmsg(pdo->db) : "failed to open database";
+        const char* err = (fn_sqlite3_errmsg && pdo->db) ? fn_sqlite3_errmsg(pdo->db) : "failed to open database";
         char buf[256];
-        snprintf(buf, sizeof(buf), "PDOException: %s", err);
+        snprintf(buf, sizeof(buf), "PDOException: %s", err ? err : "failed to open database");
+        if (pdo->db && fn_sqlite3_close) fn_sqlite3_close(pdo->db);
+        if (pdo->dsn) free(pdo->dsn);
+        free(pdo);
         sph_panic(buf);
     }
+    sph_handle_registry_add(pdo, SPH_HND_PDO);
     return sph_value_create_object("PDO", pdo);
 }
 
 void sph_pdo_close(void* pdo_ptr) {
-    sph_pdo* pdo = (sph_pdo*)sph_object_get_native(pdo_ptr);
-    if (!pdo) pdo = (sph_pdo*)pdo_ptr;
+    sph_pdo* pdo = sph_unwrap_pdo(pdo_ptr);
     if (pdo && !pdo->is_closed && pdo->db) {
         if (fn_sqlite3_close) fn_sqlite3_close(pdo->db);
         pdo->db = NULL;
@@ -1890,8 +2134,7 @@ void sph_pdo_close(void* pdo_ptr) {
 }
 
 int64_t sph_pdo_exec(void* pdo_ptr, const char* sql) {
-    sph_pdo* pdo = (sph_pdo*)sph_object_get_native(pdo_ptr);
-    if (!pdo) pdo = (sph_pdo*)pdo_ptr;
+    sph_pdo* pdo = sph_unwrap_pdo(pdo_ptr);
     if (!pdo || !pdo->db || pdo->is_closed) return -1;
     char* raw_sql = sph_dup_raw_string(sql);
     if (!raw_sql || !raw_sql[0]) {
@@ -1902,6 +2145,9 @@ int64_t sph_pdo_exec(void* pdo_ptr, const char* sql) {
     char* errmsg = NULL;
     int rc = fn_sqlite3_exec(pdo->db, raw_sql, NULL, NULL, &errmsg);
     free(raw_sql);
+    if (errmsg) {
+        if (fn_sqlite3_free) fn_sqlite3_free(errmsg);
+    }
     if (rc != SQLITE_OK) {
         return -1;
     }
@@ -1909,8 +2155,7 @@ int64_t sph_pdo_exec(void* pdo_ptr, const char* sql) {
 }
 
 void* sph_pdo_prepare(void* pdo_ptr, const char* sql) {
-    sph_pdo* pdo = (sph_pdo*)sph_object_get_native(pdo_ptr);
-    if (!pdo) pdo = (sph_pdo*)pdo_ptr;
+    sph_pdo* pdo = sph_unwrap_pdo(pdo_ptr);
     char* raw_sql = sph_dup_raw_string(sql);
     if (!pdo || !pdo->db || pdo->is_closed || !raw_sql || !raw_sql[0]) {
         free(raw_sql);
@@ -1926,6 +2171,7 @@ void* sph_pdo_prepare(void* pdo_ptr, const char* sql) {
 
     sph_pdo_statement* pdo_stmt = (sph_pdo_statement*)malloc(sizeof(sph_pdo_statement));
     if (!pdo_stmt) {
+        if (fn_sqlite3_finalize) fn_sqlite3_finalize(stmt);
         free(raw_sql);
         sph_panic("out of memory creating PDOStatement");
     }
@@ -1935,6 +2181,7 @@ void* sph_pdo_prepare(void* pdo_ptr, const char* sql) {
     pdo_stmt->has_stepped = 0;
     pdo_stmt->done = 0;
     pdo_stmt->row_count = 0;
+    sph_handle_registry_add(pdo_stmt, SPH_HND_STMT);
 
     return sph_value_create_object("PDOStatement", pdo_stmt);
 }
@@ -1949,8 +2196,7 @@ void* sph_pdo_query(void* pdo_ptr, const char* sql) {
 }
 
 int32_t sph_pdostatement_execute(void* stmt_ptr, void* params_arr_or_val) {
-    sph_pdo_statement* stmt = (sph_pdo_statement*)sph_object_get_native(stmt_ptr);
-    if (!stmt) stmt = (sph_pdo_statement*)stmt_ptr;
+    sph_pdo_statement* stmt = sph_unwrap_stmt(stmt_ptr);
     if (!stmt || !stmt->stmt) return 0;
 
     if (fn_sqlite3_reset) fn_sqlite3_reset(stmt->stmt);
@@ -1962,12 +2208,12 @@ int32_t sph_pdostatement_execute(void* stmt_ptr, void* params_arr_or_val) {
         sph_array* arr = NULL;
         sph_value* v = sph_as_value(params_arr_or_val);
         if (v && v->type == SPH_TYPE_ARRAY) {
-            arr = (sph_array*)v->data.a;
+            arr = sph_get_or_vivify_array(v->data.a, 0);
         } else if (v && v->type == SPH_TYPE_OBJECT) {
-            sph_object* obj = (sph_object*)v->data.a;
+            sph_object* obj = sph_unwrap_object(params_arr_or_val);
             if (obj) arr = obj->properties;
         } else if (!v) {
-            arr = (sph_array*)params_arr_or_val;
+            arr = sph_get_or_vivify_array(params_arr_or_val, 0);
         }
         if (arr && arr->head) {
             for (sph_array_entry* cur = arr->head; cur != NULL; cur = cur->next) {
@@ -2018,8 +2264,7 @@ int32_t sph_pdostatement_execute(void* stmt_ptr, void* params_arr_or_val) {
 }
 
 void* sph_pdostatement_fetch(void* stmt_ptr, int32_t mode) {
-    sph_pdo_statement* stmt = (sph_pdo_statement*)sph_object_get_native(stmt_ptr);
-    if (!stmt) stmt = (sph_pdo_statement*)stmt_ptr;
+    sph_pdo_statement* stmt = sph_unwrap_stmt(stmt_ptr);
     if (!stmt || !stmt->stmt || stmt->done) return sph_value_create_bool(0);
 
     int rc = fn_sqlite3_step(stmt->stmt);
@@ -2054,11 +2299,18 @@ void* sph_pdostatement_fetch(void* stmt_ptr, int32_t mode) {
                 break;
             }
         }
-        if (mode == SPH_PDO_FETCH_ASSOC || mode == SPH_PDO_FETCH_BOTH || mode == 0) {
+        int want_assoc = (mode == SPH_PDO_FETCH_ASSOC || mode == SPH_PDO_FETCH_BOTH || mode == 0);
+        int want_num = (mode == SPH_PDO_FETCH_NUM || mode == SPH_PDO_FETCH_BOTH);
+        if (want_assoc && want_num) {
+            void* num_copy = sph_value_clone_for_copy(val, 0);
             sph_array_set_kv(row, 1, 0, col_name ? col_name : "", val);
-        }
-        if (mode == SPH_PDO_FETCH_NUM || mode == SPH_PDO_FETCH_BOTH) {
+            sph_array_set_kv(row, 0, i, "", num_copy);
+        } else if (want_assoc) {
+            sph_array_set_kv(row, 1, 0, col_name ? col_name : "", val);
+        } else if (want_num) {
             sph_array_set_kv(row, 0, i, "", val);
+        } else {
+            sph_value_destroy(val);
         }
     }
 
@@ -2079,21 +2331,20 @@ void* sph_pdostatement_fetch_all(void* stmt_ptr, int32_t mode) {
 }
 
 int64_t sph_pdostatement_row_count(void* stmt_ptr) {
-    sph_pdo_statement* stmt = (sph_pdo_statement*)sph_object_get_native(stmt_ptr);
-    if (!stmt) stmt = (sph_pdo_statement*)stmt_ptr;
+    sph_pdo_statement* stmt = sph_unwrap_stmt(stmt_ptr);
     return stmt ? stmt->row_count : 0;
 }
 
 int32_t sph_pdostatement_column_count(void* stmt_ptr) {
-    sph_pdo_statement* stmt = (sph_pdo_statement*)sph_object_get_native(stmt_ptr);
-    if (!stmt) stmt = (sph_pdo_statement*)stmt_ptr;
+    sph_pdo_statement* stmt = sph_unwrap_stmt(stmt_ptr);
     return (stmt && stmt->stmt && fn_sqlite3_column_count) ? fn_sqlite3_column_count(stmt->stmt) : 0;
 }
 
 void sph_pdostatement_close(void* stmt_ptr) {
-    sph_pdo_statement* stmt = (sph_pdo_statement*)sph_object_get_native(stmt_ptr);
-    if (!stmt) stmt = (sph_pdo_statement*)stmt_ptr;
-    if (stmt) {
+    sph_object* obj = sph_unwrap_object(stmt_ptr);
+    sph_pdo_statement* stmt = sph_unwrap_stmt(stmt_ptr);
+    if (stmt && sph_handle_registry_remove(stmt, SPH_HND_STMT)) {
+        if (obj) obj->native_instance = NULL;
         if (stmt->stmt && fn_sqlite3_finalize) {
             fn_sqlite3_finalize(stmt->stmt);
             stmt->stmt = NULL;
@@ -2107,9 +2358,8 @@ void sph_pdostatement_close(void* stmt_ptr) {
 }
 
 int64_t sph_pdo_last_insert_id(void* pdo_ptr) {
-    sph_pdo* pdo = (sph_pdo*)sph_object_get_native(pdo_ptr);
-    if (!pdo) pdo = (sph_pdo*)pdo_ptr;
-    return (pdo && pdo->db && fn_sqlite3_last_insert_rowid) ? fn_sqlite3_last_insert_rowid(pdo->db) : 0;
+    sph_pdo* pdo = sph_unwrap_pdo(pdo_ptr);
+    return (pdo && pdo->db && !pdo->is_closed && fn_sqlite3_last_insert_rowid) ? fn_sqlite3_last_insert_rowid(pdo->db) : 0;
 }
 
 // ============================================================================
@@ -2134,6 +2384,24 @@ typedef struct sph_curl_handle {
     int response_len;
 } sph_curl_handle;
 
+static sph_curl_handle* sph_unwrap_curl(void* ch) {
+    sph_object* obj = sph_unwrap_object(ch);
+    if (obj) {
+        return sph_handle_registry_has(obj->native_instance, SPH_HND_CURL)
+                   ? (sph_curl_handle*)obj->native_instance
+                   : NULL;
+    }
+    return sph_handle_registry_has(ch, SPH_HND_CURL) ? (sph_curl_handle*)ch : NULL;
+}
+
+static int sph_curl_header_safe(const char* s) {
+    if (!s) return 0;
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        if (*p == '\r' || *p == '\n' || (*p < 0x20 && *p != '\t') || *p == 0x7f) return 0;
+    }
+    return 1;
+}
+
 void* sph_curl_init(const char* url) {
     sph_curl_handle* h = (sph_curl_handle*)calloc(1, sizeof(sph_curl_handle));
     if (!h) sph_panic("out of memory creating cURL handle");
@@ -2146,12 +2414,12 @@ void* sph_curl_init(const char* url) {
     h->return_transfer = 0;
     h->timeout_sec = 30;
     h->http_code = 0;
+    sph_handle_registry_add(h, SPH_HND_CURL);
     return sph_value_create_object("CurlHandle", h);
 }
 
 int32_t sph_curl_setopt(void* ch, int32_t opt, void* val_ptr) {
-    sph_curl_handle* h = (sph_curl_handle*)sph_object_get_native(ch);
-    if (!h) h = (sph_curl_handle*)ch;
+    sph_curl_handle* h = sph_unwrap_curl(ch);
     if (!h) return 0;
 
     switch (opt) {
@@ -2182,11 +2450,17 @@ int32_t sph_curl_setopt(void* ch, int32_t opt, void* val_ptr) {
             if (arr && arr->head) {
                 for (sph_array_entry* cur = arr->head; cur != NULL; cur = cur->next) {
                     char* hdr_str = sph_value_to_string(cur->val);
-                    if (hdr_str && hdr_str[0]) {
+                    if (hdr_str && hdr_str[0] && sph_curl_header_safe(hdr_str)) {
                         sph_curl_header_entry* e = (sph_curl_header_entry*)malloc(sizeof(sph_curl_header_entry));
-                        e->header = strdup(hdr_str);
-                        e->next = h->headers;
-                        h->headers = e;
+                        if (e) {
+                            e->header = strdup(hdr_str);
+                            if (e->header) {
+                                e->next = h->headers;
+                                h->headers = e;
+                            } else {
+                                free(e);
+                            }
+                        }
                     }
                     if (hdr_str) free(hdr_str);
                 }
@@ -2200,152 +2474,91 @@ int32_t sph_curl_setopt(void* ch, int32_t opt, void* val_ptr) {
 }
 
 void* sph_curl_exec(void* ch) {
-    sph_curl_handle* h = (sph_curl_handle*)sph_object_get_native(ch);
-    if (!h) h = (sph_curl_handle*)ch;
-    if (!h || !h->url) return sph_value_create_bool(0);
+    sph_curl_handle* h = sph_unwrap_curl(ch);
+    if (!h || !h->url || !h->url[0]) {
+        if (h) h->http_code = 0;
+        return sph_value_create_bool(0);
+    }
 
+    h->http_code = 0;
     if (h->response_body) {
         free(h->response_body);
         h->response_body = NULL;
         h->response_len = 0;
     }
 
-    // 1. Mock / loopback test URLs for deterministic unit testing
-    if (strncmp(h->url, "http://mock/", 12) == 0 || strncmp(h->url, "https://mock/", 13) == 0 || strncmp(h->url, "mock://", 7) == 0) {
-        h->http_code = 200;
-        char mock_buf[1024];
-        if (h->is_post && h->post_fields) {
-            snprintf(mock_buf, sizeof(mock_buf), "{\"status\":\"ok\",\"action\":\"created\",\"received\":\"%s\"}", h->post_fields);
-        } else {
-            snprintf(mock_buf, sizeof(mock_buf), "{\"status\":\"ok\",\"message\":\"SantientPHP HTTP service active\",\"url\":\"%s\"}", h->url);
+    int is_mock = (strncmp(h->url, "http://mock/", 12) == 0 ||
+                   strncmp(h->url, "https://mock/", 13) == 0 ||
+                   strncmp(h->url, "mock://", 7) == 0);
+    int is_http = (strncmp(h->url, "http://", 7) == 0 || strncmp(h->url, "https://", 8) == 0);
+    if (!is_mock && !is_http) {
+        return sph_value_create_bool(0);
+    }
+
+    char* flat_headers = NULL;
+    if (h->headers) {
+        size_t total_hdr_len = 1;
+        for (sph_curl_header_entry* e = h->headers; e != NULL; e = e->next) {
+            if (e->header) total_hdr_len += strlen(e->header) + 2;
         }
-        h->response_body = strdup(mock_buf);
-        h->response_len = (int)strlen(mock_buf);
-    } else {
-        // 2. Real HTTP execution via WinHTTP if available
-        int executed = 0;
-#if defined(_WIN32)
-        HMODULE hWinHttp = LoadLibraryA("winhttp.dll");
-        if (hWinHttp) {
-            typedef void* (*pfn_WinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
-            typedef void* (*pfn_WinHttpConnect)(void*, LPCWSTR, unsigned short, DWORD);
-            typedef void* (*pfn_WinHttpOpenRequest)(void*, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR*, DWORD);
-            typedef BOOL (*pfn_WinHttpSendRequest)(void*, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
-            typedef BOOL (*pfn_WinHttpReceiveResponse)(void*, LPVOID);
-            typedef BOOL (*pfn_WinHttpQueryHeaders)(void*, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
-            typedef BOOL (*pfn_WinHttpReadData)(void*, LPVOID, DWORD, LPDWORD);
-            typedef BOOL (*pfn_WinHttpCloseHandle)(void*);
-
-            pfn_WinHttpOpen fn_Open = (pfn_WinHttpOpen)GetProcAddress(hWinHttp, "WinHttpOpen");
-            pfn_WinHttpConnect fn_Connect = (pfn_WinHttpConnect)GetProcAddress(hWinHttp, "WinHttpConnect");
-            pfn_WinHttpOpenRequest fn_OpenRequest = (pfn_WinHttpOpenRequest)GetProcAddress(hWinHttp, "WinHttpOpenRequest");
-            pfn_WinHttpSendRequest fn_SendRequest = (pfn_WinHttpSendRequest)GetProcAddress(hWinHttp, "WinHttpSendRequest");
-            pfn_WinHttpReceiveResponse fn_ReceiveResponse = (pfn_WinHttpReceiveResponse)GetProcAddress(hWinHttp, "WinHttpReceiveResponse");
-            pfn_WinHttpQueryHeaders fn_QueryHeaders = (pfn_WinHttpQueryHeaders)GetProcAddress(hWinHttp, "WinHttpQueryHeaders");
-            pfn_WinHttpReadData fn_ReadData = (pfn_WinHttpReadData)GetProcAddress(hWinHttp, "WinHttpReadData");
-            pfn_WinHttpCloseHandle fn_CloseHandle = (pfn_WinHttpCloseHandle)GetProcAddress(hWinHttp, "WinHttpCloseHandle");
-
-            if (fn_Open && fn_Connect && fn_OpenRequest && fn_SendRequest && fn_ReceiveResponse && fn_ReadData && fn_CloseHandle) {
-                // Parse scheme, host, port, path
-                int is_https = (strncmp(h->url, "https://", 8) == 0);
-                const char* host_start = h->url + (is_https ? 8 : 7);
-                const char* slash = strchr(host_start, '/');
-                char host[256];
-                char path[1024];
-                if (slash) {
-                    size_t host_len = slash - host_start;
-                    if (host_len >= sizeof(host)) host_len = sizeof(host) - 1;
-                    strncpy(host, host_start, host_len);
-                    host[host_len] = '\0';
-                    strncpy(path, slash, sizeof(path) - 1);
-                    path[sizeof(path) - 1] = '\0';
-                } else {
-                    strncpy(host, host_start, sizeof(host) - 1);
-                    host[sizeof(host) - 1] = '\0';
-                    strcpy(path, "/");
-                }
-
-                WCHAR whost[256];
-                WCHAR wpath[1024];
-                MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, 256);
-                MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024);
-
-                void* hSession = fn_Open(L"SantientPHP/0.1", 0, NULL, NULL, 0);
-                if (hSession) {
-                    unsigned short port = is_https ? 443 : 80;
-                    void* hConnect = fn_Connect(hSession, whost, port, 0);
-                    if (hConnect) {
-                        LPCWSTR verb = h->is_post ? L"POST" : L"GET";
-                        DWORD flags = is_https ? 0x00800000 /* WINHTTP_FLAG_SECURE */ : 0;
-                        void* hRequest = fn_OpenRequest(hConnect, verb, wpath, NULL, NULL, NULL, flags);
-                        if (hRequest) {
-                            DWORD post_len = h->post_fields ? (DWORD)strlen(h->post_fields) : 0;
-                            BOOL sent = fn_SendRequest(hRequest, NULL, 0, (LPVOID)h->post_fields, post_len, post_len, 0);
-                            if (sent && fn_ReceiveResponse(hRequest, NULL)) {
-                                DWORD statusCode = 0;
-                                DWORD size = sizeof(statusCode);
-                                if (fn_QueryHeaders) {
-                                    fn_QueryHeaders(hRequest, 0x20000000 | 19 /* WINHTTP_QUERY_STATUS_CODE | NUMBER */, NULL, &statusCode, &size, NULL);
-                                }
-                                h->http_code = statusCode ? (int64_t)statusCode : 200;
-
-                                // Read body
-                                size_t cap = 4096;
-                                size_t len = 0;
-                                char* buf = (char*)malloc(cap);
-                                DWORD bytesRead = 0;
-                                while (fn_ReadData(hRequest, buf + len, (DWORD)(cap - len - 1), &bytesRead) && bytesRead > 0) {
-                                    len += bytesRead;
-                                    if (len + 1024 >= cap) {
-                                        cap *= 2;
-                                        buf = (char*)realloc(buf, cap);
-                                    }
-                                }
-                                buf[len] = '\0';
-                                h->response_body = buf;
-                                h->response_len = (int)len;
-                                executed = 1;
-                            }
-                            fn_CloseHandle(hRequest);
-                        }
-                        fn_CloseHandle(hConnect);
-                    }
-                    fn_CloseHandle(hSession);
+        flat_headers = (char*)malloc(total_hdr_len);
+        if (flat_headers) {
+            size_t pos = 0;
+            for (sph_curl_header_entry* e = h->headers; e != NULL; e = e->next) {
+                if (e->header) {
+                    size_t hl = strlen(e->header);
+                    memcpy(flat_headers + pos, e->header, hl);
+                    pos += hl;
+                    flat_headers[pos++] = '\r';
+                    flat_headers[pos++] = '\n';
                 }
             }
-        }
-#endif
-        if (!executed) {
-            h->http_code = 200;
-            h->response_body = strdup("OK");
-            h->response_len = 2;
+            flat_headers[pos] = '\0';
         }
     }
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+
+    const char* method = (h->custom_request && h->custom_request[0])
+                             ? h->custom_request
+                             : (h->is_post ? "POST" : "GET");
+    const char* body = (h->is_post || (h->post_fields && h->post_fields[0])) ? h->post_fields : NULL;
+
+    int64_t status_code = 0;
+    char* resp_body = NULL;
+    int64_t resp_len = 0;
+    int32_t rc = sph_http_raw_request(h->url, method, flat_headers, body,
+                                      (int32_t)h->timeout_sec, &status_code, &resp_body, &resp_len);
+    if (flat_headers) free(flat_headers);
+
+    if (rc != 0) {
+        if (resp_body) free(resp_body);
+        h->http_code = 0;
+        return sph_value_create_bool(0);
+    }
+
+    h->http_code = status_code;
+    h->response_body = resp_body;
+    h->response_len = (int)resp_len;
 
     if (h->return_transfer) {
-        return sph_value_create_string(h->response_body ? h->response_body : "");
-    } else {
-        if (h->response_body) {
-            printf("%s", h->response_body);
-        }
-        return sph_value_create_bool(1);
+        return sph_value_create_string_len(h->response_body ? h->response_body : "", resp_len);
     }
+    if (h->response_body && resp_len > 0) {
+        fwrite(h->response_body, 1, (size_t)resp_len, stdout);
+    }
+    return sph_value_create_bool(1);
 }
 
 void* sph_curl_getinfo(void* ch, int32_t opt) {
     (void)opt;
-    sph_curl_handle* h = (sph_curl_handle*)sph_object_get_native(ch);
-    if (!h) h = (sph_curl_handle*)ch;
+    sph_curl_handle* h = sph_unwrap_curl(ch);
     return sph_value_create_int(h ? h->http_code : 0);
 }
 
 void sph_curl_close(void* ch) {
-    sph_curl_handle* h = (sph_curl_handle*)sph_object_get_native(ch);
-    if (!h) h = (sph_curl_handle*)ch;
-    if (h) {
+    sph_object* obj = sph_unwrap_object(ch);
+    sph_curl_handle* h = sph_unwrap_curl(ch);
+    if (h && sph_handle_registry_remove(h, SPH_HND_CURL)) {
+        if (obj) obj->native_instance = NULL;
         if (h->url) free(h->url);
         if (h->post_fields) free(h->post_fields);
         if (h->custom_request) free(h->custom_request);
@@ -2361,14 +2574,58 @@ void sph_curl_close(void* ch) {
     }
 }
 
+void sph_object_destroy(void* obj_ptr) {
+    if (!obj_ptr) return;
+    if (!sph_handle_registry_remove(obj_ptr, SPH_HND_OBJECT)) return;
+    sph_object* obj = (sph_object*)obj_ptr;
+    if (obj->native_instance && obj->class_name) {
+        if (strcmp(obj->class_name, "PDO") == 0) {
+            if (sph_handle_registry_remove(obj->native_instance, SPH_HND_PDO)) {
+                sph_pdo* pdo = (sph_pdo*)obj->native_instance;
+                if (!pdo->is_closed && pdo->db && fn_sqlite3_close) {
+                    fn_sqlite3_close(pdo->db);
+                    pdo->db = NULL;
+                    pdo->is_closed = 1;
+                }
+                if (pdo->dsn) free(pdo->dsn);
+                free(pdo);
+            }
+            obj->native_instance = NULL;
+        } else if (strcmp(obj->class_name, "PDOStatement") == 0) {
+            if (sph_handle_registry_has(obj->native_instance, SPH_HND_STMT)) {
+                sph_pdostatement_close(obj->native_instance);
+            }
+            obj->native_instance = NULL;
+        } else if (strcmp(obj->class_name, "CurlHandle") == 0) {
+            if (sph_handle_registry_has(obj->native_instance, SPH_HND_CURL)) {
+                sph_curl_close(obj->native_instance);
+            }
+            obj->native_instance = NULL;
+        }
+    }
+    if (obj->class_name) free(obj->class_name);
+    if (obj->properties) sph_array_destroy(obj->properties);
+    free(obj);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
 static char* sph_compat_http_get(const char* url) {
     void* ch = sph_curl_init(url);
     sph_curl_setopt(ch, SPH_CURLOPT_RETURNTRANSFER, sph_value_create_bool(1));
     void* res = sph_curl_exec(ch);
-    const char* str = sph_value_to_string(res);
-    char* ret = str ? strdup(str) : strdup("");
+    char* ret = NULL;
+    if (sph_is_bool(res) && !sph_value_to_bool(res)) {
+        ret = strdup("");
+    } else {
+        ret = sph_value_to_string(res);
+    }
+    sph_value_destroy(res);
     sph_curl_close(ch);
-    return ret;
+    sph_value_destroy(ch);
+    return ret ? ret : strdup("");
 }
 
 

@@ -13,10 +13,10 @@ namespace sph {
 class IRFunction {
 public:
     IRFunction(std::string name, std::shared_ptr<Type> returnType,
-               std::vector<std::shared_ptr<IRParameter>> params = {})
-        : m_name(std::move(name)), m_returnType(std::move(returnType)),
-          m_parameters(std::move(params)) {}
+               std::vector<std::shared_ptr<IRParameter>> params = {});
     ~IRFunction();
+
+    [[nodiscard]] uint64_t getInstanceId() const noexcept { return m_instanceId; }
 
     [[nodiscard]] const std::string& getName() const noexcept { return m_name; }
     void setName(std::string name) noexcept { m_name = std::move(name); }
@@ -64,6 +64,7 @@ private:
     size_t m_blockCounter = 0;
     SourceLocation m_loc;
     bool m_isInternal = false;
+    uint64_t m_instanceId = 0;
 
     mutable bool m_defUseValid = false;
     mutable std::unordered_map<const IRValue*, std::vector<IRInstruction*>> m_defUseUsers;

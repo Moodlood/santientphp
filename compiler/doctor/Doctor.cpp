@@ -1,5 +1,7 @@
 #include "Doctor.hpp"
+#include "compiler/common/Process.hpp"
 #include "compiler/config/IniConfig.hpp"
+#include "compiler/source/ImportResolver.hpp"
 #include "compiler/Version.hpp"
 #include <array>
 #include <cstdio>
@@ -45,55 +47,19 @@ static std::filesystem::path getProcessExecutableDir() {
     return std::filesystem::current_path();
 }
 
-static std::string execCommand(const std::string& cmd) {
-    std::string result;
-    std::array<char, 256> buffer{};
-#if defined(_WIN32)
-    FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-    FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-    if (!pipe) {
-        return "";
-    }
-    while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-        result += buffer.data();
-    }
-#if defined(_WIN32)
-    _pclose(pipe);
-#else
-    pclose(pipe);
-#endif
-
-    // Trim trailing newline
-    while (!result.empty() && (result.back() == '\r' || result.back() == '\n')) {
-        result.pop_back();
-    }
-    return result;
-}
-
 bool Doctor::findTool(const std::string& tool, std::string& versionOut) {
-#if defined(_WIN32)
-    std::string checkCmd = "where.exe " + tool + " 2>nul";
-#else
-    std::string checkCmd = "which " + tool + " 2>/dev/null";
-#endif
-    std::string path = execCommand(checkCmd);
-    if (path.empty()) {
+    std::string exePath = Process::findExecutable(tool);
+    if (exePath.empty()) {
         return false;
     }
 
-    // Get first line of tool --version
-    std::string verCmd = tool + " --version 2>&1";
-    std::string verRaw = execCommand(verCmd);
+    ProcessOptions opts;
+    opts.captureStdout = true;
+    std::string verRaw = Process::runCaptureFirstLine(exePath, {"--version"}, opts);
     if (!verRaw.empty()) {
-        size_t nl = verRaw.find('\n');
-        versionOut = (nl != std::string::npos) ? verRaw.substr(0, nl) : verRaw;
-        if (!versionOut.empty() && versionOut.back() == '\r') {
-            versionOut.pop_back();
-        }
+        versionOut = verRaw;
     } else {
-        versionOut = path;
+        versionOut = exePath;
     }
     return true;
 }
@@ -119,7 +85,8 @@ bool Doctor::checkSystemLibrary(const std::string& dllName) {
 #endif
 }
 
-std::vector<ToolchainCheck> Doctor::runChecks() const {
+std::vector<ToolchainCheck> Doctor::runChecks(
+    const std::optional<std::filesystem::path>& explicitConfigPath) const {
     std::vector<ToolchainCheck> checks;
 
     // 1. Host OS & Architecture
@@ -344,29 +311,18 @@ std::vector<ToolchainCheck> Doctor::runChecks() const {
         });
     }
 
-    // 7b. SantientPHP Standard Library (prefer active workspace stdlib first)
-    bool hasStdlib = false;
-    std::filesystem::path foundStdlibPath;
-    if (std::filesystem::exists("stdlib/core.sph", ec)) {
-        hasStdlib = true;
-        foundStdlibPath = "stdlib";
-    } else if (std::filesystem::exists("../stdlib/core.sph", ec)) {
-        hasStdlib = true;
-        foundStdlibPath = "../stdlib";
-    }
-    if (!hasStdlib) {
-        for (const auto& root : searchRoots) {
-            if (std::filesystem::exists(root / "stdlib" / "core.sph", ec)) {
-                hasStdlib = true;
-                foundStdlibPath = root / "stdlib";
-                break;
-            }
+    // 7b. SantientPHP Standard Library (prefer active workspace / installed stdlib via ImportResolver)
+    std::optional<std::filesystem::path> foundStdlibOpt;
+    for (const auto& root : ImportResolver::getStdlibSearchRoots(exeDir.empty() ? std::filesystem::path{} : (exeDir / "sphc"))) {
+        if (std::filesystem::exists(root / "core.sph", ec) ||
+            std::filesystem::exists(root / "std" / "core.sph", ec)) {
+            foundStdlibOpt = root;
+            break;
         }
     }
-
-    if (hasStdlib) {
+    if (foundStdlibOpt) {
         checks.push_back(ToolchainCheck{
-            "Stdlib", "SantientPHP Standard Library (stdlib/)", "Found at " + foundStdlibPath.lexically_normal().string(), true, false
+            "Stdlib", "SantientPHP Standard Library (stdlib/)", "Found at " + foundStdlibOpt->lexically_normal().string(), true, false
         });
     } else {
         checks.push_back(ToolchainCheck{
@@ -375,7 +331,10 @@ std::vector<ToolchainCheck> Doctor::runChecks() const {
     }
 
     // 7c. SantientPHP Configuration File (sph.ini)
-    if (auto iniPath = IniConfig::discoverDefaultPath(getProcessExecutableDir())) {
+    std::optional<std::filesystem::path> iniPath = explicitConfigPath
+        ? explicitConfigPath
+        : IniConfig::discoverDefaultPath(getProcessExecutableDir());
+    if (iniPath) {
         std::string iniErr;
         if (auto iniCfg = IniConfig::loadFromFile(*iniPath, &iniErr)) {
             std::ostringstream detail;
@@ -396,7 +355,7 @@ std::vector<ToolchainCheck> Doctor::runChecks() const {
             });
         } else {
             checks.push_back(ToolchainCheck{
-                "Config", "Configuration File (sph.ini)", "Parse error: " + iniErr, false, true
+                "Config", "Configuration File (sph.ini)", "Parse error: " + iniErr, false, explicitConfigPath ? false : true
             });
         }
     } else {
@@ -431,8 +390,9 @@ std::vector<ToolchainCheck> Doctor::runChecks() const {
     return checks;
 }
 
-int Doctor::report(std::ostream& out) const {
-    auto checks = runChecks();
+int Doctor::report(std::ostream& out,
+                   const std::optional<std::filesystem::path>& explicitConfigPath) const {
+    auto checks = runChecks(explicitConfigPath);
 
     out << "SantientPHP Doctor [v" << SPH_VERSION_STRING << "]\n";
     out << "===========================\n";

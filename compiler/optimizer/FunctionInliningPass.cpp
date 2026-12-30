@@ -92,8 +92,7 @@ bool FunctionInliningPass::inlineFunctionCall(IRFunction& caller, size_t blockId
     std::vector<std::shared_ptr<IRInstruction>> inlinedInsts;
     std::shared_ptr<IRValue> returnValue = nullptr;
 
-    static size_t inlineCounter = 0;
-    std::string prefix = ".inline_" + std::to_string(inlineCounter++) + "_";
+    std::string prefix = ".inline_" + std::to_string(m_inlineCounter++) + "_";
 
     for (const auto& cInst : calleeInsts) {
         if (cInst->getOpcode() == IROpcode::Ret) {
