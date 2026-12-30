@@ -22,9 +22,15 @@ namespace {
 bool compileAndRunNative(const IRModule& module, OptimizationLevel optLevel, const std::string& tag, std::vector<std::string>& outLines) {
     std::filesystem::path tempAsm = "test_parity_" + tag + ".s";
     std::filesystem::path tempExe = "test_parity_" + tag + ".exe";
-    std::filesystem::path runtimeLib = "build/lib/libsph_runtime.a";
-    if (!std::filesystem::exists(runtimeLib) && std::filesystem::exists("lib/libsph_runtime.a")) {
-        runtimeLib = "lib/libsph_runtime.a";
+    std::filesystem::path runtimeLib = "build_rel/lib/libsph_runtime.a";
+    if (!std::filesystem::exists(runtimeLib)) {
+        if (std::filesystem::exists("build_dbg/lib/libsph_runtime.a")) {
+            runtimeLib = "build_dbg/lib/libsph_runtime.a";
+        } else if (std::filesystem::exists("build/lib/libsph_runtime.a")) {
+            runtimeLib = "build/lib/libsph_runtime.a";
+        } else if (std::filesystem::exists("lib/libsph_runtime.a")) {
+            runtimeLib = "lib/libsph_runtime.a";
+        }
     }
 
     {
@@ -127,25 +133,47 @@ bool verifyBackendParity(const std::string& code, const std::vector<std::string>
         }();
         if (hasClangTool) {
             std::filesystem::path tempLl = "test_parity_" + tag + "_llvm.ll";
+            std::filesystem::path tempLlObj = "test_parity_" + tag + "_llvm.o";
             std::filesystem::path tempLlExe = "test_parity_" + tag + "_llvm.exe";
-            std::filesystem::path runtimeLib = "build/lib/libsph_runtime.a";
-            if (!std::filesystem::exists(runtimeLib) && std::filesystem::exists("lib/libsph_runtime.a")) {
-                runtimeLib = "lib/libsph_runtime.a";
+            std::filesystem::path runtimeLib = "build_rel/lib/libsph_runtime.a";
+            if (!std::filesystem::exists(runtimeLib)) {
+                if (std::filesystem::exists("build_dbg/lib/libsph_runtime.a")) {
+                    runtimeLib = "build_dbg/lib/libsph_runtime.a";
+                } else if (std::filesystem::exists("build/lib/libsph_runtime.a")) {
+                    runtimeLib = "build/lib/libsph_runtime.a";
+                } else if (std::filesystem::exists("lib/libsph_runtime.a")) {
+                    runtimeLib = "lib/libsph_runtime.a";
+                }
             }
             {
                 std::ofstream llOut(tempLl);
                 llOut << llvmIR;
             }
-            std::string compileCmd = "clang -O0 " + tempLl.string() + " " + runtimeLib.string() +
 #if defined(_WIN32)
-                " -lws2_32 -lwinhttp -lole32 -lcomctl32 -lgdi32 -luser32 -lopengl32 -lwinmm -ldbghelp"
+            std::string objCmd = "clang -c -x ir -Wno-override-module --target=x86_64-w64-windows-gnu -O0 " +
+                tempLl.string() + " -o " + tempLlObj.string() + " 2>&1";
+            int ccRes = std::system(objCmd.c_str());
+            if (ccRes == 0 && std::filesystem::exists(tempLlObj)) {
+                std::string linkCmd = "gcc " + tempLlObj.string() + " " + runtimeLib.string() +
+                    " -lws2_32 -lwinhttp -lole32 -lcomctl32 -lgdi32 -luser32 -lopengl32 -lwinmm -ldbghelp"
+#ifdef SPH_SANITIZE_LINK_FLAGS
+                    " " + std::string(SPH_SANITIZE_LINK_FLAGS) +
+#endif
+                    " -o " + tempLlExe.string() + " 2>&1";
+                ccRes = std::system(linkCmd.c_str());
+            }
 #else
+            std::string compileCmd = "clang -O0 " + tempLl.string() + " " + runtimeLib.string() +
                 " -lm -lpthread -ldl"
+#ifdef SPH_SANITIZE_LINK_FLAGS
+                " " + std::string(SPH_SANITIZE_LINK_FLAGS) +
 #endif
                 " -o " + tempLlExe.string() + " 2>&1";
             int ccRes = std::system(compileCmd.c_str());
+#endif
             std::error_code ecLl;
             std::filesystem::remove(tempLl, ecLl);
+            std::filesystem::remove(tempLlObj, ecLl);
             if (ccRes != 0 || !std::filesystem::exists(tempLlExe)) {
                 return false;
             }

@@ -23,11 +23,12 @@
 #endif
 
 sph_canvas* sph_canvas_create(void* hwnd, int32_t width, int32_t height) {
-    if (width <= 0 || height <= 0) return NULL;
+    if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return NULL;
     size_t uw = (size_t)width;
     size_t uh = (size_t)height;
     if (uw > SIZE_MAX / uh) return NULL;
     size_t total_pixels = uw * uh;
+    if (total_pixels > (128ULL * 1024ULL * 1024ULL)) return NULL;
     if (total_pixels > SIZE_MAX / sizeof(uint32_t)) return NULL;
     size_t pixel_bytes = total_pixels * sizeof(uint32_t);
 

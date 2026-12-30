@@ -4,6 +4,7 @@
 #include "compiler/ir/IRFunction.hpp"
 #include "compiler/ir/IRInstruction.hpp"
 #include <algorithm>
+#include <cctype>
 #include <functional>
 #include <iostream>
 #include <unordered_set>
@@ -111,10 +112,57 @@ std::string LLVMEmitter::formatValue(const IRValue& val) const {
         return val.getName();
     }
 
+    auto it = m_localNames.find(&val);
+    if (it != m_localNames.end()) {
+        return it->second;
+    }
+
     if (!val.getName().empty() && val.getName().front() != '%') {
         return "%" + val.getName();
     }
     return val.getName();
+}
+
+std::string LLVMEmitter::getValueLlvmType(const IRValue& val) const {
+    if (val.isInstruction()) {
+        const auto& inst = static_cast<const IRInstruction&>(val);
+        switch (inst.getOpcode()) {
+            case IROpcode::Alloca:
+            case IROpcode::GetElementPtr:
+            case IROpcode::GetFieldPtr:
+            case IROpcode::AddressOf:
+                return "ptr";
+            default:
+                break;
+        }
+    }
+    if (val.getType()) {
+        return mapValueType(*val.getType());
+    }
+    return "ptr";
+}
+
+std::string LLVMEmitter::ensurePtrOperand(const IRValue& val) {
+    std::string formatted = formatValue(val);
+    std::string ty = getValueLlvmType(val);
+    if (ty == "ptr") {
+        return formatted;
+    }
+    std::string tmp = "%__llvm_ptr." + std::to_string(m_castTmpCounter++);
+    if (ty == "void") {
+        return "null";
+    }
+    m_out << tmp << " = inttoptr " << ty << " " << formatted << " to ptr\n  ";
+    return tmp;
+}
+
+std::string LLVMEmitter::formatBlockName(const IRBasicBlock* bb) const {
+    if (!bb) return "entry";
+    auto it = m_bbNames.find(bb);
+    if (it != m_bbNames.end()) {
+        return it->second;
+    }
+    return bb->getName().empty() ? std::string("bb") : bb->getName();
 }
 
 void LLVMEmitter::emit(const IRModule& module) {
@@ -612,6 +660,72 @@ void LLVMEmitter::emitFunction(const IRFunction& fn) {
         return;
     }
 
+    m_localNames.clear();
+    m_bbNames.clear();
+
+    auto sanitizeIdent = [](const std::string& raw, const char* fallback) {
+        std::string s = raw;
+        while (!s.empty() && s.front() == '%') s.erase(s.begin());
+        for (char& ch : s) {
+            unsigned char uch = static_cast<unsigned char>(ch);
+            if (!std::isalnum(uch) && ch != '_' && ch != '.') {
+                ch = '_';
+            }
+        }
+        if (s.empty()) s = fallback;
+        return s;
+    };
+
+    {
+        std::unordered_set<std::string> usedLocals;
+        usedLocals.insert("__sret");
+        size_t anonIdx = 0;
+        auto assignLocal = [&](const IRValue* v, const char* fallback) {
+            if (!v) return;
+            if (m_localNames.count(v)) return;
+            std::string base = sanitizeIdent(v->getName(), fallback);
+            std::string cand = base;
+            while (!usedLocals.insert(cand).second) {
+                cand = base + ".u" + std::to_string(anonIdx++);
+            }
+            m_localNames[v] = "%" + cand;
+        };
+        for (const auto& p : fn.getParameters()) {
+            assignLocal(p.get(), "arg");
+        }
+        for (const auto& bb : fn.getBlocks()) {
+            if (!bb) continue;
+            for (const auto& inst : bb->getInstructions()) {
+                if (!inst) continue;
+                bool producesValue = !inst->getName().empty() ||
+                                     (inst->getType() && !inst->getType()->isVoid() &&
+                                      inst->getOpcode() != IROpcode::Ret &&
+                                      inst->getOpcode() != IROpcode::Br &&
+                                      inst->getOpcode() != IROpcode::CondBr &&
+                                      inst->getOpcode() != IROpcode::Store &&
+                                      inst->getOpcode() != IROpcode::RcRetain &&
+                                      inst->getOpcode() != IROpcode::RcRelease &&
+                                      inst->getOpcode() != IROpcode::ArcRetain &&
+                                      inst->getOpcode() != IROpcode::ArcRelease);
+                if (producesValue) {
+                    assignLocal(inst.get(), "v");
+                }
+            }
+        }
+
+        std::unordered_set<std::string> usedBlocks;
+        size_t bbIdx = 0;
+        for (const auto& bb : fn.getBlocks()) {
+            if (!bb) continue;
+            std::string base = sanitizeIdent(bb->getName(), "bb");
+            std::string cand = base;
+            while (!usedBlocks.insert(cand).second) {
+                cand = base + ".b" + std::to_string(bbIdx++);
+            }
+            m_bbNames[bb.get()] = cand;
+        }
+    }
+
     m_currentFnSret = fn.getReturnType() && isAggregateType(*fn.getReturnType()) &&
                       getAggregateByteSize(*fn.getReturnType()) > 0;
     m_currentFnSretSize = m_currentFnSret ? getAggregateByteSize(*fn.getReturnType()) : 0;
@@ -660,7 +774,7 @@ void LLVMEmitter::emitFunction(const IRFunction& fn) {
 }
 
 void LLVMEmitter::emitBasicBlock(const IRBasicBlock& bb, const std::vector<std::string>* entryPreallocas) {
-    m_out << bb.getName() << ":\n";
+    m_out << formatBlockName(&bb) << ":\n";
     if (entryPreallocas) {
         for (const auto& line : *entryPreallocas) {
             m_out << "  " << line << "\n";
@@ -685,13 +799,14 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         }
         case IROpcode::Load: {
             const auto& loadInst = static_cast<const LoadInst&>(inst);
+            std::string ptrOp = ensurePtrOperand(*loadInst.getPointer());
             if (loadInst.getType() && isAggregateType(*loadInst.getType()) &&
                 getAggregateByteSize(*loadInst.getType()) > 0) {
                 m_out << formatValue(loadInst) << " = getelementptr i8, ptr "
-                      << formatValue(*loadInst.getPointer()) << ", i32 0";
+                      << ptrOp << ", i32 0";
             } else {
                 m_out << formatValue(loadInst) << " = load " << mapValueType(*loadInst.getType())
-                      << ", ptr " << formatValue(*loadInst.getPointer());
+                      << ", ptr " << ptrOp;
             }
             break;
         }
@@ -711,45 +826,49 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
             if (!dstElemTy && storeInst.getPointer()->getType() && storeInst.getPointer()->getType()->isPointer()) {
                 dstElemTy = std::static_pointer_cast<PointerType>(storeInst.getPointer()->getType())->getPointeeType();
             }
+            std::string dstPtrOp = ensurePtrOperand(*storeInst.getPointer());
             if (valTy && dstElemTy && isAggregateType(*valTy) && isAggregateType(*dstElemTy)) {
                 size_t aggSize = getAggregateByteSize(*valTy);
                 if (aggSize > 0) {
                     m_out << "call void @llvm.memcpy.p0.p0.i64(ptr "
-                          << formatValue(*storeInst.getPointer()) << ", ptr "
+                          << dstPtrOp << ", ptr "
                           << formatValue(*storeInst.getValue()) << ", i64 "
                           << aggSize << ", i1 false)";
                     break;
                 }
             }
-            m_out << "store " << mapValueType(*valTy) << " "
+            m_out << "store " << getValueLlvmType(*storeInst.getValue()) << " "
                   << formatValue(*storeInst.getValue()) << ", ptr "
-                  << formatValue(*storeInst.getPointer());
+                  << dstPtrOp;
             break;
         }
         case IROpcode::GetFieldPtr: {
             const auto& gfp = static_cast<const GetFieldPtrInst&>(inst);
+            std::string basePtrOp = ensurePtrOperand(*gfp.getBasePtr());
             if (gfp.getBasePtr()->getType()->isStruct() || gfp.getBasePtr()->getType()->isClass()) {
                 std::string structName = mapType(*gfp.getBasePtr()->getType());
                 m_out << formatValue(gfp) << " = getelementptr inbounds " << structName
-                      << ", ptr " << formatValue(*gfp.getBasePtr()) << ", i32 0, i32 " << gfp.getFieldIndex();
+                      << ", ptr " << basePtrOp << ", i32 0, i32 " << gfp.getFieldIndex();
             } else {
                 m_out << formatValue(gfp) << " = getelementptr inbounds i8, ptr "
-                      << formatValue(*gfp.getBasePtr()) << ", i64 " << gfp.getByteOffset();
+                      << basePtrOp << ", i64 " << gfp.getByteOffset();
             }
             break;
         }
         case IROpcode::GetElementPtr: {
             const auto& gep = static_cast<const GetElementPtrInst&>(inst);
+            std::string basePtrOp = ensurePtrOperand(*gep.getBasePtr());
             std::string elemType = mapType(*gep.getType());
             m_out << formatValue(gep) << " = getelementptr inbounds " << elemType
-                  << ", ptr " << formatValue(*gep.getBasePtr()) << ", "
-                  << mapValueType(*gep.getIndex()->getType()) << " " << formatValue(*gep.getIndex());
+                  << ", ptr " << basePtrOp << ", "
+                  << getValueLlvmType(*gep.getIndex()) << " " << formatValue(*gep.getIndex());
             break;
         }
         case IROpcode::AddressOf: {
             const auto& addrInst = static_cast<const AddressOfInst&>(inst);
+            std::string tgtPtrOp = ensurePtrOperand(*addrInst.getTarget());
             m_out << formatValue(addrInst) << " = getelementptr i8, ptr "
-                  << formatValue(*addrInst.getTarget()) << ", i32 0";
+                  << tgtPtrOp << ", i32 0";
             break;
         }
         case IROpcode::Phi: {
@@ -758,7 +877,7 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
             const auto& incoming = phi.getIncoming();
             for (size_t i = 0; i < incoming.size(); ++i) {
                 if (i > 0) m_out << ", ";
-                std::string bbName = incoming[i].first ? incoming[i].first->getName() : "entry";
+                std::string bbName = formatBlockName(incoming[i].first);
                 m_out << "[ " << (incoming[i].second ? formatValue(*incoming[i].second) : "0")
                       << ", %" << bbName << " ]";
             }
@@ -804,7 +923,8 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         case IROpcode::GreaterEqual: {
             const auto& binInst = static_cast<const BinaryInst&>(inst);
             const auto& lhsTy = binInst.getLhs()->getType();
-            if (lhsTy->isFloatingPoint()) {
+            std::string lhsLlvm = getValueLlvmType(*binInst.getLhs());
+            if (lhsTy && lhsTy->isFloatingPoint()) {
                 std::string cmpPred;
                 switch (binInst.getOpcode()) {
                     case IROpcode::Equal:        cmpPred = "oeq"; break;
@@ -816,10 +936,10 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
                     default:                     cmpPred = "oeq"; break;
                 }
                 m_out << formatValue(binInst) << " = fcmp " << cmpPred << " "
-                      << mapValueType(*lhsTy) << " "
+                      << lhsLlvm << " "
                       << formatValue(*binInst.getLhs()) << ", " << formatValue(*binInst.getRhs());
             } else {
-                bool isUnsigned = lhsTy->isUnsignedInteger() || lhsTy->isPointer() ||
+                bool isUnsigned = (lhsLlvm == "ptr") || lhsTy->isUnsignedInteger() || lhsTy->isPointer() ||
                                   lhsTy->isBoolean() || lhsTy->isRc() || lhsTy->isArc() ||
                                   lhsTy->isBox() || lhsTy->isDynamic() || lhsTy->isFunction();
                 std::string cmpPred;
@@ -833,7 +953,7 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
                     default:                     cmpPred = "eq"; break;
                 }
                 m_out << formatValue(binInst) << " = icmp " << cmpPred << " "
-                      << mapValueType(*lhsTy) << " "
+                      << lhsLlvm << " "
                       << formatValue(*binInst.getLhs()) << ", " << formatValue(*binInst.getRhs());
             }
             break;
@@ -893,7 +1013,7 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
             const auto& castInst = static_cast<const CastInst&>(inst);
             auto srcType = castInst.getOperand()->getType();
             auto dstType = castInst.getType();
-            std::string srcLlvm = mapValueType(*srcType);
+            std::string srcLlvm = getValueLlvmType(*castInst.getOperand());
             std::string dstLlvm = mapValueType(*dstType);
             std::string srcVal = formatValue(*castInst.getOperand());
             std::string dstVal = formatValue(castInst);
@@ -966,14 +1086,14 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
         }
         case IROpcode::Br: {
             const auto& brInst = static_cast<const BranchInst&>(inst);
-            m_out << "br label %" << brInst.getTarget()->getName();
+            m_out << "br label %" << formatBlockName(brInst.getTarget());
             break;
         }
         case IROpcode::CondBr: {
             const auto& condBr = static_cast<const CondBranchInst&>(inst);
             m_out << "br i1 " << formatValue(*condBr.getCondition())
-                  << ", label %" << condBr.getTrueTarget()->getName()
-                  << ", label %" << condBr.getFalseTarget()->getName();
+                  << ", label %" << formatBlockName(condBr.getTrueTarget())
+                  << ", label %" << formatBlockName(condBr.getFalseTarget());
             break;
         }
         case IROpcode::Call: {
@@ -1025,9 +1145,7 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
             for (size_t i = 0; i < args.size(); ++i) {
                 if (needComma || i > 0) m_out << ", ";
                 needComma = true;
-                bool isAllocaPtr = args[i]->isInstruction() &&
-                    static_cast<const IRInstruction*>(args[i].get())->getOpcode() == IROpcode::Alloca;
-                std::string argTy = isAllocaPtr ? std::string("ptr") : mapValueType(*args[i]->getType());
+                std::string argTy = getValueLlvmType(*args[i]);
                 m_out << argTy << " " << formatValue(*args[i]);
             }
             m_out << ")";

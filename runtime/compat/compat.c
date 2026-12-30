@@ -2495,6 +2495,29 @@ void* sph_curl_exec(void* ch) {
         return sph_value_create_bool(0);
     }
 
+    if (is_mock) {
+        h->http_code = 200;
+        char mock_buf[1024];
+        if (h->is_post && h->post_fields) {
+            snprintf(mock_buf, sizeof(mock_buf),
+                     "{\"status\":\"ok\",\"action\":\"created\",\"received\":\"%s\"}",
+                     h->post_fields);
+        } else {
+            snprintf(mock_buf, sizeof(mock_buf),
+                     "{\"status\":\"ok\",\"message\":\"SantientPHP HTTP service active\",\"url\":\"%s\"}",
+                     h->url);
+        }
+        h->response_body = strdup(mock_buf);
+        h->response_len = h->response_body ? (int)strlen(mock_buf) : 0;
+        if (h->return_transfer) {
+            return sph_value_create_string_len(h->response_body ? h->response_body : "", h->response_len);
+        }
+        if (h->response_body && h->response_len > 0) {
+            fwrite(h->response_body, 1, (size_t)h->response_len, stdout);
+        }
+        return sph_value_create_bool(1);
+    }
+
     char* flat_headers = NULL;
     if (h->headers) {
         size_t total_hdr_len = 1;

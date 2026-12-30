@@ -30,6 +30,9 @@ private:
     void emitFunction(const IRFunction& fn);
     void emitBasicBlock(const IRBasicBlock& bb, const std::vector<std::string>* entryPreallocas = nullptr);
     void emitInstruction(const IRInstruction& inst);
+    [[nodiscard]] std::string getValueLlvmType(const IRValue& val) const;
+    [[nodiscard]] std::string ensurePtrOperand(const IRValue& val);
+    [[nodiscard]] std::string formatBlockName(const IRBasicBlock* bb) const;
 
     std::ostream& m_out;
     Target m_target;
@@ -38,6 +41,8 @@ private:
     size_t m_currentFnSretSize = 0;
     size_t m_castTmpCounter = 0;
     std::unordered_map<std::string, std::string> m_stringLabels;
+    std::unordered_map<const IRValue*, std::string> m_localNames;
+    std::unordered_map<const IRBasicBlock*, std::string> m_bbNames;
 };
 
 } // namespace sph

@@ -3801,16 +3801,18 @@ char* sph_file_read(const char* path) {
             return empty;
         }
     }
-    if (strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0) {
-        if (sph_runtime_get_allow_url_fopen() && g_http_get_hook) {
+    if (strncmp(path, "http://mock/", 12) == 0 ||
+        strncmp(path, "https://mock/", 13) == 0 ||
+        strncmp(path, "mock://", 7) == 0) {
+        if (g_http_get_hook) {
             return g_http_get_hook(path);
         }
         char* empty = (char*)malloc(1);
         if (empty) empty[0] = '\0';
         return empty;
     }
-    if (strncmp(path, "mock://", 7) == 0) {
-        if (g_http_get_hook) {
+    if (strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0) {
+        if (sph_runtime_get_allow_url_fopen() && g_http_get_hook) {
             return g_http_get_hook(path);
         }
         char* empty = (char*)malloc(1);
