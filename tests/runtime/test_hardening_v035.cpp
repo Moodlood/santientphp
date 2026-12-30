@@ -418,14 +418,21 @@ TEST_CASE("v0.3.5: Parser literal overflow E0200 and BorrowChecker E0597/method 
 
 TEST_CASE("v0.3.5: Core string self-append, UTF-8 replacement, root containment, and default-off allow_url_fopen") {
     // 1. Self-append across realloc boundaries (s = s . s)
-    char* s = sph_string_concat("abcd", "1234");
+    char* seed = sph_string_concat("abcd", "1234");
+    char* s = seed;
     for (int i = 0; i < 6; ++i) {
         int64_t len = sph_string_len(s);
-        s = sph_string_append_len(s, len, s, len);
+        char* next = sph_string_append_len(s, len, s, len);
+        if (s == seed && next != seed) {
+            sph_ffi_free(seed);
+            seed = nullptr;
+        }
+        s = next;
     }
     CHECK_EQ(sph_string_len(s), 8LL * 64LL);
     CHECK(std::strncmp(s, "abcd1234abcd1234", 16) == 0);
     sph_ffi_free(s);
+    if (seed) sph_ffi_free(seed);
 
     // 2. UTF-8 invalid codepoint -> U+FFFD
     sph_string_buf sb;

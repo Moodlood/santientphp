@@ -1102,14 +1102,17 @@ void LLVMEmitter::emitInstruction(const IRInstruction& inst) {
                               callInst.getType() && isAggregateType(*callInst.getType()) &&
                               getAggregateByteSize(*callInst.getType()) > 0;
 
-            if (!isSretCall && !callInst.getType()->isVoid()) {
-                m_out << formatValue(callInst) << " = ";
-            }
-
             if (callInst.isIndirect()) {
+                std::string calleePtr = ensurePtrOperand(*callInst.getCalleeValue());
+                if (!isSretCall && !callInst.getType()->isVoid()) {
+                    m_out << formatValue(callInst) << " = ";
+                }
                 m_out << "call " << (isSretCall ? std::string("void") : mapValueType(*callInst.getType()))
-                      << " " << formatValue(*callInst.getCalleeValue()) << "(";
+                      << " " << calleePtr << "(";
             } else {
+                if (!isSretCall && !callInst.getType()->isVoid()) {
+                    m_out << formatValue(callInst) << " = ";
+                }
                 std::string calleeName = callInst.getCallee();
 
                 // Map builtin var_dump to runtime function

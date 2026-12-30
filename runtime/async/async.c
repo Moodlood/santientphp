@@ -40,6 +40,9 @@ typedef jmp_buf sph_async_jmp_buf;
 #if !defined(__EMSCRIPTEN__)
 #include <sys/mman.h>
 #include <unistd.h>
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 #endif
 #endif
 

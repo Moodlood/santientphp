@@ -162,8 +162,17 @@ bool verifyBackendParity(const std::string& code, const std::vector<std::string>
                     " -o " + tempLlExe.string() + " 2>&1";
                 ccRes = std::system(linkCmd.c_str());
             }
+#elif defined(SPH_COVERAGE_ENABLED)
+            std::string objCmd = "clang -c -x ir -Wno-override-module -O0 " +
+                tempLl.string() + " -o " + tempLlObj.string() + " 2>&1";
+            int ccRes = std::system(objCmd.c_str());
+            if (ccRes == 0 && std::filesystem::exists(tempLlObj)) {
+                std::string linkCmd = "gcc " + tempLlObj.string() + " " + runtimeLib.string() +
+                    " --coverage -lm -lpthread -ldl -o " + tempLlExe.string() + " 2>&1";
+                ccRes = std::system(linkCmd.c_str());
+            }
 #else
-            std::string compileCmd = "clang -O0 " + tempLl.string() + " " + runtimeLib.string() +
+            std::string compileCmd = "clang -Wno-override-module -O0 " + tempLl.string() + " " + runtimeLib.string() +
                 " -lm -lpthread -ldl"
 #ifdef SPH_SANITIZE_LINK_FLAGS
                 " " + std::string(SPH_SANITIZE_LINK_FLAGS) +
