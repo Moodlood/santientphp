@@ -17,7 +17,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if (Test-Path $VersionFile) {
         $Version = (Get-Content $VersionFile -TotalCount 1).Trim()
     } else {
-        $Version = "0.2.2"
+        $Version = "0.3.5"
     }
 }
 $SphcBin = Join-Path $RepoRoot "build\bin\sphc.exe"

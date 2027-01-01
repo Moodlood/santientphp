@@ -82,7 +82,7 @@ fn demonstrate_native_structures(): void {
 
 fn main(): i32 {
     println("========================================");
-    println("   SantientPHP 0.2.2 Flagship Showcase  ");
+    println("   SantientPHP 0.3.5 Flagship Showcase  ");
     println("========================================");
 
     demonstrate_native_structures();

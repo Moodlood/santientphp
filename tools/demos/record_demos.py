@@ -131,7 +131,7 @@ def generate_cli_demo() -> None:
     frames: list[Image.Image] = []
     durations: list[int] = []
     history: list[tuple[str, str]] = [
-        ("SantientPHP v0.2.2 Native Compiler CLI", "#8b949e"),
+        ("SantientPHP v0.3.5 Native Compiler CLI", "#8b949e"),
         ("", "#e6edf3"),
     ]
 
@@ -142,11 +142,11 @@ def generate_cli_demo() -> None:
         for end in range(0, len(cmd) + 1, step):
             typed = cmd[:end]
             cur = history + [(prompt + typed, "#e6edf3")]
-            frames.append(render_terminal_frame(920, 520, "Terminal — sphc.exe (v0.2.2)", cur, font, ui_font, True))
+            frames.append(render_terminal_frame(920, 520, "Terminal — sphc.exe (v0.3.5)", cur, font, ui_font, True))
             durations.append(75)
         if len(cmd) % step != 0:
             cur = history + [(prompt + cmd, "#e6edf3")]
-            frames.append(render_terminal_frame(920, 520, "Terminal — sphc.exe (v0.2.2)", cur, font, ui_font, True))
+            frames.append(render_terminal_frame(920, 520, "Terminal — sphc.exe (v0.3.5)", cur, font, ui_font, True))
             durations.append(120)
 
         history.append((prompt + cmd, "#58a6ff"))
@@ -154,11 +154,11 @@ def generate_cli_demo() -> None:
             history.append((line, out_color))
         history.append(("", "#e6edf3"))
 
-        frames.append(render_terminal_frame(920, 520, "Terminal — sphc.exe (v0.2.2)", history, font, ui_font, False))
+        frames.append(render_terminal_frame(920, 520, "Terminal — sphc.exe (v0.3.5)", history, font, ui_font, False))
         durations.append(1400)
 
     # Final hold
-    frames.append(render_terminal_frame(920, 520, "Terminal — sphc.exe (v0.2.2)", history, font, ui_font, True))
+    frames.append(render_terminal_frame(920, 520, "Terminal — sphc.exe (v0.3.5)", history, font, ui_font, True))
     durations.append(2200)
 
     save_gif(frames, durations, OUT_DIR / "sphc_cli_run.gif")

@@ -32,7 +32,7 @@ def read_project_version():
         text = ver_file.read_text(encoding="utf-8").strip()
         if text:
             return text.splitlines()[0].strip()
-    return "0.2.2"
+    return "0.3.5"
 
 
 def get_binary_size_kb(path):

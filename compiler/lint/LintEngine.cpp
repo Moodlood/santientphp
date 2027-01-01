@@ -1,4 +1,5 @@
 #include "LintEngine.hpp"
+#include "compiler/Version.hpp"
 #include "compiler/ast/ASTVisitor.hpp"
 #include "compiler/ast/DeclAST.hpp"
 #include "compiler/diagnostics/DiagnosticEmitter.hpp"
@@ -635,7 +636,7 @@ std::string LintEngine::formatSarif(const std::vector<LintIssue>& issues) {
                 {"tool", lsp::JsonValue::Object{
                     {"driver", lsp::JsonValue::Object{
                         {"name", lsp::JsonValue("sphc lint")},
-                        {"version", lsp::JsonValue("0.3.0")}
+                        {"version", lsp::JsonValue(SPH_VERSION_STRING)}
                     }}
                 }},
                 {"results", lsp::JsonValue(std::move(results))}

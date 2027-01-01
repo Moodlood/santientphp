@@ -1,8 +1,8 @@
 # SantientPHP (SPH) 1.0 Formal Language Specification & ABI Freeze
 
-**Document Status:** Normative Reference Specification (v0.3.2 Baseline)  
+**Document Status:** Normative Reference Specification (v0.3.5 Baseline)  
 **Specification Version:** 1.0.0-rc1 (Language Specification 1.0 Freeze)  
-**Compiler Implementation:** `sphc` v0.3.2  
+**Compiler Implementation:** `sphc` v0.3.5  
 **Target Architectures:** Windows x86_64 (`x86_64-pc-windows-gnu`), Linux x86_64 (`x86_64-unknown-linux-gnu`), macOS ARM64 (`aarch64-apple-darwin`)  
 **Standard Library Version:** 1.0.0  
 **Compiler:** `sphc`  
@@ -15,7 +15,7 @@
 SantientPHP (SPH) is a dual-nature systems and application programming language designed to unite the ergonomic expressiveness of PHP with the deterministic safety, low overhead, and direct compilation of modern systems languages (C++, Rust, Zig).
 
 > [!NOTE]
-> **Specification Freeze vs. Implementation Release Version**: The SantientPHP grammar, syntax rules, and type system are frozen at **Language Specification 1.0** to guarantee semantic stability and code portability. The reference compiler implementation (`sphc`) and accompanying toolchain are versioned at release **v0.3.2**, adding hardened memory safety, Debug-mode automatic SPHIR verification, structured JSON diagnostics, and cross-file tooling without breaking Language Specification 1.0 compatibility.
+> **Specification Freeze vs. Implementation Release Version**: The SantientPHP grammar, syntax rules, and type system are frozen at **Language Specification 1.0** to guarantee semantic stability and code portability. The reference compiler implementation (`sphc`) and accompanying toolchain are versioned at release **v0.3.5**, adding hardened memory safety, Debug-mode automatic SPHIR verification, structured JSON diagnostics, and cross-file tooling without breaking Language Specification 1.0 compatibility.
 
 ### 1.1 Conformance Classes
 A conforming SantientPHP implementation consists of:

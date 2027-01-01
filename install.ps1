@@ -544,7 +544,7 @@ if (-not $NoRegistry) {
     # Compute installed folder size in KB
     $folderSizeKB = [math]::Round(((Get-ChildItem $InstallDir -Recurse | Measure-Object -Property Length -Sum).Sum / 1KB))
 
-    $SphVersion = "0.2.2"
+    $SphVersion = "0.3.5"
     $VersionFile = Join-Path $RepoDir "VERSION"
     if (Test-Path $VersionFile) {
         $SphVersion = (Get-Content $VersionFile -TotalCount 1).Trim()

@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="https://moodlood.github.io/santientphp/"><strong>Launch Interactive WebAssembly Playground &rarr;</strong></a> &nbsp;|&nbsp;
-  <a href="ROADMAP.md"><strong>v0.3.0 Public Roadmap</strong></a> &nbsp;|&nbsp;
+  <a href="ROADMAP.md"><strong>Public Roadmap</strong></a> &nbsp;|&nbsp;
   <a href="https://github.com/Moodlood/santientphp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22"><strong>Good First Issues</strong></a>
 </p>
 
@@ -174,9 +174,9 @@ python tools/benchmarks/run_benchmarks.py --update-docs
 
 Precompiled standalone binaries and the official VS Code extension are available directly from **[GitHub Releases](https://github.com/Moodlood/santientphp/releases/latest)**:
 
-- **Windows x64**: `santientphp-v0.3.0-windows-x64.zip`
-- **Linux x64**: `santientphp-v0.3.0-linux-x64.tar.gz`
-- **VS Code Extension**: `santientphp-0.3.0.vsix`
+- **Windows x64**: `santientphp-v0.3.5-windows-x64.zip`
+- **Linux x64**: `santientphp-v0.3.5-linux-x64.tar.gz`
+- **VS Code Extension**: `santientphp-0.3.5.vsix`
 
 Extract the Windows archive and run `install.bat` (or `install.ps1`) to automatically configure `sphc.exe` in your system `PATH` and register file associations.
 
@@ -228,7 +228,7 @@ To manage resources, repair, or uninstall at any time:
 ```
 
 ```text
-SantientPHP Doctor [v0.3.0]
+SantientPHP Doctor [v0.3.5]
 ===========================
   [OK] Operating System: Microsoft Windows (x86_64)
   [OK] Host C/C++ Compiler (gcc): gcc 15.2.0
@@ -451,7 +451,7 @@ The official Visual Studio Code extension is located in [editors/vscode](editors
 
 Install the packaged `.vsix` (from [GitHub Releases](https://github.com/Moodlood/santientphp/releases/latest)):
 ```powershell
-code --install-extension santientphp-0.3.0.vsix
+code --install-extension santientphp-0.3.5.vsix
 ```
 
 Or build and package from source:
@@ -459,7 +459,7 @@ Or build and package from source:
 cd editors/vscode
 npm install
 npx @vscode/vsce package
-code --install-extension santientphp-0.3.0.vsix
+code --install-extension santientphp-0.3.5.vsix
 ```
 
 ---
@@ -524,7 +524,7 @@ santientphp/
 ## Documentation Index
 
 - [Getting Started Tutorial](docs/tutorials/getting_started.md) - Build your first native app, SIMD physics, formatting, docgen.
-- [Language Specification 1.0](docs/specification/sph_1.0_spec.md) - Formal grammar, types, memory model, semantics (syntax and grammar frozen at 1.0; reference compiler implementation currently at v0.3.0).
+- [Language Specification 1.0](docs/specification/sph_1.0_spec.md) - Formal grammar, types, memory model, semantics (syntax and grammar frozen at 1.0; reference compiler implementation currently at v0.3.5).
 - [v0.2.2 Benchmark Analysis](docs/releases/v0.2.2/BENCHMARKS.md) - Loop-safe escape analysis, x86_64 instruction selection, modular linking, and benchmark results.
 - [v0.2.1 Release Notes](docs/release_notes/v0.2.1.md) - Compiler reliability, runtime hardening, and v0.2.1 benchmarks.
 - [v0.2.1 Engineering Deliverables](docs/releases/v0.2.1/) - Baseline, IR hardening, allocator hardening, and benchmark reports.
@@ -532,7 +532,7 @@ santientphp/
 - [Standard Library Reference](docs/standard_library/core.md) - Core types, atomics, coroutines, SIMD vectors, memory models.
 - [Standard Library Modules](docs/standard_library/modules.md) - Detailed API for `std/core`, `std/io`, `std/fs`, `std/collections`, `std/async`, `std/net`.
 - [Contributing Guide](CONTRIBUTING.md) - Prerequisites, build steps, coding standards, PR workflow.
-- [Public Roadmap (v0.3.0+)](ROADMAP.md) - Current v0.3.0 highlights and upcoming v0.4.0 macOS Cocoa/Metal GUI, native AArch64 codegen, package registry, and `wasm32-wasi` targets.
+- [Public Roadmap (v0.3.x+)](ROADMAP.md) - Current v0.3.5 highlights and upcoming v0.4.0 macOS Cocoa/Metal GUI, native AArch64 codegen, package registry, and `wasm32-wasi` targets.
 - [Security Policy](SECURITY.md) - Supported versions and vulnerability reporting.
 
 ---
@@ -541,7 +541,7 @@ santientphp/
 
 Contributions, bug reports, and suggestions are welcome!
 - Browse self-contained starter tasks labeled [**`good first issue`**](https://github.com/Moodlood/santientphp/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
-- Track upcoming **v0.3.0** milestones in [**ROADMAP.md**](ROADMAP.md).
+- Track upcoming **v0.4.0** milestones in [**ROADMAP.md**](ROADMAP.md).
 - Read our [Contributing Guide](CONTRIBUTING.md) before opening a pull request.
 
 ---
