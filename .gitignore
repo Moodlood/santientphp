@@ -12,6 +12,7 @@ build.ninja
 .ninja_deps
 .ninja_log
 .sph_cache/
+.planning/
 
 # Compiled binaries, libraries, and debug symbols
 *.exe
